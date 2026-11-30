@@ -69,6 +69,15 @@ jobs:
         with:
           path: dist
           merge-multiple: true
+      - name: Write SHA256SUMS
+        # phosphor's Help > Check for updates verifies its download against this file
+        # (one 'sha256  name' line per build). Releases without it can't be installed in-app.
+        working-directory: dist
+        run: |
+          rm -f SHA256SUMS
+          sha256sum -- *.zip *.dmg > SHA256SUMS
+          cat SHA256SUMS
+          test "$(wc -l < SHA256SUMS)" -eq 2
       - name: Attach to release
         env:
           GH_TOKEN: ${{ github.token }}
