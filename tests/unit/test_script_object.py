@@ -585,7 +585,8 @@ _RUN_BAD = {
 
 _CHECK_MESSAGES = {
     'large_integer': 'integer string conversion', 'nested_brackets': 'too many nested parentheses',
-    'nested_unary': 'recursion depth', 'nested_list': 'nested containers are not allowed',
+    # 5,000 unary minuses overflow the parser's stack on Windows; macOS parses them and the depth check refuses.
+    'nested_unary': ('recursion depth', 'AST nesting exceeds 40'), 'nested_list': 'nested containers are not allowed',
     'subscript_assignment': 'assignment needs one Name target',
     'self_recursion': 'recursive functions: x -> x', 'mutual_recursion': 'recursive functions:',
     'nested_def': 'nested FunctionDef is not allowed', 'default': 'default arguments are not allowed',
@@ -645,7 +646,8 @@ _RUN_MESSAGES = {
 def _checker_case(text, expected):
     def test(self):
         with self.assertRaises(ScriptError) as caught: check_script(text)
-        self.assertIn(expected, str(caught.exception))
+        accepted = (expected,) if isinstance(expected, str) else expected
+        self.assertTrue(any(message in str(caught.exception) for message in accepted), str(caught.exception))
     return test
 
 
