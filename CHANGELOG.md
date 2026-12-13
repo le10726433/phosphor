@@ -1,5 +1,87 @@
 # Application changes
 
+## Unreleased — development snapshot 0.93.40-dev (December 13, 2026)
+
+This is the state of the `main` branch, not a release: the apps under Releases are still
+0.93.2. It has been checked on Windows. The macOS checks for the newest work (hidden
+lines and the Script object) have not been run yet.
+
+**Compatibility:** scenes now use version 38 and still open from version 11 (0.93.2
+opens up to 25). Projects use version 13 (0.93.2: 12). Files saved by this snapshot don't
+open in 0.93.2. Audio from existing scenes is unchanged, with two exceptions: Pointify
+after a copy or topology step now follows its Points value, and a Torus draws the same
+edges in a new order. A Single tone scene opens as a Frequency scene and sounds the same.
+
+- **Video trace:** a new object traces up to a minute of a video into an animated outline
+  that notes play like an animated 3D model. The **Video Tracer** window shows the frame
+  with its mask, a scope preview and a scrubber with In and Out. Its tools are a magic
+  brush with Snap to edges, a colour Wand, Refine, and tracking that carries each
+  keyframe's mask to the frames around it. Smoothing has Off, Light, Medium and Strong
+  presets, **Auto** detail fits the points to the highest note, and **Rebake video
+  traces…** rebakes several traces at once. In Composer the video's sound can be added as
+  an audio clip. Tracing uses the `ffmpeg` program set in Preferences › Export.
+- **Optional AI pack for the Video Tracer** (from source only): **Smart select** picks
+  the subject from a click and **Smart track** follows it through the clip, both with
+  Meta's SAM 2.1-tiny. The tracer downloads only the model files a tool needs, after
+  showing their licence. Without the pack nothing changes.
+- **Script object:** a path written as `x(s, t, p)`, `y(s, t, p)` and optionally
+  `z(s, t, p)` functions in Python syntax, with helper functions, `if`, `for … in
+  range(…)` and `var(default, min, max)` variables that have sliders and automation. The
+  editor has line numbers, error marks and three templates. A script is checked against a
+  strict allowlist (no imports, attributes or builtins) and runs within counted limits, so
+  a scene from someone else is safe to open and plays the same on every machine.
+- **Hidden lines:** **Hidden lines: Show / Hide** on the faced solids and on 3D models
+  imported by this version. Hide leaves out the parts of an object's lines behind its own
+  surfaces; the beam skips them and the visible lines get their time. **Change** chooses
+  Instant or Fade. During playback the hiding is worked out ahead of the audio on a
+  background thread.
+- **Frequency drive:** a scene is driven by **Notes** or by a **Frequency** (0.01 to
+  20,000 Hz), which can be fixed, an expression of time or, in Composer, automated. A
+  changing frequency glides. In the Sandbox, **Frequency** replaces Single tone.
+- **Scene transform:** one transform stack for the whole scene, applied after each
+  object's own. The object's tab is now **Object transform**.
+- **Axes on Rotate and Spin:** **Object** turns an object about its own axes and centre,
+  wherever earlier steps moved it; **View** is the old behaviour, which older scenes
+  keep. The scope shows a scene frame and the selected object's frame.
+- **Fourier step:** redraws an object's beam path from its lowest 1 to 64 harmonics.
+- **Automation lanes:** every node lane now edits the same way: several nodes at once,
+  box selection, group drags, copy and paste, arrow-key nudges, and handles on curved
+  segments. Lanes collapse to a strip and their heights can be set. Delete on a clip gain
+  node removes the node, not the audio clip.
+- **Beam and colour automation:** Composer has song-wide lanes for the phosphor's
+  intensity, decay time and colours, which can follow expressions. A scene has a **Colour**
+  tab for its own intensity, decay and colours. Video export follows them.
+- **Composer:** **Edit › Insert bars…** and **Delete bars…**; **File › Open example**
+  with four small songs; a wider, resizable track gutter; the lane button shows Gain, Pan
+  or Phase; and muting, powering or bypassing during playback no longer clicks.
+- **3D models:** a glTF or GLB file's animations are all imported (up to 10), with a
+  frame rate choice, and each object chooses which one plays, or none.
+- **Shape builder:** a Bézier **Pen**, **Freehand** drawing, **Fillet / Chamfer** on
+  corners, and **Align / Distribute** for selected shapes.
+- **Help › Check for updates…** asks GitHub for the newest release only when you choose
+  it. The packaged apps download the build, verify it against the release's checksums and
+  install it (Windows) or open it (macOS). It works with releases after 0.93.2.
+- **Editor:** **Browser** and **Effects** buttons replace the Library button; a 3D model,
+  drawing or video trace can be replaced with another of its own type; the Library's
+  scenes, equations, transforms, models and objects can be dragged in; Return and Enter
+  activate list entries on the Mac; the resize handle moved to the object's top-left
+  corner.
+- **Full-screen views:** a control bar for the beam, phosphor and grid settings, which
+  hides with the pointer after 3 seconds; Escape closes an open menu first.
+- **Performance HUD** (**View › Performance HUD**): audio block time against its budget,
+  frame pacing, underruns and the graphics backend while a scene plays.
+- **3D Lab Bench:** faster on High, Medium and Low; the close-up cameras no longer crash
+  on Windows; the desk lamp's light cone renders.
+- **Display:** a 60 Hz display rate on a 120 Hz or faster screen now draws on every
+  second (third, fourth) refresh instead of drifting across it.
+- **Reliability:** preferences keep settings from a newer version instead of dropping
+  them; autosave of a large project no longer stalls the window; text objects plan much
+  faster during playback; an animated model with a copy or topology step plays every frame
+  instead of its first.
+- **From source:** OpenCV (`opencv-python-headless`) is a new requirement in both lock
+  files; the AI pack is `requirements/requirements-ai.txt`. The manual has new sections
+  for all of the above.
+
 ## 0.93.2 — Graphics quality, the 3D Lab Bench, a larger Library and Quick Add (November 27, 2026)
 
 **Compatibility:** scenes now use version 25 and still open from version 11 (0.92.1

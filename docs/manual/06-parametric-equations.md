@@ -7,7 +7,7 @@ Use a **Parametric equation** object to draw a curve from X, Y and Z maths expre
 1. Open **Scene › Objects** and choose **Add object › Parametric equation**.
 2. Enter expressions in **x =**, **y =** and optionally **z =**. Press Enter to apply. Each field accepts the same names and functions.
 3. Choose **Load a preset…** for a starting point, or enter a gallery pair below.
-4. In Sandbox, select **Single tone** as the source and set **Frequency (Hz)** at the bottom of **Scene** to control the drawing rate.
+4. In Sandbox, select **Frequency** as the source and set **Frequency (Hz)** at the bottom of **Scene** to control the drawing rate (in Composer, set the clip's **Drive** to Frequency).
 
 ![Equation controls](images/panel-scene-parametric.png)
 *The equation editor and its variable controls.*
@@ -17,7 +17,7 @@ Use a **Parametric equation** object to draw a curve from X, Y and Z maths expre
 
 | Name | Meaning |
 |---|---|
-| `s` | Position from 0 to 1 along this object's share of each note cycle. With Single tone, one object and instant travel, `s = (t*f) % 1`, where `f` is the tone frequency. |
+| `s` | Position from 0 to 1 along this object's share of each note cycle. With a static Frequency drive, one object and instant travel, `s = (t*f) % 1`, where `f` is the Frequency. |
 | `t` | Seconds on the scene clock. In Composer it starts at the clip's start; trimming the left edge preserves the existing scene clock. |
 | `p` | Beats on that same clock: `t*tempo/60`. It uses the Composer **Tempo**, including in Sandbox. |
 

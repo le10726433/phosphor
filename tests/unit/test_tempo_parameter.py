@@ -1,3 +1,4 @@
+from tests.unit.scene_versions import downgrade
 import copy
 import json
 from pathlib import Path
@@ -25,12 +26,12 @@ def scene(plot=None, expression=None):
     shape = Shape(solid=PARAMETRIC_OBJECT, plot=plot) if plot else Shape(solid='Cube')
     if expression:
         shape = replace(shape, transforms=(new_transform('Rotate').with_param('z', Param(0., expression)),))
-    return Settings(source='Single tone', travel_speed=INSTANT_TRAVEL, shapes=(shape,))
+    return Settings(drive='frequency', travel_speed=INSTANT_TRAVEL, shapes=(shape,))
 
 
 def legacy_scene(taken=False):
     document = scene_document(scene(FunctionPlot('a+s', 'a-s', (Variable('a', .3),))), 'drawing', '')
-    document['version'] = 13
+    document = downgrade(document, 13)
     document['shapes'][0]['plot'] = dict(
         x='p*cos(tau*s)+q', y='p*sin(tau*s)-q',
         variables=[dict(name='p', value=.3, low=0., high=1.),
@@ -78,16 +79,16 @@ class TempoParameterTests(unittest.TestCase):
         for bpm in (120., 137.):
             for local in (True, False):
                 for offset in (-2., 1.25):
-                    a = Clip(4., 8., scene(FunctionPlot('p/10+s/10', 'p/20'), '360*p'),
+                    a = Clip(4., 8., replace(scene(FunctionPlot('p/10+s/10', 'p/20'), '360*p'), drive='notes'),
                              local_time=local, time_offset=offset)
-                    b = replace(a, settings=scene(FunctionPlot(f'(t*{bpm}/60)/10+s/10', f'(t*{bpm}/60)/20'),
-                                                   f'360*(t*{bpm}/60)'))
+                    b = replace(a, settings=replace(scene(FunctionPlot(f'(t*{bpm}/60)/10+s/10', f'(t*{bpm}/60)/20'),
+                                                   f'360*(t*{bpm}/60)'), drive='notes'))
                     project = Project(bpm=bpm, clips=(a,), notes=(Note(0., 20., 60),))
                     times = project.seconds(np.linspace(4.01, 7.99, 2048))
                     np.testing.assert_array_equal(render_song(times, project, Settings()),
                                                   render_song(times, replace(project, clips=(b,)), Settings()))
                     self.assertEqual(clip_settings(a, Settings(), bpm).tempo, bpm)
-        held = Clip(4., 8., scene(FunctionPlot('p', 'p'), '360*p'), time_offset=-2.)
+        held = Clip(4., 8., replace(scene(FunctionPlot('p', 'p'), '360*p'), drive='notes'), time_offset=-2.)
         project = Project(clips=(held,), notes=(Note(0., 20., 60),))
         np.testing.assert_array_equal(render_song(np.linspace(2.01, 2.99, 100), project, Settings()), np.zeros((100, 2)))
 
@@ -125,9 +126,9 @@ class TempoParameterTests(unittest.TestCase):
 
     def test_all_readers_migrate(self):
         old = legacy_scene()
-        project = project_document(Project(clips=(Clip(0., 8., scene()),)))
+        project = project_document(Project(clips=(Clip(0., 8., replace(scene(), drive='notes')),)))
         project['clips'][0]['scene'] = old
-        payload = copy_clips(Project(clips=(Clip(0., 8., scene()),)), (0,))
+        payload = copy_clips(Project(clips=(Clip(0., 8., replace(scene(), drive='notes')),)), (0,))
         payload['clips'][0]['scene'] = old
         notices = []
         migrated = from_text(json.dumps(payload), notices)

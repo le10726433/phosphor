@@ -3,6 +3,7 @@ from dataclasses import replace
 from phosphor.storage.app_files import scene_document, scene_state, read_scene, atomic_json
 from phosphor.engine.signal_engine import Settings, Shape, validate
 from phosphor.engine.object_replace import new_shape
+from phosphor.engine.video_trace import VIDEO_TRACE_OBJECT, save_bakes, traces_folder
 import uuid
 
 
@@ -62,7 +63,7 @@ class Scene:
 
     def add(self, solid='Cube'):
         """Add a new object of a built-in kind: a solid, text or parametric equations."""
-        self.append(new_shape(solid))  # Object Replace gives a new type the same defaults.
+        self.append(replace(new_shape(solid), rotation_axes='object'))
 
     def duplicate(self):
         if self.shape is None: return
@@ -71,10 +72,13 @@ class Scene:
         self.append(added)
 
     def add_drawing(self, drawing):
-        self.append(Shape(solid='Custom shape', custom=drawing))
+        self.append(Shape(solid='Custom shape', custom=drawing, rotation_axes='object'))
 
     def add_model(self, model):
-        self.append(Shape(solid='3D model', model=model))
+        self.append(Shape(solid='3D model', model=model, rotation_axes='object'))
+
+    def add_trace(self, trace):
+        self.append(Shape(solid=VIDEO_TRACE_OBJECT, trace=trace, rotation_axes='object'))
 
     def remove(self):
         if self.shape is None: return
@@ -105,6 +109,7 @@ class Scene:
     def save(self, path):
         document = self.document()
         atomic_json(path, document)
+        save_bakes((shape.trace for shape in self.settings.shapes if shape.trace is not None), traces_folder(path))
         self.path = path
         self.mark_saved()
 

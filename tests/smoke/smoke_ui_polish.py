@@ -70,6 +70,25 @@ with patch.object(q, 'write_workspace', lambda *args: None):
         assert w.handle_opacity() == 1. and len(handle_layer()[0])
         w.pointer('move', QPointF(centre[0] + 60, centre[1])); w.pointer('release', QPointF(centre[0] + 60, centre[1]))
         assert w.scene.shape.position_x > x0 and w.drag is None
+        # The top-left resize handle stays clear of the top-right monitor controls.
+        for key, value in (('position_x', .85), ('position_y', .85), ('shape_size', .3)):
+            w.scene.change(key, value)
+        w.overlay(.25)
+        _, centre, corner = next(h for h in w.handles if h[0] == w.scene.selected)
+        width, height = w.host.scope.width(), w.host.scope.height()
+        scale = .45 * min(width, height) * w.scene.settings.drawing_gain
+        center = q.np.array([width/2 + .85*scale, height/2 - .85*scale]); r = .3*scale
+        expected = q.np.clip(center + [-r, -r], [20, 20], [max(20, width-20), max(20, height-20)])
+        q.np.testing.assert_allclose(corner, expected)
+        buttons = w.corner_buttons
+        assert not (buttons.x() <= corner[0] <= buttons.x()+buttons.width() and
+                    buttons.y() <= corner[1] <= buttons.y()+buttons.height())
+        assert w.pointer('press', QPointF(*corner)) and w.drag[0] == 'size'
+        w.pointer('move', QPointF(corner[0]-40, corner[1]-20))
+        assert w.scene.shape.shape_size > .3
+        w.pointer('move', QPointF(corner[0]+20, corner[1]+10))
+        assert w.scene.shape.shape_size < .3
+        w.pointer('release', QPointF(*corner))
         # Selecting an object in the list shows the handles briefly, so you see where it is.
         w.handles_seen = -math.inf; w.select_shape(0); assert w.handle_opacity() == 1.
 

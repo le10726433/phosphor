@@ -26,6 +26,8 @@ Double-click level/blend sliders to restore their defaults, or type a value. In 
 
 **Nearest-shape ordering** tries visiting nearby parts first and keeps the original plan if its proposed connections would be longer. **Retrace existing edges** puts some travel along existing shape edges before connecting to the next part.
 
+**Hidden lines** (an object's **Hide**, [Objects and scenes](04-objects-and-scenes.md#hide-lines-behind-surfaces)) is not travel: the parts of an object's lines behind its own surfaces always take no time, in every travel mode, and the beam jumps across them. Nearest-shape ordering and Retrace existing edges plan with the whole object, so Hide never changes the order or the entry points; a retrace across a hidden part is hidden too.
+
 These are stereo-only travel strategies. They do not send CRT intensity control or provide true blanking, so travel can remain visible on a physical scope. They are separate from **Route minimizing**, which plans the path inside each shape.
 
 ## 9.3 Listening modes and clipping
@@ -65,7 +67,7 @@ Shape redraw applies only with multiple drawable shapes; motion guides do not co
 
 **Off** preserves original routes. **Shortest jumps** visits separate parts nearest-first. **Shortest total path** also minimizes retracing. A plan replaces a shape's original route only when shorter; scene object order is unchanged. Route minimizing can change existing scenes' sound. Radar, Clock and Matrix keep their own animated route.
 
-Switch sweep removes the click when an object switches off or on: by **M** or **S** while playing, by an On/Off lane, or at the edge of a muted clip. Instead of a hard cut, the object's Path Trace sweeps to zero (and its share of the cycle with it) before it leaves the beam path, and sweeps back up when it returns; a transform step's On/Off or power icon crossfades its effect over the same time. Automated switches (lanes, muted clips) sweep identically in playback and export. A switch you make while playing crossfades from the moment you click, in playback only. 0 restores the hard switch.
+Switch sweep removes the click when an object switches off or on: by **M** or **S** while playing, by an On/Off lane, or at the edge of a muted clip. Instead of a hard cut, the object's Path Trace sweeps to zero (and its share of the cycle with it) before it leaves the beam path, and sweeps back up when it returns; a transform step's On/Off or power icon crossfades its effect over the same time. Automated switches (lanes, muted clips) sweep identically in playback and export. A switch you make while playing crossfades from the moment you click, in playback only, in the Sandbox and in Composer alike; in Composer this includes a track's **Effects** power and each effect's power icon. 0 restores the hard switch.
 
 These preferences affect generated playback, Live MIDI shaping and processed audio export. They leave source audio and system capture unchanged. They are stored in `signal-preferences.json` per machine, outside scene files.
 
@@ -98,13 +100,13 @@ When playback moves, the status strip says where, for example **Output moved to 
 
 ## 9.6 Exporting a Sandbox scene
 
-1. Choose **Generated scene / MIDI** in Input and a **Scale**, **MIDI file** or **Single tone** source.
+1. Choose **Generated scene / MIDI** in Input and a **Scale**, **MIDI file** or **Frequency** source.
 2. Set the scene and Mix controls. For processed export, check **Original blend** and **Output level**, and any machine signal preferences.
 3. Click **Mix › Export source…** or **Export output…**. The File equivalents are **Export source…** and **Export processed…**.
 4. Choose **Format** (WAV or FLAC), **Bit depth** (16 or 24 bits, or 32-bit float for WAV) and **Sample rate** (44.1, 48, 88.2, 96, 176.4 or 192 kHz). The estimated size updates as you change choices; FLAC shows the size before compression because its final size depends on the signal. At 192 kHz, 24-bit stereo uses about 66 MiB per minute before compression.
 5. Click **OK**, then choose a destination. The app supplies `.wav` or `.flac` and displays **EXPORTING AUDIO…** while rendering. Wait for completion before exiting. **Cancel** leaves the export unwritten. Your last choices are remembered in editor preferences.
 
-Exports are stereo, with left = X and right = Y. Integer samples are clipped to ±1 before conversion. Defaults are 16-bit WAV at 48 kHz. Without the soundfile dependency, 16/24-bit WAV remains available; FLAC is disabled with an explanatory tooltip, and float WAV is unavailable. Export renders from time zero: one pass of the scale or MIDI-file source, or 10 seconds for Single tone. It does not record how long you happened to play the scene.
+Exports are stereo, with left = X and right = Y. Integer samples are clipped to ±1 before conversion. Defaults are 16-bit WAV at 48 kHz. Without the soundfile dependency, 16/24-bit WAV remains available; FLAC is disabled with an explanatory tooltip, and float WAV is unavailable. Export renders from time zero: one pass of the scale or MIDI-file source, or 10 seconds for a Frequency source. It does not record how long you happened to play the scene.
 
 **Export source…** bypasses shaping, Original blend, Output level and signal calibration. **Export output…** applies the processed mix and machine calibration. Appearance is never baked into audio.
 

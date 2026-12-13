@@ -61,35 +61,38 @@ from dataclasses import dataclass, replace
 from phosphor.display import theme as themes
 from phosphor.editor.shortcuts import key_sequences
 from phosphor.editor.zoom_fit import zoom_fit, SCALE_RANGE
-from phosphor.editor import wheel_mapping, scroll_mapping
+from phosphor.editor import wheel_mapping, scroll_mapping, lane_nodes
+from bisect import bisect_right
 import math
 import sys
 
 from PySide6.QtCore import Qt, Signal, QRectF, QPointF, QTimer, QLineF
 from PySide6.QtCore import QMimeData, QObject, QEvent
-from PySide6.QtGui import QPainter, QBrush, QColor, QPen, QFont, QFontMetrics, QKeySequence, QAction, QActionGroup, QIcon, QPixmap, QInputDevice
-from PySide6.QtWidgets import (QApplication, QInputDialog, QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QComboBox, QDoubleSpinBox,
+from PySide6.QtGui import QRegion, QPainter, QBrush, QColor, QPen, QFont, QFontMetrics, QKeySequence, QAction, QActionGroup, QIcon, QPixmap, QInputDevice
+from PySide6.QtWidgets import (QApplication, QInputDialog, QToolTip, QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QComboBox, QDoubleSpinBox,
                                QCheckBox, QToolButton, QMenu, QSizePolicy, QDialog, QDialogButtonBox, QSpinBox, QFormLayout)
 from phosphor.engine.tempo_map import Meter
 from phosphor.engine.composition import validate_project
 
 from phosphor.engine.composition import (Note, BEATS_PER_BAR, PITCH_RANGE, BPM_RANGE, DEFAULT_CLIP_BEATS, MAX_BEATS,
                                          add_clip, remove_clip, fit_clip, move_clips, with_clip, split_clip, duplicate_clip)
-from phosphor.audio.score_source import note_name
+from phosphor.audio.score_source import note_name, TONE_RANGE
 from phosphor.engine.automation import GAIN_RANGE
-from phosphor.engine import clipboard, audio_tracks
+from phosphor.engine import clipboard, audio_tracks, beam_lanes, automation
+from phosphor.storage.app_files import DEFAULT_PREFERENCES
 from phosphor.engine import lane_edit
 from phosphor.engine.note_edit import move_notes
 from phosphor.engine import note_tools
 from phosphor.engine.chord_names import chord_name, sounding_pitches
 from phosphor.engine.composition import chord_voices
 from phosphor.engine.composition import add_marker, move_marker, rename_marker, delete_marker
-from phosphor.engine.lane_access import shift_clip_lanes, blocks, block_of, automatable, get_points, set_points, label as lane_label, static_value, default_points, is_switch, is_parked
+from phosphor.engine.lane_access import Block, shift_clip_lanes, blocks, block_of as object_block_of, automatable, get_points, set_points, label as lane_label, static_value, default_points, is_switch, is_parked
 from phosphor.engine import switch_lane
 from phosphor.editor.paint_guard import guarded_paint
-from phosphor.editor.lane_strip import LaneStrip, LaneItem, BARS, BLOCKS, LINE, LANE_HEIGHT
+from phosphor.editor.layout_metrics import GUTTER_DEFAULT, GUTTER_RANGE, gutter_width
+from phosphor.editor.lane_strip import LaneStrip, LaneItem, BARS, BLOCKS, LINE, LANE_HEIGHT, COLLAPSED_HEIGHT, segment_samples
 from phosphor.engine import audio_edit
-from phosphor.engine.audio_clips import AUDIO_FILE_TYPES, ROUTINGS, LANE_CLOCK, waveform, source_end, audio_clip_end_beats, media_generation
+from phosphor.engine.audio_clips import AUDIO_FILE_TYPES, ROUTINGS, LANE_CLOCK, TRACK_LANE_SECONDS, waveform, source_end, audio_clip_end_beats, media_generation
 from phosphor.engine.automation import gain_at
 import numpy as np
 from phosphor.engine.track_mix import MAX_DELAY_MS, to_lane, from_lane
@@ -98,6 +101,20 @@ from phosphor.editor.track_effects_window import value_text as effect_value_text
 
 
 def is_effect_lane(lane): return isinstance(lane, tuple)
+
+
+def is_beam(key): return key is not None and key[0] == 'beam'
+
+
+def is_color(key): return is_beam(key) and key[1] in beam_lanes.COLOR_LANES
+
+
+def block_of(key): return key[:1] if is_beam(key) else object_block_of(key)
+
+
+def beam_points(key, points, convert):
+    if is_color(key): return tuple(points)
+    return tuple((p[0], convert(key[1], p[1]), p[2], *(convert(key[1], h) for h in p[3:])) for p in points)
 
 
 def effect_kinds(track): return tuple(e.kind for e in track.effects)
@@ -190,15 +207,19 @@ def add_track_node(points, seconds, value):
     nodes = list(points)
     same = next((i for i, p in enumerate(nodes) if abs(p[0] - seconds) < 1e-6), None)
     if same is not None:
-        nodes[same] = (nodes[same][0], value, nodes[same][2]); return tuple(nodes), same
-    shape = 'linear'
-    for p in nodes:
-        if p[0] <= seconds: shape = p[2]
-    nodes.append((seconds, value, shape)); nodes.sort(key=lambda p: p[0])
+        nodes[same] = (nodes[same][0], value, *nodes[same][2:]); return tuple(nodes), same
+    tail = ('linear',)
+    if nodes:
+        right = audio_edit._boundary(tuple(nodes), seconds)
+        if nodes[0][0] < seconds < nodes[-1][0]:
+            i = max(i for i, p in enumerate(nodes[:-1]) if p[0] < seconds)
+            nodes[i], right = audio_edit._split_gain(tuple(nodes), i, seconds)
+        tail = right[2:]
+    nodes.append((seconds, value, *tail)); nodes.sort(key=lambda p: p[0])
     return tuple(nodes), next(i for i, p in enumerate(nodes) if p[0] == seconds and p[1] == value)
 
 SNAPS = {'Bar': 4., '1/4': 1., '1/8': .5, '1/16': .25, 'Off': 0.}
-GUTTER, TRACK = 64, 34
+TRACK = 34
 RULER = themes.theme_for().metrics.ruler_height  # Classic reference used by input smokes.
 FLAG_HEIGHT = themes.theme_for().metrics.ruler_flag_height  # Separate tempo/meter rows, above markers and bar labels.
 EDGE = 6  # Pixels from a clip's ends or a note's right edge that resize it.
@@ -372,6 +393,7 @@ class TimelineView(QWidget):
     chords_requested = Signal(bool)
     velocity_requested = Signal(bool)
     audio_files_dropped = Signal(list, float, int)  # Paths, beat, track (-1: a new track): the window adds them one after another.
+    scene_file_dropped = Signal(str, float)  # A Library scene dropped on the Scenes track: path, beat.
     audio_add_requested = Signal(float, int)  # Beat, track: the window asks for a file.
     audio_track_solo_requested = Signal(int)  # Audio track index: the window toggles its solo (not saved).
     track_solos_requested = Signal(list, bool)  # Audio track indices, on: the window solos or unsolos them all.
@@ -383,12 +405,19 @@ class TimelineView(QWidget):
     shown_lane_changed = Signal()
     automate_requested = Signal(object, bool)  # Lane key, on: from Transform Roll '+ ◆' picker.
     clip_template_requested = Signal(str, float)  # Template id, beat (-1.0 appends at end).
+    bars_requested = Signal(str, int)  # 'insert' or 'delete', one-based bar: the window opens the dialog.
 
     def __init__(self):
         super().__init__()
         self.roll_audio_gain_lane = False  # The lane under each audio track (a roll preference).
         self.roll_audio_lane = 'gain'  # What that lane shows: clip gain, track pan or track phase (AW2).
         self.effect_lanes = {}  # Track index -> (effect index, field): that track's lane shows an effect parameter (AW3; not saved).
+        self.collapsed_audio_lanes, self.collapsed_blocks = set(), set()
+        self.audio_lane_height, self.velocity_height = GAIN_LANE, LANE_HEIGHT
+        self._block_layout = (None, ())
+        self.pending_lane_layout_menu = None
+        self.height_save = QTimer(self); self.height_save.setSingleShot(True); self.height_save.setInterval(250)
+        self.height_save.timeout.connect(self.roll_preferences_changed.emit)
         self.selected_audio = None  # Index into project.audio_clips.
         self.audio_solos = frozenset()  # Soloed audio clip indices (the window owns them; not saved).
         self.audio_track_solos = frozenset()  # Soloed audio track indices (the window owns them; not saved).
@@ -398,20 +427,22 @@ class TimelineView(QWidget):
         self.track_scroll = 0.  # Pixels the audio track rows are scrolled up (when they do not all fit).
         self.track_extent = (0., 0.)  # (all rows' height, the height shown).
         self.header_painted = {}  # Track index: the header rectangles last painted (header_hit_targets).
-        self.gain_node = None  # The gain-lane node pressed last (drawn selected).
-        self.track_node = None  # (track, node) of the track lane (pan or phase) pressed last.
         self.gain_strip = LaneStrip(LINE)
         self.meter_level, self.meter_clipped = 0., False
         self.drop_beat, self.dragging_audio = None, False
+        self.dragging_scene = False  # A Library scene over the Scenes track.
         self.drop_track = None  # Track under a file drag (-1: the Add row, a new track).
         self.ask_text = lambda title, label, text: QInputDialog.getText(self, title, label, text=text)  # Smokes replace it.
         self.pending_audio_menu = None
         self.audio_gain_button = QToolButton(self)
-        self.audio_gain_button.setText('Gain'); self.audio_gain_button.setObjectName('audio_gain_lane')
-        self.audio_gain_button.setCheckable(True); self.audio_gain_button.setFixedSize(54, 16)
-        self.audio_gain_button.setToolTip('Show a lane under each audio track: the clips\' gain, or the track\'s pan or phase '
-                                          '(right-click a track or the lane › Lane to choose)')
-        self.audio_gain_button.clicked.connect(lambda checked=False: self.set_audio_gain_lane(self.audio_gain_button.isChecked()))
+        self.audio_gain_button.setText('Gain ▾'); self.audio_gain_button.setObjectName('audio_gain_lane')
+        self.audio_gain_button.setCheckable(True); self.audio_gain_button.setFixedHeight(16)
+        self.audio_gain_button.setToolTip('What the lane under each audio track shows: the clips\' gain, or the track\'s pan or phase. '
+                                          'Choose the shown view again to hide the lane.')
+        self.audio_lane_menu = None
+        self.audio_gain_button.clicked.connect(self.open_audio_lane_menu)
+        self.audio_gain_button.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.audio_gain_button.customContextMenuRequested.connect(lambda point: self.open_audio_lane_menu())
         self.setAcceptDrops(True)
         self.wheel_mapping = wheel_mapping.defaults()
         self.wheel_sensitivity = scroll_mapping.DEFAULT_WHEEL_SENSITIVITY  # Preferences › Controls (UI2).
@@ -432,10 +463,16 @@ class TimelineView(QWidget):
         self.pending_switch_menu = None  # (key, beat, position): opened after the right release.
         self.tool_values = {}
         self.note_click = None
-        self.node_selection = (None, set())  # (lane key, node indices) in the transform roll.
+        self.node_selection = (None, set())  # (lane ref, node indices) across all node lanes.
+        self.node_group = None  # (key, original points, picked, press beat, press gain) during a group drag.
         self.pending_node_gain = None  # (key, points, index, indices): Node gain dialog after the release.
         self.pressed_node = None  # (key, index) when the last press hit an existing node.
         self.lane_target = None  # The lane nodes are pasted into: the last one clicked.
+        self.audio_lane_target = None
+        self.switch_target, self.switch_pick = None, None  # The On/Off lane last clicked; (key, start, end) of the clicked run.
+        self.velocity_focus = False  # The last press was in the velocity lane: ↑↓ change velocity there.
+        self.pending_audio_value = None
+        self.audio_node_group = None
         self.focus_kind = 'notes'  # What Copy/Cut/Delete act on: notes, clips or nodes.
         self.scale, self.scroll = 28., 0.  # Pixels per beat; first visible beat.
         self.row, self.top_pitch = 9, 76  # Note row height; highest visible pitch.
@@ -446,6 +483,7 @@ class TimelineView(QWidget):
         self.pending_note_menu = None
         self.snap = SNAPS['1/16']
         self.hint_text = ''
+        self.gutter = GUTTER_DEFAULT  # Width of the left gutter, dragged on its right edge.
         self.drag = None
         self.selection_rect = None
         self.roll, self.lane_scroll = NOTE_ROLL, 0  # Which roll; transform roll scroll in pixels.
@@ -495,7 +533,7 @@ class TimelineView(QWidget):
             action.setProperty('shortcut_id', name)
             action.setShortcutContext(Qt.ShortcutContext.WidgetShortcut)
             action.triggered.connect(lambda checked=False, slot=slot, name=name: slot() if self.notes_active()
-                                     or (name == 'note_duplicate' and self.focus_kind == 'tracks' and self.track_picks) else None)
+                                     or (name == 'note_duplicate' and self.focus_kind in ('tracks', 'nodes')) else None)
             self.addAction(action)
 
     def notes_active(self):
@@ -514,6 +552,7 @@ class TimelineView(QWidget):
         return True
 
     def duplicate_selection(self):
+        if self.focus_kind == 'nodes': return self.duplicate_nodes()
         if self.focus_kind == 'tracks' and self.track_picks: return self.duplicate_tracks(self.track_picks)
         return self.apply_note_tool(note_tools.duplicate, self.snap_step(self.playhead))
 
@@ -654,11 +693,37 @@ class TimelineView(QWidget):
         return note_tools.snap_pitch(pitch, self.roll_scale, self.roll_scale_root) if self.roll_scale_snap and self.roll_scale != 'Off' else pitch
 
     # Geometry ------------------------------------------------------------------
-    def x_of(self, beats): return GUTTER + (beats - self.scroll) * self.scale
+    def x_of(self, beats): return self.gutter + (beats - self.scroll) * self.scale
     def velocity_lane_rect(self):
         if self.roll != NOTE_ROLL or not self.roll_velocity_lane: return None
-        height = self.velocity_strip.height(LANE_HEIGHT)
-        return QRectF(GUTTER, self.height() - height, max(0, self.width() - GUTTER), height)
+        height = self.velocity_strip.height(self.velocity_height)
+        return QRectF(self.gutter, self.height() - height, max(0, self.width() - self.gutter), height)
+
+    @property
+    def roll_audio_lane_height(self): return self.audio_lane_height
+
+    @roll_audio_lane_height.setter
+    def roll_audio_lane_height(self, value): self.audio_lane_height = min(160, max(32, int(value)))
+
+    @property
+    def roll_velocity_height(self): return self.velocity_height
+
+    @roll_velocity_height.setter
+    def roll_velocity_height(self, value): self.velocity_height = min(200, max(40, int(value)))
+
+    @property
+    def roll_block_height(self): return self.block
+
+    @roll_block_height.setter
+    def roll_block_height(self, value): self.block = min(BLOCK_RANGE[1], max(BLOCK_RANGE[0], int(value)))
+
+    @property
+    def roll_gutter(self): return self.gutter
+
+    @roll_gutter.setter
+    def roll_gutter(self, value):
+        self.gutter = gutter_width(max(GUTTER_RANGE[0], min(GUTTER_RANGE[1], int(value))))
+        self.place_roll_buttons(); self.update()
 
     @property
     def roll_velocity_collapsed(self): return self.velocity_strip.collapsed
@@ -683,10 +748,10 @@ class TimelineView(QWidget):
 
     def velocity_items(self):
         # Bars of notes starting in view, in score order (later notes drawn on top).
-        notes, low, high = self.project.notes, self.beats_at(GUTTER), self.beats_at(self.width())
+        notes, low, high = self.project.notes, self.beats_at(self.gutter), self.beats_at(self.width())
         return [(i, LaneItem(notes[i].start, notes[i].velocity, selected=i in self.note_selection))
                 for i in self.note_index().starting(low - 1e-6, high + 1e-6)
-                if GUTTER <= self.x_of(notes[i].start) <= self.width()]
+                if self.gutter <= self.x_of(notes[i].start) <= self.width()]
 
     def paint_velocity_lane(self, p, c):
         rect = self.velocity_lane_rect()
@@ -699,7 +764,26 @@ class TimelineView(QWidget):
             p.save(); p.setClipRect(rect); p.setPen(QPen(c['accent'], 1, Qt.PenStyle.DashLine))
             p.drawLine(self.drag[2], self.drag[3]); p.restore()
 
-    def beats_at(self, x): return self.scroll + (x - GUTTER) / self.scale
+    def beats_at(self, x): return self.scroll + (x - self.gutter) / self.scale
+    def on_gutter_edge(self, x, y=None):
+        """The gutter's grab zone: its last 3 px, inside the headers, so a node at the clip's first beat
+        (drawn on the edge itself) still takes the click. A header control there (a padded lamp or fx
+        hit area, a full-width gain or phase field) keeps its click."""
+        if not self.gutter - 3 <= x < self.gutter: return False
+        if y is None or self.project is None: return True
+        point = QPointF(x, y)
+        if y < self.metrics.ruler_height: return not self.clip_lamp_rect().adjusted(-4, -4, 4, 4).contains(point)
+        if self.audio_top <= y < self.roll_top:
+            row, part = self.track_at(y)
+            if row is not None and part == 'track' and any(rect is not None and rect.contains(point) for _, rect in self.header_hit_targets(row)):
+                return False
+        return True
+
+    def gutter_hover(self, x, y):
+        """Cursor and tooltip for the gutter edge; True when the pointer is on it."""
+        if not self.on_gutter_edge(x, y): return False
+        self.setToolTip('Drag to widen the track headers; double-click for the default width.')
+        self.setCursor(Qt.CursorShape.SplitHCursor); return True
     @property
     def roll_top(self): return self.audio_end + (ADD_TRACK_ROW if self.has_add_row else 0)
     @property
@@ -720,22 +804,23 @@ class TimelineView(QWidget):
         """One TrackRow per audio track, top to bottom (cached on the tracks tuple). A project
         without tracks shows one empty row for track 0 (track None): a drop there makes 'Audio 1'."""
         tracks = self.project.audio_tracks if self.project is not None else ()
-        key = (tracks, self.roll_audio_gain_lane, self.height(), self.track_scroll)
+        key = (tracks, self.roll_audio_gain_lane, self.height(), self.track_scroll, self.audio_lane_height,
+               self.velocity_height, frozenset(self.collapsed_audio_lanes))
         if self._rows[0] is not None and self._rows[0][0] is tracks and self._rows[0][1:] == key[1:]: return self._rows[1]
         sizes = []
         for track in tracks or (None,):
             height = COLLAPSED_TRACK if track is not None and track.collapsed else AUDIO_TRACK
             sizes.append((track, height, self.roll_audio_gain_lane and height == AUDIO_TRACK))
-        total = float(sum(h + (GAIN_LANE if lane else 0) for _, h, lane in sizes))
-        room = self.height() - self.audio_top - (ADD_TRACK_ROW if tracks else 0) - MIN_ROLL
+        total = float(sum(h + (self.audio_lane_size(t) if lane else 0) for t, (_, h, lane) in enumerate(sizes)))
+        room = self.height() - self.audio_top - (ADD_TRACK_ROW if tracks else 0) - (MIN_ROLL - LANE_HEIGHT + self.velocity_height)
         shown = min(total, max(float(AUDIO_TRACK), float(room)))
         self.track_scroll = min(max(0., self.track_scroll), total - shown)
         rows, y = [], self.audio_top - self.track_scroll
         for t, (track, height, lane) in enumerate(sizes):
             rows.append(TrackRow(t, track, y, height, y + height if lane else None))
-            y += height + (GAIN_LANE if lane else 0)
+            y += height + (self.audio_lane_size(t) if lane else 0)
         self.track_extent = (total, shown)
-        self._rows = ((tracks, self.roll_audio_gain_lane, self.height(), self.track_scroll), rows)
+        self._rows = ((tracks, *key[1:3], self.track_scroll, *key[4:]), rows)
         return rows
 
     def scroll_tracks(self, pixels):
@@ -753,7 +838,7 @@ class TimelineView(QWidget):
         if y >= self.audio_end: return (None, 'add') if self.has_add_row else (None, None)
         for row in self.track_rows():
             if row.top <= y < row.top + row.height: return row, 'track'
-            if row.lane is not None and row.lane <= y < row.lane + GAIN_LANE: return row, 'lane'
+            if row.lane is not None and row.lane <= y < row.lane + self.audio_lane_size(row.index): return row, 'lane'
         return (None, 'add') if self.has_add_row else (None, None)
 
     def add_row_rect(self): return QRectF(0, self.audio_end, self.width(), ADD_TRACK_ROW)
@@ -775,21 +860,30 @@ class TimelineView(QWidget):
     def set_project(self, project, selected_clip):
         if project is not self.project: self.clip_picks = set()  # Indices name other clips after an outside edit.
         old, old_clip = self.project, self.selected_clip
+        external = project is not old and project is not getattr(self, '_emitted', None)
         previous_lanes = self.effect_lanes
         solos = (self.audio_solos, self.audio_track_solos)
-        if project is not old and project is not getattr(self, '_emitted', None):
+        if external:
+            self.audio_node_group = None; self.pending_audio_value = None
+            if self.drag and self.drag[0] == 'audio-node-box': self.drag = None; self.selection_rect = None
             self.track_picks, self.track_anchor = set(), None  # Undo, Redo or another project: indices may name other tracks.
-        if old is None or track_layout(old) != track_layout(project):
+        self.project, self.selected_clip = project, selected_clip
+        layout_changed = self.drop_stale_refs(old, project, old_clip, external)
+        if layout_changed:
             self.track_meters, self.track_clipped = [], set()  # Tracks added, removed or reordered: meters start again.
             self.effect_lanes = {}  # Effect lanes name tracks by index.
-        if project is not old and project is not getattr(self, '_emitted', None):
-            self.track_node = None  # Undo or another project: node indices may name other nodes.
+            self.collapsed_audio_lanes.clear()
+        if external:
             if old is not None:  # Undo/Redo changed a chain: its effect lane may name another effect.
                 self.effect_lanes = {t: lane for t, lane in self.effect_lanes.items()
                                      if t < len(old.audio_tracks) and t < len(project.audio_tracks)
                                      and effect_kinds(old.audio_tracks[t]) == effect_kinds(project.audio_tracks[t])}
-            if self.drag and self.drag[0] == 'track-lane': self.drag = None
-        self.project, self.selected_clip = project, selected_clip
+            if self.drag and self.drag[0] in ('audio-gain', 'track-lane', 'audio-segment', 'audio-handle', 'audio-bend'): self.drag = None
+        if external or selected_clip != old_clip:
+            self.node_group = None  # The clip or lane may have changed under the drag.
+            if self.drag and self.drag[0] in ('node', 'node-box', 'segment', 'bend', 'handle', 'switch'):
+                self.drag = None; self.selection_rect = None
+        self.prune_node_selection()
         if self.effect_lanes != previous_lanes: self.shown_lane_changed.emit()
         blocked = self.roll_chords.blockSignals(True)
         self.roll_chords.setChecked(project.chords); self.roll_chords.blockSignals(blocked)
@@ -805,6 +899,80 @@ class TimelineView(QWidget):
         if project is not old or selected_clip != old_clip or solos != getattr(self, '_shown_solos', None) or self.effect_lanes != previous_lanes:
             self._shown_solos = solos
             self.update()
+
+    def drop_stale_refs(self, old, project, old_clip, external):
+        layout = old is None or track_layout(old) != track_layout(project)
+        changed_clip = self.selected_clip != old_clip
+        if self.collapsed_blocks:
+            # Block keys name objects and steps by position: another clip, or objects added, removed or
+            # reordered, may give a key to a different block (AN2L review).
+            beam_collapsed = self.collapsed_blocks & {('beam',)}
+            before = old.clips[old_clip] if old is not None and 0 <= old_clip < len(old.clips) else None
+            if changed_clip or before is None or self.clip is None: self.collapsed_blocks.clear()
+            elif before is not self.clip:
+                titles = {b.key: b.title for b in blocks(before, include=tuple(self.collapsed_blocks))}
+                now = {b.key: b.title for b in blocks(self.clip, include=tuple(self.collapsed_blocks))}
+                self.collapsed_blocks = {k for k in self.collapsed_blocks if k in now and titles.get(k) == now[k]}
+            self.collapsed_blocks |= beam_collapsed
+        if external and not changed_clip and old is not None:
+            a = old.clips[old_clip] if 0 <= old_clip < len(old.clips) else None
+            b = self.clip
+            # Lane Undo replaces the clip's content without changing which clip it is.
+            changed_clip = a is None or b is None or replace(a, settings=b.settings, lanes=b.lanes) != b
+        def stale(ref):
+            if ref is None: return False
+            if ref[0] == 'audio-gain':
+                i = ref[1]
+                return (layout or not 0 <= i < len(old.audio_clips) or not 0 <= i < len(project.audio_clips)
+                        or replace(old.audio_clips[i], gain_points=project.audio_clips[i].gain_points) != project.audio_clips[i])
+            if ref[0] == 'track-lane':
+                t = ref[1]
+                return (layout or not 0 <= t < len(old.audio_tracks) or not 0 <= t < len(project.audio_tracks)
+                        or effect_kinds(old.audio_tracks[t]) != effect_kinds(project.audio_tracks[t]))
+            if ref[0] == 'beam': return False
+            return changed_clip
+        if stale(self.node_selection[0]): self.node_selection = (None, set())
+        for name in ('lane_target', 'audio_lane_target', 'switch_target'):
+            if stale(getattr(self, name)): setattr(self, name, None)
+        for name in ('pressed_node', 'pending_node_gain', 'pending_audio_value', 'switch_pick'):
+            value = getattr(self, name)
+            if value is not None and stale(value[0]): setattr(self, name, None)
+        if self.drag:
+            kind = self.drag[0]
+            ref = (('audio-gain', self.drag[1]) if kind == 'audio-gain' else
+                   ('track-lane', self.drag[1], self.drag[6]) if kind == 'track-lane' else
+                   self.drag[1] if kind in ('audio-node-box', 'audio-segment', 'audio-handle', 'audio-bend', 'node', 'node-box', 'segment', 'bend', 'handle', 'switch') else None)
+            if stale(ref):
+                self.drag = None; self.selection_rect = None; self.node_group = self.audio_node_group = None
+                self.setCursor(Qt.CursorShape.ArrowCursor)
+        return layout
+
+    def node_lane_points(self, ref):
+        """Points of a shown lane, or None when its reference no longer names one."""
+        if ref is None or self.project is None: return None
+        try:
+            if ref[0] == 'audio-gain':
+                index = ref[1]
+                if not 0 <= index < len(self.project.audio_clips): return None
+                clip = self.project.audio_clips[index]
+                if self.lane_for(clip.track) != 'gain' or self.gain_lane_rect(clip.track) is None: return None
+                return clip.gain_points
+            if ref[0] == 'track-lane':
+                _, t, lane = ref
+                if not 0 <= t < len(self.project.audio_tracks) or self.lane_for(t) != lane or self.gain_lane_rect(t) is None: return None
+                return track_lane_points(self.project.audio_tracks[t], lane)
+            if is_beam(ref):
+                return beam_points(ref, self.beam_lane(ref).points, beam_lanes.to_roll)
+            return get_points(self.clip, ref) if self.clip is not None else None
+        except (IndexError, KeyError, ValueError): return None
+
+    def prune_node_selection(self):
+        """Drop selected node indices the current clip's lane no longer has."""
+        key, picked = self.node_selection
+        if key is None: return
+        points = self.node_lane_points(key)
+        selection = (None, set()) if not points else (key, {i for i in picked if 0 <= i < len(points)})
+        if selection != self.node_selection: self.node_selection = selection; self.update()
 
     def set_playhead(self, beats, *, follow=True):
         if beats == self.playhead: return  # A project edit can refresh a stationary playhead.
@@ -831,7 +999,7 @@ class TimelineView(QWidget):
             span = (min(item.start for item in items), max(item.end for item in items))
         else:
             span = (0., self.project.end_beats)
-        self.scroll, self.scale = zoom_fit(span, self.width(), GUTTER)
+        self.scroll, self.scale = zoom_fit(span, self.width(), self.gutter)
         self.update()
 
     def resizeEvent(self, event):
@@ -850,6 +1018,8 @@ class TimelineView(QWidget):
         if rect is not None: self.roll_velocity.move(4, int(rect.top()) + 4)
         self.audio_gain_button.move(4, int(self.audio_end) + 1 if self.has_add_row else int(self.audio_top + AUDIO_TRACK - 19))
         blocked = self.audio_gain_button.blockSignals(True)
+        self.audio_gain_button.setText(AUDIO_LANE_LABELS[self.roll_audio_lane] + ' ▾')
+        self.audio_gain_button.setFixedWidth(self.audio_gain_button.fontMetrics().horizontalAdvance('Phase ▾') + 16)
         self.audio_gain_button.setChecked(self.roll_audio_gain_lane); self.audio_gain_button.blockSignals(blocked)
 
     def set_roll(self, roll):
@@ -863,16 +1033,107 @@ class TimelineView(QWidget):
         return self.project.clips[self.selected_clip]
 
     def lane_blocks(self):
+        """Project Beam first while it has a lane, then the clip's blocks."""
+        if self.project is None: return ()
         clip = self.clip
-        return blocks(clip) if clip is not None else ()
+        beams = (('beam', 'Beam', self.project.beam),)
+        beam = tuple(Block((kind,), title, tuple((kind, name) for name in beam_lanes.BEAM_LANES))
+                     for kind, title, lanes in beams if lanes)
+        return beam + (blocks(clip) if clip is not None else ())
+
+    def audio_lane_size(self, t):
+        return COLLAPSED_HEIGHT if t in self.collapsed_audio_lanes else self.audio_lane_height
+
+    def set_block_collapsed(self, key, collapsed):
+        if collapsed:
+            self.collapsed_blocks.add(key)
+            # A hidden lane takes no keys: drop selections and targets inside it (AN2L review).
+            inside = lambda ref: ref is not None and ref[0] not in ('audio-gain', 'track-lane') and block_of(ref) == key
+            if inside(self.node_selection[0]): self.node_selection = (None, set())
+            if inside(self.lane_target): self.lane_target = None
+            if inside(self.switch_target): self.switch_target = self.switch_pick = None
+            if self.pending_node_gain is not None and inside(self.pending_node_gain[0]): self.pending_node_gain = None
+        else: self.collapsed_blocks.discard(key)
+        self.pressed_node = None
+        self.drag = None; self.selection_rect = None
+        self.lane_scroll = min(self.lane_scroll, self.lane_room()); self.update()
+
+    def set_audio_lane_collapsed(self, t, collapsed):
+        if collapsed:
+            self.collapsed_audio_lanes.add(t)
+            def inside(ref):  # A ref into track t's lane slot.
+                if ref is None or ref[0] not in ('audio-gain', 'track-lane'): return False
+                if ref[0] == 'track-lane': return ref[1] == t
+                return 0 <= ref[1] < len(self.project.audio_clips) and self.project.audio_clips[ref[1]].track == t
+            if inside(self.node_selection[0]): self.node_selection = (None, set())
+            if inside(self.audio_lane_target): self.audio_lane_target = None
+            if self.pending_audio_value is not None and inside(self.pending_audio_value[0]): self.pending_audio_value = None
+        else: self.collapsed_audio_lanes.discard(t)
+        self.pressed_node = None
+        self.drag = None; self.selection_rect = None
+        self.place_roll_buttons(); self.update()
+
+    def build_lane_layout_menu(self, kind, target):
+        audio = kind == 'audio'
+        collapsed = target in (self.collapsed_audio_lanes if audio else self.collapsed_blocks)
+        menu = QMenu(self)
+        action = menu.addAction('Expand lane' if collapsed else 'Collapse lane')
+        action.setObjectName('expand_lane' if collapsed else 'collapse_lane')
+        setter = self.set_audio_lane_collapsed if audio else self.set_block_collapsed
+        action.triggered.connect(lambda checked=False: setter(target, not collapsed))
+        return menu
+
+    def lane_layout_press(self, event, x, y):
+        row, part = self.track_at(y)
+        if part == 'lane':
+            kind, target, collapsed = 'audio', row.index, row.index in self.collapsed_audio_lanes
+        elif self.roll == TRANSFORM_ROLL:
+            block, rect = self.block_at(y, collapsed=True)
+            if block is None: return False
+            kind, target, collapsed = 'block', block.key, block.key in self.collapsed_blocks
+        else: return False
+        if event.button() == Qt.MouseButton.RightButton and (x < self.gutter or collapsed):
+            self.pending_lane_layout_menu = (kind, target, event.globalPosition().toPoint()); return True
+        if collapsed:
+            if event.button() == Qt.MouseButton.LeftButton:
+                setter = self.set_audio_lane_collapsed if kind == 'audio' else self.set_block_collapsed
+                setter(target, False)
+            return True
+        return False
+
+    def paint_lane_collapsed(self, p, c, rect, label):
+        rect = QRectF(0, rect.top(), self.width(), rect.height())
+        p.save(); p.setClipRect(rect, Qt.ClipOperation.IntersectClip)
+        p.fillRect(rect, c['background'])
+        p.setPen(QPen(c['grid'], self.metrics.lane_stroke)); p.drawLine(rect.topLeft(), rect.topRight())
+        p.setOpacity(self.metrics.lane_label_opacity); p.setPen(c['text'])
+        p.drawText(rect.adjusted(self.gutter + 6, 0, -6, 0), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, label)
+        p.restore()
 
     def lane_room(self):
         """Largest transform-roll scroll that still shows the last block."""
-        return max(0, len(self.lane_blocks()) * self.block - (self.height() - self.roll_top - LANES_TOP))
+        layout = self.block_offsets()
+        total = sum(layout[-1]) if layout else 0
+        return max(0, total - (self.height() - self.roll_top - LANES_TOP))
+
+    def block_offsets(self):
+        # Cheap per call: the clip by identity, and whether the project Beam block shows.
+        clip = self.clip
+        key = (clip, bool(self.project is not None and self.project.beam),
+               self.block, frozenset(self.collapsed_blocks))
+        cached = self._block_layout[0]
+        if cached is None or cached[0] is not key[0] or cached[1:] != key[1:]:
+            layout, top = [], 0
+            for block in self.lane_blocks():
+                height = COLLAPSED_HEIGHT if block.key in self.collapsed_blocks else self.block
+                layout.append((top, height)); top += height
+            self._block_layout = (key, tuple(layout))
+        return self._block_layout[1]
 
     def block_rect(self, index):
-        top = self.roll_top + LANES_TOP + index * self.block - self.lane_scroll
-        return QRectF(GUTTER, top, max(1., self.width() - GUTTER), self.block - 6)
+        offset, height = self.block_offsets()[index]
+        top = self.roll_top + LANES_TOP + offset - self.lane_scroll
+        return QRectF(self.gutter, top, max(1., self.width() - self.gutter), height if height == COLLAPSED_HEIGHT else height - 6)
 
     def gain_y(self, rect, gain):
         low, high = GAIN_RANGE; body = rect.adjusted(0, LEGEND, 0, -3)
@@ -884,29 +1145,30 @@ class TimelineView(QWidget):
 
     def active_key(self, block):
         key = self.active.get(block.key)
-        if key not in block.keys or not get_points(self.clip, key):
-            key = next((k for k in block.keys if get_points(self.clip, k)), block.keys[0])
+        if key not in block.keys or not self.node_lane_points(key) and not (is_beam(key) and self.beam_lane(key).function):
+            key = next((k for k in block.keys if self.node_lane_points(k) or (is_beam(k) and self.beam_lane(k).function)), block.keys[0])
         return key
 
     def legend_rects(self, block, rect):
         """(key, rect) for each name in the block's legend, left to right."""
         metrics, x, result = QFontMetrics(self.font()), rect.left() + 4, []
         for key in block.keys:
-            width = metrics.horizontalAdvance(lane_label(self.clip, key)) + 10
+            width = metrics.horizontalAdvance(self.lane_label(key)) + 10
             result.append((key, QRectF(x, rect.top() + 1, width, LEGEND - 2))); x += width + 4
         return result
 
-    def node_points(self, rect, points):
-        start = self.clip.start
-        return [QPointF(self.x_of(start + p[0]), self.gain_y(rect, p[1])) for p in points]
+    def node_points(self, rect, points, key=None):
+        start = self.lane_origin(key)
+        return [QPointF(self.x_of(start + p[0]), self.gain_y(rect, 0. if is_color(key) else p[1])) for p in points]
 
     def show_lane(self, key):
         """Switch to the transform roll with key's block in view and its line selected."""
+        self.collapsed_blocks.discard(block_of(key))
         self.active[block_of(key)] = key; self.set_roll(TRANSFORM_ROLL)
         for index, block in enumerate(self.lane_blocks()):
             if block.key == block_of(key):
                 rect = self.block_rect(index)
-                if rect.top() < self.roll_top + LANES_TOP or rect.bottom() > self.height(): self.lane_scroll = min(index * self.block, self.lane_room())
+                if rect.top() < self.roll_top + LANES_TOP or rect.bottom() > self.height(): self.lane_scroll = min(self.block_offsets()[index][0], self.lane_room())
         self.update()
 
     def marker_rect(self, index):
@@ -929,7 +1191,7 @@ class TimelineView(QWidget):
         return QRectF(self.x_of(beat), 0 if kind == 'tempo' else height, self.metrics.ruler_flag_width, height)
 
     def flag_hit(self, x, y):
-        if x < GUTTER: return None
+        if x < self.gutter: return None
         return next(((kind, i) for kind, i, beat, _ in reversed(self.flags())
                      if self.flag_rect(kind, beat).contains(QPointF(x, y))), None)
 
@@ -966,6 +1228,13 @@ class TimelineView(QWidget):
         buttons.accepted.connect(dialog.accept); buttons.rejected.connect(dialog.reject); layout.addWidget(buttons)
         if dialog.exec() == QDialog.DialogCode.Accepted: self.change_map('meter', bar, (count.value(), int(unit.currentText())))
 
+    def bar_line_near(self, beat):
+        """The one-based bar whose start line is nearest beat."""
+        meter = Meter(self.project.meter_changes)
+        bar, offset = meter.bar_of(beat)
+        bar = int(bar) + round(float(offset) / float(meter.beats_per_bar_at(beat)))
+        return max(1, bar + 1)
+
     def build_ruler_menu(self, beat, flag=None):
         if flag is not None:
             kind, index = flag
@@ -979,6 +1248,11 @@ class TimelineView(QWidget):
         menu.addSeparator()
         menu.addAction('Tempo change here…').triggered.connect(lambda: self.edit_tempo(self.snapped(beat)))
         menu.addAction('Time signature here…').triggered.connect(lambda: self.edit_meter(bar))
+        menu.addSeparator()
+        insert_bars = menu.addAction('Insert bars…')
+        insert_bars.setShortcuts(key_sequences('insert_bars'))
+        insert_bars.triggered.connect(lambda: self.bars_requested.emit('insert', bar + 1))
+        menu.addAction('Delete bars…').triggered.connect(lambda: self.bars_requested.emit('delete', bar + 1))
         if flag is None:
             flag = next(((k, i) for k, i, b, _ in self.flags() if abs(b - beat) < 1e-8), None)
         if flag is not None:
@@ -998,7 +1272,7 @@ class TimelineView(QWidget):
                 for beat in meter.bar_lines(max(0., self.scroll), self.beats_at(self.width()))]
 
     def marker_hit(self, x, y):
-        if x < GUTTER: return None
+        if x < self.gutter: return None
         return next((i for i in reversed(range(len(self.project.markers)))
                      if self.marker_rect(i).contains(QPointF(x, y))), None)
 
@@ -1047,9 +1321,11 @@ class TimelineView(QWidget):
 
     def static_key(self):
         """What the static layer shows besides the project (compared by identity in paintEvent)."""
-        return (self.width(), self.height(), self.devicePixelRatioF(), self.scroll, self.scale,
+        # The first three (size and pixel ratio) decide whether paintEvent can reuse its pixmap.
+        return (self.width(), self.height(), self.devicePixelRatioF(), self.gutter, self.scroll, self.scale,
                 self.row, self.top_pitch, self.roll, self.lane_scroll, self.block, tuple(self.colors.items()),
-                self.font().key(), self.roll_audio_gain_lane, self.roll_velocity_lane, self.roll_velocity_collapsed, media_generation())
+                self.font().key(), self.roll_audio_gain_lane, self.roll_velocity_lane, self.roll_velocity_collapsed,
+                self.audio_lane_height, self.velocity_height, frozenset(self.collapsed_blocks), frozenset(self.collapsed_audio_lanes), media_generation())
 
     @guarded_paint
     def paintEvent(self, event):
@@ -1082,12 +1358,12 @@ class TimelineView(QWidget):
     def playhead_line_rect(self):
         """Where the playhead line is drawn (its pixel column, a little wider), or None off view."""
         x = self.x_of(self.playhead)
-        return QRectF(int(x) - 2, 0, 5, self.height()) if x >= GUTTER else None
+        return QRectF(int(x) - 2, 0, 5, self.height()) if x >= self.gutter else None
 
     def pill_rect(self, name, x, y, flip, metrics):
         width, height = metrics.horizontalAdvance(name) + 10, metrics.height() + 4
         if flip and x + width > self.width() - 2: x -= width + 8
-        x = max(GUTTER + 2, min(x, self.width() - width - 2))
+        x = max(self.gutter + 2, min(x, self.width() - width - 2))
         y = max(self.roll_top + 2, min(y, self.height() - height - 2))
         return QRectF(x, y, width, height)
 
@@ -1109,12 +1385,17 @@ class TimelineView(QWidget):
         """Drawn over the static layer on every paint: the playhead, the chord pills and the meter."""
         h = self.height()
         x = self.x_of(self.playhead)
-        if x >= GUTTER:
+        if x >= self.gutter:
             # The velocity lane is drawn over the playhead in a full repaint: stop the line above it.
             p.save(); p.setClipRect(QRectF(0, 0, self.width(), self.note_bottom()))
             p.setPen(QPen(c.get('playhead', c['text']), 1)); p.drawLine(int(x), 0, int(x), h); p.restore()
         if self.roll == NOTE_ROLL:
             self.paint_chord_labels(p, c)
+        if self.dragging_scene and self.drop_beat is not None:
+            x = self.x_of(self.drop_beat)
+            if x >= self.gutter:
+                p.setPen(QPen(c['accent'], 2))
+                p.drawLine(QPointF(x, self.metrics.ruler_height), QPointF(x, self.audio_top))
         self.paint_meter(p, c)
 
     def paint_static(self, p, c):
@@ -1127,13 +1408,13 @@ class TimelineView(QWidget):
         lowest = self.pitch_at(self.note_bottom()) if self.roll == NOTE_ROLL else PITCH_RANGE[1] + 1  # No note rows in the transform roll.
         for pitch in range(max(PITCH_RANGE[0], lowest), min(PITCH_RANGE[1], self.top_pitch) + 1):
             y = self.y_of(pitch)
-            if pitch % 12 in (1, 3, 6, 8, 10): p.fillRect(QRectF(GUTTER, y, w - GUTTER, self.row), faint)
+            if pitch % 12 in (1, 3, 6, 8, 10): p.fillRect(QRectF(self.gutter, y, w - self.gutter, self.row), faint)
             if self.roll_scale != 'Off' and note_tools.in_scale(pitch, self.roll_scale, self.roll_scale_root):
                 tint = QColor(c['accent']); tint.setAlpha(m.scale_root_alpha if pitch % 12 == self.roll_scale_root else m.scale_note_alpha)
-                p.fillRect(QRectF(GUTTER, y, w - GUTTER, self.row), tint)
+                p.fillRect(QRectF(self.gutter, y, w - self.gutter, self.row), tint)
             if pitch % 12 == 0:
-                p.setPen(dim); p.drawLine(GUTTER, int(y + self.row), w, int(y + self.row))
-                label = QRectF(2, y - 2, GUTTER - 6, self.row + 4)
+                p.setPen(dim); p.drawLine(self.gutter, int(y + self.row), w, int(y + self.row))
+                label = QRectF(2, y - 2, self.gutter - 6, self.row + 4)
                 if label.top() > self.roll_chords.geometry().bottom():
                     p.setPen(c['text']); p.drawText(label, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, note_name(pitch))
         p.restore()
@@ -1141,7 +1422,7 @@ class TimelineView(QWidget):
         first, last = int(self.scroll), int(self.beats_at(w)) + 1
         for beat in range(max(0, first), last + 1):
             x = int(self.x_of(beat))
-            if x < GUTTER: continue
+            if x < self.gutter: continue
             p.setPen(faint)
             p.drawLine(x, m.ruler_height, x, h)
         meter = Meter(self.project.meter_changes)
@@ -1156,11 +1437,11 @@ class TimelineView(QWidget):
             band = QColor(c['accent']); band.setAlpha(m.loop_alpha); p.fillRect(QRectF(a, 0, b - a, m.ruler_height), band)
         p.setPen(c['grid']); p.drawLine(0, m.ruler_height, w, m.ruler_height); p.drawLine(0, self.roll_top, w, self.roll_top)
         p.drawLine(0, self.audio_top, w, self.audio_top)
-        p.setPen(c['text']); p.drawText(QRectF(2, m.ruler_height, GUTTER - 6, TRACK), Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, 'Scenes')
+        p.setPen(c['text']); p.drawText(QRectF(2, m.ruler_height, self.gutter - 6, TRACK), Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, 'Scenes')
         # Clips.
         for index, clip in enumerate(self.project.clips):
             rect = QRectF(self.x_of(clip.start), m.ruler_height + 3, clip.length * self.scale, TRACK - 6)
-            if rect.right() < GUTTER or rect.left() > w: continue
+            if rect.right() < self.gutter or rect.left() > w: continue
             tint = self.clip_color(clip.color); silent = clip.muted or bool(self.audio_solos or self.audio_track_solos)
             picked = index == self.selected_clip or index in self.clip_picks
             alpha = m.scene_picked_alpha if picked else m.scene_alpha
@@ -1181,18 +1462,19 @@ class TimelineView(QWidget):
         self.paint_audio_track(p, c)
         if self.roll == TRANSFORM_ROLL: self.paint_lanes(p, c)
         # Notes.
-        p.setClipRect(QRectF(GUTTER, self.roll_top, w - GUTTER, self.note_bottom() - self.roll_top))
+        p.setClipRect(QRectF(self.gutter, self.roll_top, w - self.gutter, self.note_bottom() - self.roll_top))
         if self.roll == NOTE_ROLL:
             visible = self.visible_notes()
             self.paint_notes(p, c, visible)
             self.paint_note_overlaps(p, c, visible)
             self.paint_dropped_voices(p, c)
+            self.dim_frequency_notes(p, c, visible)
         if self.selection_rect is not None:
             fill = QColor(c['accent']); fill.setAlpha(m.selection_alpha)
             p.fillRect(self.selection_rect, fill)
             p.setPen(QPen(c['accent'], 1, Qt.PenStyle.DashLine)); p.drawRect(self.selection_rect)
         p.setClipping(False)
-        p.save(); p.setClipRect(QRectF(GUTTER, 0, w - GUTTER, m.ruler_height))
+        p.save(); p.setClipRect(QRectF(self.gutter, 0, w - self.gutter, m.ruler_height))
         for index, (beat, name) in enumerate(self.project.markers):
             rect = self.marker_rect(index)
             p.fillRect(rect, c['grid']); p.setPen(c['accent'])
@@ -1201,7 +1483,7 @@ class TimelineView(QWidget):
             if 'accent_text' in c: p.setPen(c['accent_text'])  # Modern: a caption colour that reads on the flag fill.
             p.drawText(rect.adjusted(m.marker_text_inset, 0, 0, 0), Qt.AlignmentFlag.AlignVCenter, text)
         p.restore()
-        p.save(); p.setClipRect(QRectF(GUTTER, 0, w - GUTTER, 2 * m.ruler_flag_height))
+        p.save(); p.setClipRect(QRectF(self.gutter, 0, w - self.gutter, 2 * m.ruler_flag_height))
         flag_font = QFont(self.font()); flag_font.setPixelSize(themes.for_widget(self).fonts.timeline_small_px); p.setFont(flag_font)
         for kind, index, beat, label in self.flags():
             rect = self.flag_rect(kind, beat)
@@ -1212,7 +1494,7 @@ class TimelineView(QWidget):
         # it covers the playhead, which paint_dynamic stops above it.
         self.selection_pill = self.selection_pill_args()
         self.paint_velocity_lane(p, c)
-        p.fillRect(QRectF(0, m.ruler_height, GUTTER - 2, 1), c['grid'])
+        p.fillRect(QRectF(0, m.ruler_height, self.gutter - 2, 1), c['grid'])
 
     def note_rect(self, note, start=None):
         start = note.start if start is None else start
@@ -1225,10 +1507,36 @@ class TimelineView(QWidget):
         The index narrows the search to notes whose span reaches the view (with the 2-pixel
         minimum width as margin); the exact rectangle test decides, as before.
         """
-        room = QRectF(GUTTER, self.roll_top, self.width() - GUTTER, self.note_bottom() - self.roll_top)
+        room = QRectF(self.gutter, self.roll_top, self.width() - self.gutter, self.note_bottom() - self.roll_top)
         notes = self.project.notes
-        low, high = self.beats_at(GUTTER) - 2. / self.scale - 1e-6, self.beats_at(self.width()) + 1e-6
+        low, high = self.beats_at(self.gutter) - 2. / self.scale - 1e-6, self.beats_at(self.width()) + 1e-6
         return [(i, notes[i]) for i in self.note_index().overlapping(low, high) if self.note_rect(notes[i]).intersects(room)]
+
+    def frequency_spans(self):
+        """Frequency clip intervals, indexed once per immutable project."""
+        cached = getattr(self, '_frequency_spans', None)
+        if cached is None or cached[0] is not self.project:
+            spans = tuple((clip.start, clip.end) for clip in self.project.clips if clip.settings.drive == 'frequency')
+            self._frequency_spans = (self.project, spans, tuple(a for a, b in spans), tuple(b for a, b in spans))
+        return self._frequency_spans[1:]
+
+    def frequency_at(self, beat):
+        spans, starts, ends = self.frequency_spans()
+        i = bisect_right(starts, beat) - 1
+        return i >= 0 and beat < ends[i]
+
+    def dim_frequency_notes(self, p, c, visible):
+        spans, starts, ends = self.frequency_spans()
+        if not spans: return
+        fill = QColor(c['background']); fill.setAlpha(255 - self.metrics.parked_lane_alpha)
+        for _, note in visible:
+            i = bisect_right(ends, note.start)
+            while i < len(spans) and starts[i] < note.end:
+                start, end = max(note.start, starts[i]), min(note.end, ends[i])
+                rect = self.note_rect(note)
+                rect.setLeft(self.x_of(start)); rect.setRight(self.x_of(end))
+                p.fillRect(rect, fill)
+                i += 1
 
     def paint_notes(self, p, c, visible):
         m = self.metrics
@@ -1283,6 +1591,13 @@ class TimelineView(QWidget):
     def paint_dropped_voices(self, p, c):
         m = self.metrics
         notes = self.project.notes
+        p.save()
+        spans = self.frequency_spans()[0]
+        if spans:
+            region = QRegion(QRectF(self.gutter, self.roll_top, self.width() - self.gutter, self.note_bottom() - self.roll_top).toAlignedRect())
+            for start, end in spans:
+                region -= QRegion(QRectF(self.x_of(start), self.roll_top, (end - start) * self.scale, self.note_bottom() - self.roll_top).toAlignedRect())
+            p.setClipRegion(region, Qt.ClipOperation.IntersectClip)
         for index, beat in self.dropped_voices():
             if index >= len(notes): continue
             rect = self.note_rect(notes[index], beat)
@@ -1295,9 +1610,11 @@ class TimelineView(QWidget):
             p.drawLine(QPointF(rect.left(), rect.top()), QPointF(rect.left(), rect.bottom()))
             if rect.width() >= 18 and self.row >= 8:
                 p.drawText(rect.adjusted(3, -2, -2, 2), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, '×')
+        p.restore()
 
     def playhead_chord(self):
         if self.project is None or not self.project.chords: return ''
+        if self.frequency_at(self.playhead): return ''
         return chord_name(sounding_pitches(self.project.notes, self.playhead, self.chord_layout()))
 
     def selection_chord(self):
@@ -1321,7 +1638,7 @@ class TimelineView(QWidget):
 
     def paint_chord_labels(self, p, c):
         p.save()
-        p.setClipRect(QRectF(GUTTER, self.roll_top, self.width() - GUTTER, self.note_bottom() - self.roll_top))
+        p.setClipRect(QRectF(self.gutter, self.roll_top, self.width() - self.gutter, self.note_bottom() - self.roll_top))
         p.setFont(self.pill_font())
         self.paint_chord_pill(p, c, self.playhead_chord(), self.x_of(self.playhead) + 4, self.roll_top + 2, flip=True)
         selection = getattr(self, 'selection_pill', None)
@@ -1329,7 +1646,8 @@ class TimelineView(QWidget):
         p.restore()
 
     def dropped_voice_tooltip(self, x, y):
-        if self.roll != NOTE_ROLL or x < GUTTER or y < self.roll_top or y >= self.note_bottom(): return ''
+        if self.roll != NOTE_ROLL or x < self.gutter or y < self.roll_top or y >= self.note_bottom(): return ''
+        if self.frequency_at(self.beats_at(x)): return ''
         for index, beat in self.dropped_voices():
             if self.note_rect(self.project.notes[index], beat).contains(QPointF(x, y)):
                 return 'Voice dropped: more than 8 notes sound here'
@@ -1342,51 +1660,62 @@ class TimelineView(QWidget):
         p.save(); p.setClipRect(QRectF(0, top, w, h - top))
         shown = self.lane_blocks()
         self.lane_scroll = min(self.lane_scroll, self.lane_room())  # Blocks may have gone since the last scroll.
-        if clip is None or not shown:
+        if not shown:
             p.setPen(c['text'])
-            p.drawText(QRectF(GUTTER + 8, top + 2, w - GUTTER - 16, 60), int(Qt.AlignmentFlag.AlignLeft) | int(Qt.TextFlag.TextWordWrap),
+            p.drawText(QRectF(self.gutter + 8, top + 2, w - self.gutter - 16, 60), int(Qt.AlignmentFlag.AlignLeft) | int(Qt.TextFlag.TextWordWrap),
                        'No automation in this clip. Right-click a number in SCENE, Transform or MIX › Automate to add a gain lane here,'
                        ' or an object or transform row › Automate On/Off.')
             p.restore(); return
         faint = QColor(c['grid']); faint.setAlpha(m.lane_grid_alpha)
-        clip_left, clip_right = self.x_of(clip.start), self.x_of(clip.end)
+        clip_left, clip_right = self.x_of(self.lane_origin(('shape',))), self.x_of(self.lane_origin(('shape',)) + self.lane_length(('shape',)))
         metrics = QFontMetrics(self.font())
         for index, block in enumerate(shown):
             rect = self.block_rect(index)
             if rect.bottom() < top or rect.top() > h: continue
+            if block.key in self.collapsed_blocks:
+                self.paint_lane_collapsed(p, c, rect, block.title); continue
+            span_key = block.keys[0]
+            clip_left, clip_right = self.x_of(self.lane_origin(span_key)), self.x_of(self.lane_origin(span_key) + self.lane_length(span_key))
             shade = QColor(c['accent']); shade.setAlpha(m.lane_shade_alpha)
-            left = max(GUTTER, clip_left); p.fillRect(QRectF(left, rect.top(), max(0., min(w, clip_right) - left), rect.height()), shade)
+            left = max(self.gutter, clip_left); p.fillRect(QRectF(left, rect.top(), max(0., min(w, clip_right) - left), rect.height()), shade)
             p.setPen(c['grid']); p.drawRect(rect)
             p.setPen(c['text'])
-            p.drawText(QRectF(2, rect.top() + LEGEND, GUTTER - 6, rect.height() - LEGEND),
+            p.drawText(QRectF(2, rect.top() + LEGEND, self.gutter - 6, rect.height() - LEGEND),
                        Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
-                       metrics.elidedText(block.title.split(' › ')[-1], Qt.TextElideMode.ElideRight, GUTTER - 6))
+                       metrics.elidedText(block.title.split(' › ')[-1], Qt.TextElideMode.ElideRight, self.gutter - 6))
             active = self.active_key(block)
             title = QRectF(rect.right() - metrics.horizontalAdvance(block.title) - 8, rect.top() + 1, metrics.horizontalAdvance(block.title) + 4, LEGEND - 2)
             p.setPen(c['text']); p.drawText(title, Qt.AlignmentFlag.AlignCenter, block.title)
             for slot, (key, chip) in enumerate(self.legend_rects(block, rect)):
-                lanes = themes.for_widget(self).lane_colors; color = QColor(lanes[slot % len(lanes)]); points = get_points(clip, key)
-                if not points: color.setAlpha(m.empty_lane_alpha)
+                lanes = themes.for_widget(self).lane_colors; color = QColor(lanes[slot % len(lanes)]); points = self.node_lane_points(key)
+                if not points and not (is_beam(key) and self.beam_lane(key).function): color.setAlpha(m.empty_lane_alpha)
                 elif is_parked(key): color.setAlpha(m.parked_lane_alpha)  # Parked (object Replace): kept, no effect.
                 if key == active: p.fillRect(chip, QColor(color.red(), color.green(), color.blue(), m.active_chip_alpha))
-                p.setPen(c.get('muted', color) if not points or is_parked(key) else color)
-                p.drawText(chip, Qt.AlignmentFlag.AlignCenter, lane_label(clip, key))
+                p.setPen(c.get('muted', color) if (not points and not (is_beam(key) and self.beam_lane(key).function)) or is_parked(key) else color)
+                p.drawText(chip, Qt.AlignmentFlag.AlignCenter, self.lane_label(key))
+                if is_beam(key):
+                    if key == active:
+                        self.paint_beam(p, c, key, rect, color, key == active)
+                    continue
                 if not points: continue
-                if is_switch(key): self.paint_switch(p, c, rect, points, color); continue
-                nodes = self.node_points(rect, points)
+                if is_switch(key): self.paint_switch(p, c, rect, points, color, key); continue
+                nodes = self.node_points(rect, points, key)
                 reference = self.reference(key, points)
-                if len(lane_edit.on_reference(points, reference)) < len(points):
-                    # Dotted line at the lane's reference (first node) once a node leaves it.
-                    y = self.gain_y(rect, reference); guide = QColor(color); guide.setAlpha(m.active_guide_alpha if key == active else m.guide_alpha)
-                    p.setPen(QPen(guide, 1, Qt.PenStyle.DotLine)); p.drawLine(QPointF(max(GUTTER, clip_left), y), QPointF(min(w, clip_right), y))
+                # The dotted reference line (the first node's gain), always drawn (AN2).
+                y = self.gain_y(rect, reference); guide = QColor(color); guide.setAlpha(m.active_guide_alpha if key == active else m.guide_alpha)
+                p.setPen(QPen(guide, 1, Qt.PenStyle.DotLine)); p.drawLine(QPointF(max(self.gutter, clip_left), y), QPointF(min(w, clip_right), y))
                 p.setPen(QPen(color, 2 if key == active else 1))
-                p.drawLine(QPointF(max(GUTTER, clip_left), nodes[0].y()), nodes[0])
+                p.drawLine(QPointF(max(self.gutter, clip_left), nodes[0].y()), nodes[0])
                 for index in range(len(points)-1):
-                    polyline = self.segment_polyline(rect, points, index, nodes)
+                    polyline = self.segment_polyline(rect, points, index, nodes, key)
                     for a, b in zip(polyline, polyline[1:]): p.drawLine(a, b)
                 p.drawLine(nodes[-1], QPointF(min(w, clip_right), nodes[-1].y()))
                 if key == active:
                     picked = self.node_selection[1] if self.node_selection[0] == key else ()
+                    p.setPen(QPen(color, 1)); p.setBrush(Qt.BrushStyle.NoBrush)
+                    for index, which, handle in self.curve_handles(key, rect, points):
+                        p.drawLine(nodes[index if which == 1 else index + 1], handle)
+                        p.drawEllipse(handle, 4., 4.)
                     for index, node in enumerate(nodes):
                         p.fillRect(QRectF(node.x() - NODE, node.y() - NODE, 2 * NODE, 2 * NODE), color)
                         if index in picked:
@@ -1395,26 +1724,36 @@ class TimelineView(QWidget):
 
     def switch_rect(self, rect):
         """An On/Off block's drawing area: under the legend, across the clip."""
-        left, right = max(GUTTER, self.x_of(self.clip.start)), min(self.width(), self.x_of(self.clip.end))
+        left, right = max(self.gutter, self.x_of(self.lane_origin(None))), min(self.width(), self.x_of((self.lane_origin(None) + self.lane_length(None))))
         return QRectF(left, rect.top() + LEGEND, max(0., right - left), rect.height() - LEGEND - 3)
 
-    def paint_switch(self, p, c, rect, points, color):
+    def paint_switch(self, p, c, rect, points, color, key=None):
         m = self.metrics
         clip = self.clip
         fill = QColor(color); fill.setAlpha(m.switch_alpha)
         self.switch_strip.set_rect(self.switch_rect(rect))
-        items = [LaneItem(clip.start + a, 1. if on else 0., end=clip.start + b)
-                 for a, b, on in switch_lane.blocks(points, clip.length)]
+        items = [LaneItem(self.lane_origin(key) + a, 1. if on else 0., end=self.lane_origin(key) + b)
+                 for a, b, on in switch_lane.blocks(points, self.lane_length(key))]
         self.switch_strip.paint(p, dict(background=QColor(0, 0, 0, 0), grid=c['grid'], trace=fill, text=c['text']), self.x_of, items)
+        pick = self.switch_pick
+        if pick is not None and pick[0] == key:
+            _, a, b = pick
+            area = self.switch_rect(rect)
+            outline = QRectF(self.x_of(self.lane_origin(key) + a), area.top(), (b-a)*self.scale, area.height()).intersected(area)
+            p.setPen(QPen(c['text'], 2)); p.setBrush(Qt.BrushStyle.NoBrush); p.drawRect(outline)
 
     def switch_press(self, event, key, x):
-        clip = self.clip; points = get_points(clip, key)
-        beat = min(max(0., self.beats_at(x) - clip.start), clip.length)
+        self.focus_kind = 'switch'
+        self.switch_target = key
+        self.switch_pick = None
+        clip = self.clip; points = self.node_lane_points(key)
+        beat = min(max(0., self.beats_at(x) - self.lane_origin(key)), self.lane_length(key))
         if event.button() == Qt.MouseButton.RightButton:
             # Opened after the release, like the other roll menus (macOS swallows it otherwise).
             self.pending_switch_menu = (key, beat, event.globalPosition().toPoint()); return
-        if not points: self.set_lane(key, switch_lane.DEFAULT); return
-        if not clip.start <= self.beats_at(x) <= clip.end: return
+        if event.button() != Qt.MouseButton.LeftButton: return
+        if not points: self.set_lane(key, switch_lane.DEFAULT); points = switch_lane.DEFAULT
+        if not self.lane_origin(key) <= self.beats_at(x) <= (self.lane_origin(key) + self.lane_length(key)): return
         # Paint the opposite of the state under the press; a click without moving flips the run.
         self.drag = ('switch', key, points, beat, not switch_lane.state_at(points, beat), x, False)
 
@@ -1423,40 +1762,73 @@ class TimelineView(QWidget):
         if not moved and abs(x - press_x) < CLICK_SLOP: return
         self.drag = (*self.drag[:6], True)
         clip = self.clip
-        low, high = sorted((press, min(max(0., self.beats_at(x) - clip.start), clip.length)))
-        start = self.snapped(low, math.floor, origin=clip.start)
-        end = self.snapped(high, math.ceil, origin=clip.start) if self.snap else high
-        points = switch_lane.paint(original, min(start, clip.length), math.inf if end >= clip.length else end, on)
-        if points != get_points(clip, key): self.set_lane(key, points)
+        low, high = sorted((press, min(max(0., self.beats_at(x) - self.lane_origin(key)), self.lane_length(key))))
+        start = self.snapped(low, math.floor, origin=self.lane_origin(key))
+        end = self.snapped(high, math.ceil, origin=self.lane_origin(key)) if self.snap else high
+        points = switch_lane.paint(original, min(start, self.lane_length(key)), math.inf if end >= self.lane_length(key) else end, on)
+        if points != self.node_lane_points(key): self.set_lane(key, points)
 
     def build_switch_menu(self, key, beat):
-        points = get_points(self.clip, key)
+        points = self.node_lane_points(key)
         menu = QMenu(self)
+        def apply(points, remove=False):
+            self.switch_pick = None
+            if remove: self.switch_target = None
+            self.set_lane(key, points)
         flip = menu.addAction('Turn off here' if switch_lane.state_at(points, beat) else 'Turn on here')
         flip.setEnabled(bool(points))
-        flip.triggered.connect(lambda: self.set_lane(key, switch_lane.flip(points, beat, self.clip.length)))
+        flip.triggered.connect(lambda: apply(switch_lane.flip(points, beat, self.lane_length(key))))
         on = menu.addAction('Turn all on'); on.setEnabled(bool(points) and not switch_lane.all_on(points))
-        on.triggered.connect(lambda: self.set_lane(key, switch_lane.DEFAULT))
+        on.triggered.connect(lambda: apply(switch_lane.DEFAULT))
         menu.addSeparator()
         remove = menu.addAction('Remove On/Off automation'); remove.setEnabled(bool(points))
-        remove.triggered.connect(lambda: self.set_lane(key, ()))
+        remove.triggered.connect(lambda: apply((), True))
         return menu
 
+    def valid_switch_pick(self):
+        if self.switch_pick is None: return None
+        key, start, end = self.switch_pick
+        try:
+            if self.clip is not None and 0 <= start < end <= self.lane_length(key) and self.node_lane_points(key):
+                return self.switch_pick
+        except ValueError as error: self.notice.emit(str(error))
+        self.switch_pick = None
+        return None
+
     # Transform roll hit tests and edits ------------------------------------------
-    def block_at(self, y):
+    def block_at(self, y, collapsed=False):
         for index, block in enumerate(self.lane_blocks()):
+            if not collapsed and block.key in self.collapsed_blocks: continue
             rect = self.block_rect(index)
             if rect.top() <= y < rect.bottom() and y >= self.roll_top + LANES_TOP - 2: return block, rect
         return None, None
 
     def node_at(self, block, rect, x, y):
         key = self.active_key(block)
-        for index, node in enumerate(self.node_points(rect, get_points(self.clip, key))):
+        for index, node in enumerate(self.node_points(rect, self.node_lane_points(key) or (), key)):
             if abs(node.x() - x) <= NODE + 2 and abs(node.y() - y) <= NODE + 2: return key, index
         return key, None
 
+    def curve_handles(self, key, rect, points):
+        picked = self.picked_nodes(key)
+        for index, point in enumerate(points[:-1]):
+            if index not in picked or point[2] != 'curve': continue
+            a, b = point[0], points[index+1][0]
+            if b <= a: continue
+            for which in (1, 2):
+                if key[0] in ('audio-gain', 'track-lane'):
+                    beat = float(self.project.beats(self.audio_node_start(key) + a + (b-a)*which/3))
+                    yield index, which, QPointF(self.x_of(beat), self.gain_strip.y_of(point[which+2]))
+                    continue
+                yield index, which, QPointF(self.x_of(self.lane_origin(key) + a + (b-a)*which/3), self.gain_y(rect, 2*point[which+2]-1 if is_color(key) else point[which+2]))
+
+    def handle_at(self, key, rect, points, x, y):
+        return next(((index, which) for index, which, handle in self.curve_handles(key, rect, points)
+                     if (handle.x()-x)**2 + (handle.y()-y)**2 <= 36), None)
+
     def reference(self, key, points):
         """The lane's reference gain; frozen at mouse-press while that lane is dragged."""
+        if is_beam(key): return beam_lanes.to_roll(key[1], self.beam_preference(key)) if not is_color(key) else 0.
         if self.drag and self.drag[0] in ('node', 'segment', 'bend') and self.drag[1] == key: return self.drag[-1]
         return lane_edit.reference_gain(points)
 
@@ -1465,11 +1837,20 @@ class TimelineView(QWidget):
         if modifiers & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.MetaModifier): return 0.
         return abs(self.gain_at_y(rect, rect.center().y()) - self.gain_at_y(rect, rect.center().y() + SNAP_PIXELS))
 
-    def segment_polyline(self, rect, points, index, nodes=None):
-        if nodes is None: nodes = self.node_points(rect, points)
+    def snap_lane_value(self, key, value, reference, tolerance):
+        if is_beam(key): return lane_nodes.snap_value(value, (reference,), tolerance)
+        return lane_edit.snap(value, reference, tolerance)
+
+    def segment_polyline(self, rect, points, index, nodes=None, key=None):
+        if nodes is None: nodes = self.node_points(rect, points, key)
         a, b = nodes[index:index+2]
         p, q = points[index:index+2]
         if p[2] == 'hold': return [a, QPointF(b.x(), a.y()), b]
+        if is_beam(key) and not is_color(key):
+            absolute = self.beam_lane(key).points
+            return [QPointF(a.x() + u*(b.x()-a.x()), self.gain_y(rect, beam_lanes.to_roll(key[1],
+                    automation.gain_at(absolute, (1., 0.), p[0] + u*(q[0]-p[0])))))
+                    for u in np.linspace(0., 1., 49)]
         if p[2] != 'curve': return [a, b]
         result = []
         for n in range(24):
@@ -1478,11 +1859,12 @@ class TimelineView(QWidget):
             result.append(QPointF(a.x() + u*(b.x()-a.x()), self.gain_y(rect, gain)))
         return result
 
-    def segment_at(self, rect, points, x, y):
+    def segment_at(self, rect, points, x, y, key=None):
         """Index of the segment's left node under (x, y), or None (vertical jump steps excluded)."""
-        nodes = self.node_points(rect, points)
+        if is_color(key): return None
+        nodes = self.node_points(rect, points, key)
         for index in range(len(points)-1):
-            polyline = self.segment_polyline(rect, points, index, nodes)
+            polyline = self.segment_polyline(rect, points, index, nodes, key)
             for a, b in zip(polyline, polyline[1:]):
                 if b.x() - a.x() < 1e-9 or not a.x() <= x <= b.x(): continue
                 line_y = a.y() + (b.y()-a.y())*(x-a.x())/(b.x()-a.x())
@@ -1492,7 +1874,7 @@ class TimelineView(QWidget):
     def reference_menu(self, key, points, position):
         """Right-click on the reference line: type a new reference gain."""
         reference = lane_edit.reference_gain(points)
-        try: value = static_value(self.clip, key); detail = f'\n{lane_label(self.clip, key)}: {value:.4g} × gain'
+        try: value = static_value(self.clip, key); detail = f'\n{self.lane_label(key)}: {value:.4g} × gain'
         except (KeyError, ValueError, TypeError): detail = ''
         gain, ok = QInputDialog.getDouble(self, 'Reference gain', f'New reference gain ({GAIN_RANGE[0]:g} to {GAIN_RANGE[1]:g}).'
                                           f' Nodes on the reference line move with it; other nodes stay.{detail}',
@@ -1500,42 +1882,222 @@ class TimelineView(QWidget):
         if ok and abs(gain - reference) > 1e-9: self.set_lane(key, lane_edit.set_reference(points, gain))
 
     def node_gain_dialog(self, key, points, index, indices):
+        if self.node_lane_points(key) != points: return
+        if is_color(key):
+            color = self.pick_color(points[index][1], self.lane_label(key))
+            if color and self.node_lane_points(key) == points:
+                if isinstance(color, QColor):
+                    if not color.isValid(): return
+                    color = color.name()
+                self.set_lane(key, tuple((p[0], color, *p[2:]) if i in indices else p for i, p in enumerate(points)))
+            return
+        if is_beam(key):
+            low, high = beam_lanes.SCALAR_RANGES[key[1]]
+            value, ok = QInputDialog.getDouble(self, self.lane_label(key), self.lane_label(key) + (' ×' if key[1] == 'intensity' else ' (s)'),
+                                               beam_lanes.from_roll(key[1], points[index][1]), low, high, 4)
+            if ok and self.node_lane_points(key) == points:
+                self.set_lane(key, lane_edit.set_gains(points, indices, beam_lanes.to_roll(key[1], value)))
+            return
         gain, ok = QInputDialog.getDouble(self, 'Node gain',
                                           f'New node gain ({GAIN_RANGE[0]:g} to {GAIN_RANGE[1]:g}).',
                                           points[index][1], GAIN_RANGE[0], GAIN_RANGE[1], 3)
         if ok:
+            if self.node_lane_points(key) != points: return
             result = lane_edit.set_gains(points, indices, gain)
             if result != points: self.set_lane(key, result)
 
     def set_lane(self, key, points):
+        if is_beam(key):
+            points = beam_points(key, points, beam_lanes.from_roll)
+            self.set_beam_lane(key, replace(self.beam_lane(key), points=points)); return
         self.emit(with_clip(self.project, self.selected_clip, set_points(self.clip, key, tuple(points))))
 
+    preferences = DEFAULT_PREFERENCES
+
+    def lane_origin(self, key):
+        return 0. if key is not None and key[0] == 'beam' else (self.clip.start if self.clip is not None else 0.)
+
+    def lane_length(self, key):
+        if key is not None and key[0] == 'beam':
+            last = max((p[0] for _, lane in self.project.beam for p in lane.points), default=0.)
+            return min(automation.MAX_BEATS, max(self.project.end_beats, last))
+        return self.clip.length if self.clip is not None else 0.
+
+    def lane_label(self, key):
+        if not is_beam(key): return lane_label(self.clip, key)
+        title = dict(intensity='Intensity', decay_time='Decay time', flash_color='Flash colour', decay_color='Decay colour')[key[1]]
+        return title + (' ƒ' if self.beam_lane(key).function else '')
+
+    def beam_lane(self, key):
+        return dict(self.project.beam).get(key[1], beam_lanes.BeamLane())
+
+    def beam_preference(self, key):
+        preferences = self.preferences() if callable(self.preferences) else self.preferences
+        name = beam_lanes.PREFERENCE_KEYS[key[1]]
+        return preferences[name] if name in preferences else preferences['phosphor_custom'][name]
+
+    def lane_defaults(self, key):
+        if is_beam(key):
+            return beam_points(key, beam_lanes.one_node(self.beam_preference(key)).points, beam_lanes.to_roll)
+        return default_points(self.clip, key)
+
+    def automate_beam(self, key, on):
+        """Start a beam lane at the current value (one node), or remove it; shows its block."""
+        lane = beam_lanes.one_node(self.beam_preference(key)) if on else None
+        self.set_beam_lane(key, lane)
+        if on: self.show_lane(key)
+
+    def set_beam_lane(self, key, lane):
+        if key[0] == 'beam':
+            self.emit(replace(self.project, beam=beam_lanes.set_lane(self.project.beam, key[1], lane)))
+
+    def beam_seconds(self, key, beats):
+        return self.project.seconds(np.asarray(beats))
+
+    def beam_color(self, key, beat, nodes_only=False):
+        lane = self.beam_lane(key)
+        if nodes_only: lane = replace(lane, function=None)
+        return beam_lanes.color_value(lane, beat, self.beam_seconds(key, beat), self.beam_preference(key))
+
+    def move_color_nodes(self, points, picked, delta, limit):
+        delta = min(limit - max(points[i][0] for i in picked), max(-min(points[i][0] for i in picked), delta))
+        # Keep the picked stops' indices stable, like the scalar controller.
+        for i in picked:
+            if i and i-1 not in picked: delta = max(delta, points[i-1][0] - points[i][0])
+            if i+1 < len(points) and i+1 not in picked: delta = min(delta, points[i+1][0] - points[i][0])
+        result = tuple((p[0] + delta, *p[1:]) if i in picked else p for i, p in enumerate(points))
+        try: beam_lanes.validate_beam((('flash_color', beam_lanes.BeamLane(result)),))
+        except ValueError: return tuple(points)
+        return result
+
+    def pick_color(self, initial_hex, title):
+        from PySide6.QtWidgets import QColorDialog
+        color = QColorDialog.getColor(QColor(initial_hex), self, title)
+        return color.name() if color.isValid() else None
+
+    def run_dialog(self, dialog):
+        return dialog.exec()
+
+    def edit_beam_function(self, key):
+        from phosphor.editor.beam_function_dialog import BeamFunctionDialog
+        lane = self.beam_lane(key)
+        dialog = BeamFunctionDialog(key[1], lane, self)
+        if self.run_dialog(dialog) == QDialog.DialogCode.Accepted and self.beam_lane(key) == lane:
+            self.set_beam_lane(key, replace(lane, function=dialog.function()))
+        dialog.deleteLater()
+
+    def build_beam_menu(self, key):
+        menu = QMenu(self); lane = self.beam_lane(key)
+        action = menu.addAction('Function…'); action.triggered.connect(lambda: self.edit_beam_function(key))
+        action = menu.addAction('Nodes only'); action.setEnabled(bool(lane.function))
+        action.triggered.connect(lambda: self.set_beam_lane(key, replace(self.beam_lane(key), function=None)))
+        action = menu.addAction('Remove lane'); action.setEnabled(beam_lanes.active(lane))
+        action.triggered.connect(lambda: self.set_beam_lane(key, None))
+        action.triggered.connect(self.prune_node_selection)
+        return menu
+
+    def paint_beam(self, p, c, key, rect, color, active):
+        lane = self.beam_lane(key); points = self.node_lane_points(key) or ()
+        left = max(self.gutter, self.x_of(self.lane_origin(key)))
+        right = min(self.width(), self.x_of(self.lane_origin(key) + self.lane_length(key)))
+        if right <= left: return
+        xs = np.linspace(left, right, max(2, int((right-left)/4) + 1))
+        beats = (xs-self.gutter)/self.scale + self.scroll - self.lane_origin(key)
+        seconds = self.beam_seconds(key, beats)
+        if is_color(key):
+            colors = beam_lanes.color_value(lane, beats, seconds, self.beam_preference(key))
+            base = beam_lanes.color_value(replace(lane, function=None), beats, seconds, self.beam_preference(key)) if lane.function else None
+            center = self.gain_y(rect, 0.)
+            for i in range(len(xs)-1):
+                p.fillRect(QRectF(xs[i], center-7, xs[i+1]-xs[i]+.5, 14), QColor(str(colors[i])))
+                if base is not None: p.fillRect(QRectF(xs[i], center+9, xs[i+1]-xs[i]+.5, 3), QColor(str(base[i])))
+        else:
+            y = self.gain_y(rect, beam_lanes.to_roll(key[1], self.beam_preference(key)))
+            guide = QColor(color); guide.setAlpha(100)
+            p.setPen(QPen(guide, 1, Qt.PenStyle.DashLine)); p.drawLine(QPointF(left, y), QPointF(right, y))
+            p.setPen(QPen(color, 2 if active else 1))
+            if lane.function:
+                values = beam_lanes.scalar_value(lane, beats, seconds, self.beam_preference(key), key[1])
+                samples = [QPointF(x, self.gain_y(rect, beam_lanes.to_roll(key[1], v))) for x, v in zip(xs, values)]
+                for a, b in zip(samples, samples[1:]): p.drawLine(a, b)
+            if points:
+                if lane.function:
+                    dim = QColor(color); dim.setAlpha(70); p.setPen(QPen(dim, 1))
+                nodes = self.node_points(rect, points, key)
+                p.drawLine(QPointF(left, nodes[0].y()), nodes[0])
+                for i in range(len(points)-1):
+                    line = self.segment_polyline(rect, points, i, nodes, key)
+                    for a, b in zip(line, line[1:]): p.drawLine(a, b)
+                p.drawLine(nodes[-1], QPointF(right, nodes[-1].y()))
+        if not active: return
+        nodes = self.node_points(rect, points, key)
+        p.setPen(QPen(color, 1)); p.setBrush(Qt.BrushStyle.NoBrush)
+        for index, which, handle in self.curve_handles(key, rect, points):
+            anchor = QPointF(nodes[index if which == 1 else index+1].x(), self.gain_y(rect, -1. if which == 1 else 1.)) if is_color(key) else nodes[index if which == 1 else index+1]
+            p.drawLine(anchor, handle); p.drawEllipse(handle, 4., 4.)
+        for i, node in enumerate(nodes):
+            fill = QColor(points[i][1]) if is_color(key) else QColor(color)
+            if lane.function and not is_color(key): fill.setAlpha(100)
+            square = QRectF(node.x()-NODE, node.y()-NODE, 2*NODE, 2*NODE)
+            p.fillRect(square, fill)
+            if i in self.picked_nodes(key):
+                p.setPen(QPen(c['text'], 2)); p.drawRect(square.adjusted(-2, -2, 2, 2))
+
+    def add_lane_node(self, key, rect, points, x, y, modifiers):
+        """Add a linear node on empty lane space; None when the snapped beat is taken."""
+        clip = self.clip
+        beat = min(max(0., self.snapped(self.beats_at(x) - self.lane_origin(key), origin=self.lane_origin(key))), self.lane_length(key))
+        if any(abs(p[0] - beat) < 1e-6 for p in points): return None
+        gain = self.snap_lane_value(key, round(self.gain_at_y(rect, y), 4), self.reference(key, points),
+                              self.snap_tolerance(rect, modifiers))
+        if is_color(key): gain = self.beam_color(key, beat, nodes_only=True)
+        points = list(points); points.append((beat, gain, 'linear')); points.sort(key=lambda point: point[0])
+        index = next(i for i, point in enumerate(points) if point[0] == beat)
+        self.set_lane(key, points)
+        self.node_selection = (key, {index})
+        return index
+
     def lane_press(self, event, x, y):
+        self.audio_lane_target = None
         self.pressed_node = None
         block, rect = self.block_at(y)
-        if block is None or x < GUTTER: return
+        if block is None or x < self.gutter: return
         clip = self.clip
         for key, chip in self.legend_rects(block, rect):
             if chip.contains(QPointF(x, y)):
+                if is_beam(key) and event.button() == Qt.MouseButton.RightButton:
+                    self.pending_beam_menu = (key, event.globalPosition().toPoint()); return
                 self.active[block.key] = key
-                if not is_switch(key): self.lane_target = key  # Gain nodes never paste into On/Off.
-                if not get_points(clip, key): self.set_lane(key, default_points(clip, key))
+                if is_switch(key): self.focus_kind = 'switch'; self.switch_target = key; self.switch_pick = None
+                if not is_switch(key): self.lane_target = key; self.node_selection = (key, set()); self.focus_kind = 'nodes'
+                if not self.node_lane_points(key): self.set_lane(key, self.lane_defaults(key))
                 self.update(); return
         if is_switch(block.key): self.switch_press(event, block.key, x); return
         key, index = self.node_at(block, rect, x, y)
         # A double-click types a gain only on a node that was there before the first click.
         self.pressed_node = (key, index) if index is not None else None
-        points = list(get_points(clip, key))
+        points = list(self.node_lane_points(key) or ())
         self.lane_target, self.focus_kind = key, 'nodes'
-        reference = lane_edit.reference_gain(points)
+        reference = self.reference(key, points)
+        handle = self.handle_at(key, rect, points, x, y)
+        if handle is not None and event.button() == Qt.MouseButton.LeftButton:
+            index, which = handle
+            self.pressed_node = None
+            self.drag = ('handle', key, index, rect, tuple(points), y, which)
+            self.setCursor(Qt.CursorShape.ClosedHandCursor); return
         if event.button() == Qt.MouseButton.RightButton:
-            inside = self.x_of(clip.start) <= x <= self.x_of(clip.end)
+            if is_beam(key) and index is None:
+                segment = self.segment_at(rect, points, x, y, key)
+                if segment is not None and points[segment][2] == 'curve':
+                    self.pending_segment_menu = (key, tuple(points), segment, event.globalPosition().toPoint()); return
+                self.pending_beam_menu = (key, event.globalPosition().toPoint()); return
+            inside = self.x_of(self.lane_origin(key)) <= x <= self.x_of((self.lane_origin(key) + self.lane_length(key)))
             if index is not None:
                 if index not in self.picked_nodes(key): self.node_selection = (key, {index})
                 self.pending_lane_node_menu = (key, tuple(points), index, event.globalPosition().toPoint())
-            elif (segment := self.segment_at(rect, points, x, y)) is not None and points[segment][2] == 'curve':
+            elif (segment := self.segment_at(rect, points, x, y, key)) is not None and points[segment][2] == 'curve':
                 self.pending_segment_menu = (key, tuple(points), segment, event.globalPosition().toPoint())
-            elif points and inside and abs(y - self.gain_y(rect, reference)) <= 4:  # The reference line itself.
+            elif not is_beam(key) and points and inside and abs(y - self.gain_y(rect, reference)) <= 4:  # The reference line itself.
                 # Opened after the release (mouseReleaseEvent): a modal dialog inside the press
                 # handler swallows the release on macOS, and the window then acts as if the
                 # button were still held, so clicks elsewhere (even Play) misbehave.
@@ -1544,58 +2106,126 @@ class TimelineView(QWidget):
             return
         shift = bool(event.modifiers() & Qt.KeyboardModifier.ShiftModifier)
         if index is not None and shift:
-            # Shift adds the node and still drags (gain only); a Shift-click without moving
+            # Shift adds the node and still drags; a Shift-click without moving
             # on a node that was already selected takes it out of the selection.
             was = index in self.picked_nodes(key)
             self.node_selection = (key, self.picked_nodes(key) | {index})
+            picked = {i for i in self.picked_nodes(key) if i < len(points)}
+            self.node_group = (key, tuple(points), frozenset(picked), points[index][0], points[index][1]) if len(picked) > 1 else None
             self.node_press = (x, y)
-            self.drag = ('node', key, index, rect, was, False, reference); self.update(); return
-        if not points: self.active[block.key] = key; self.set_lane(key, default_points(clip, key)); return
+            self.setCursor(Qt.CursorShape.ClosedHandCursor)
+            self.drag = ('node', key, index, rect, was, False, points[index][:2], None, reference); self.update(); return
+        if not points and not is_beam(key): self.active[block.key] = key; self.set_lane(key, self.lane_defaults(key)); return
         if index is None:
-            segment = self.segment_at(rect, points, x, y)
+            segment = self.segment_at(rect, points, x, y, key)
             if segment is not None:  # Drag the segment straight up or down.
                 self.node_selection = (key, set())
                 # Released without moving, it adds a node on the line instead (mouseReleaseEvent).
                 bend = bool(event.modifiers() & Qt.KeyboardModifier.AltModifier)
                 if bend and self.alt_wheel_filter is not None: self.alt_wheel_filter.mark()
-                self.drag = ('bend' if bend else 'segment', key, segment, rect, tuple(points), y, (x, False), reference); return
-            beat = min(max(0., self.snapped(self.beats_at(x) - clip.start, origin=clip.start)), clip.length)
-            if any(abs(p[0] - beat) < 1e-6 for p in points): return
-            gain = lane_edit.snap(round(self.gain_at_y(rect, y), 4), reference, self.snap_tolerance(rect, event.modifiers()))
-            points.append((beat, gain, 'linear')); points.sort(key=lambda point: point[0])
-            index = next(i for i, point in enumerate(points) if point[0] == beat)
-            self.set_lane(key, points)
+                self.drag = ('bend' if bend else 'segment', key, segment, rect, tuple(points), y, (x, False), reference)
+                self.setCursor(Qt.CursorShape.ClosedHandCursor); return
+            if shift and event.button() == Qt.MouseButton.LeftButton:
+                # Shift-drag on empty space draws a box around nodes (adding to the selection).
+                self.focus_kind = 'nodes'
+                self.drag = ('node-box', key, rect, QPointF(x, y), self.picked_nodes(key), (x, y, event.modifiers()), False)
+                self.selection_rect = QRectF(QPointF(x, y), QPointF(x, y)); self.update(); return
+            index = self.add_lane_node(key, rect, points, x, y, event.modifiers())
+            if index is None: return
+            points = list(self.node_lane_points(key))  # The new node is in the lane now.
         if index not in self.picked_nodes(key): self.node_selection = (key, {index})
+        picked = {i for i in self.picked_nodes(key) if i < len(points)}
+        self.node_group = (key, tuple(points), frozenset(picked), points[index][0], points[index][1]) if index in picked and len(picked) > 1 else None
         self.node_press = (x, y)  # A node moves only once the press leaves CLICK_SLOP.
-        self.drag = ('node', key, index, rect, False, False, reference)
+        self.setCursor(Qt.CursorShape.ClosedHandCursor)
+        self.drag = ('node', key, index, rect, False, False, points[index][:2], None, reference)
 
     def lane_move(self, event, x, y):
         modifiers = event.modifiers()
+        fine = bool(modifiers & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.MetaModifier))
+        if self.drag[0] == 'handle':
+            _, key, index, rect, original, press_y, which = self.drag
+            pixels = (y - press_y) * (lane_nodes.FINE if fine else 1.)
+            delta = pixels * (GAIN_RANGE[0] - GAIN_RANGE[1]) / (self.gain_y(rect, GAIN_RANGE[0]) - self.gain_y(rect, GAIN_RANGE[1]))
+            value = original[index][which+2] + (delta / 2 if is_color(key) else delta)
+            if is_color(key):
+                point = list(original[index]); point[which+2] = min(1., max(0., value))
+                points = original[:index] + (tuple(point),) + original[index+1:]
+            else: points = lane_edit.set_handle(original, index, which, value)
+            if points != self.node_lane_points(key): self.set_lane(key, points)
+            beat = original[index][0] + (original[index+1][0]-original[index][0])*which/3
+            tip = f'Blend handle {which}: {points[index][which+2]:.3f}' if is_color(key) else self.lane_value_tooltip(key, beat, points[index][which+2])
+            QToolTip.showText(event.globalPosition().toPoint(), tip, self)
+            return
         if self.drag[0] in ('segment', 'bend'):
             _, key, index, rect, original, press_y, (press_x, moved), reference = self.drag
             if not moved:
                 if abs(y - press_y) <= CLICK_SLOP and abs(x - press_x) <= CLICK_SLOP: return  # Still a click.
                 self.drag = (*self.drag[:6], (press_x, True), reference)
-            delta = self.gain_at_y(rect, y) - self.gain_at_y(rect, press_y)
-            delta = lane_edit.snap_delta(original, index, delta, reference, self.snap_tolerance(rect, modifiers))
-            if self.drag[0] == 'bend': points = lane_edit.bend_segment(original, index, self.gain_at_y(rect, y) - self.gain_at_y(rect, press_y))
+            pixels = (y - press_y) * (lane_nodes.FINE if fine else 1.)
+            delta = pixels * (GAIN_RANGE[0] - GAIN_RANGE[1]) / (self.gain_y(rect, GAIN_RANGE[0]) - self.gain_y(rect, GAIN_RANGE[1]))
+            bend_delta = delta
+            if is_beam(key):
+                ends = (original[index][1], original[index+1][1])
+                delta = lane_nodes.snap_value(delta, tuple(reference - v for v in ends), self.snap_tolerance(rect, modifiers))
+            else: delta = lane_edit.snap_delta(original, index, delta, reference, self.snap_tolerance(rect, modifiers))
+            if self.drag[0] == 'bend': points = lane_edit.bend_segment(original, index, bend_delta)
             else: points, _ = lane_edit.drag_segment(original, index, delta)
-            if points != get_points(self.clip, key): self.set_lane(key, points)
+            if points != self.node_lane_points(key): self.set_lane(key, points)
+            beat = min(self.lane_length(key), max(0., self.beats_at(x) - self.lane_origin(key)))
+            gain = self.gain_at_y(rect, press_y) + (bend_delta if self.drag[0] == 'bend' else delta)
+            QToolTip.showText(event.globalPosition().toPoint(), self.lane_value_tooltip(key, beat, gain), self)
             return
-        _, key, index, rect, was, moved, reference = self.drag
+        _, key, index, rect, was, moved, origin, axis, reference = self.drag
         # Click jitter would re-read the gain from the pixel row and nudge it (0.25 to 0.2453).
         press_x, press_y = self.node_press
         if not moved and abs(x - press_x) < CLICK_SLOP and abs(y - press_y) < CLICK_SLOP: return  # 1–2 px.
-        self.drag = ('node', key, index, rect, was, True, reference)  # Moved: not a click.
-        points = get_points(self.clip, key)
+        (px, py), axis = lane_nodes.drag_point(self.node_press, (x, y), shift=bool(modifiers & Qt.KeyboardModifier.ShiftModifier), fine=fine, axis=axis)
+        self.drag = ('node', key, index, rect, was, True, origin, axis, reference)
+        self.setCursor(Qt.CursorShape.ClosedHandCursor)
+        points = self.node_lane_points(key)
         if index >= len(points): return
+        if is_color(key):
+            beat = self.beats_at(px) - self.lane_origin(key)
+            if not fine: beat = self.snapped(beat, origin=self.lane_origin(key))
+            if modifiers & Qt.KeyboardModifier.ShiftModifier and axis == 'value': beat = origin[0]
+            original, picked = (self.node_group[1], self.node_group[2]) if self.node_group is not None else (points, {index})
+            delta = beat - (origin[0] if self.node_group is not None else points[index][0])
+            result = self.move_color_nodes(original, picked, delta, self.lane_length(key))
+            if result != points: self.set_lane(key, result)
+            QToolTip.showText(event.globalPosition().toPoint(), self.lane_value_tooltip(key, result[index][0], result[index][1]), self)
+            return
+        constrained = bool(modifiers & Qt.KeyboardModifier.ShiftModifier)
+        beat = self.beats_at(px) - self.lane_origin(key)
+        if not fine: beat = self.snapped(beat, origin=self.lane_origin(key))
+        gain = self.snap_lane_value(key, self.gain_at_y(rect, py), reference, self.snap_tolerance(rect, modifiers))
+        if constrained and axis == 'value': beat = origin[0]
+        if constrained and axis == 'time': gain = origin[1]
+        if self.node_group is not None and self.node_group[0] == key:
+            _, original, picked, press_beat, press_gain = self.node_group
+            try: points = lane_edit.move_nodes(original, picked, beat - press_beat, gain - press_gain, self.lane_length(key))
+            except ValueError: return  # Keep the lane as it is; a mouse move never raises.
+        else: points = lane_edit.move_node(points, index, beat, gain, self.lane_length(key))
+        if points != self.node_lane_points(key): self.set_lane(key, points)
         beat, gain = points[index][:2]
-        if not modifiers & Qt.KeyboardModifier.ShiftModifier:  # Shift: gain only.
-            beat = self.snapped(self.beats_at(x) - self.clip.start, origin=self.clip.start)
-        if not modifiers & Qt.KeyboardModifier.AltModifier:  # Alt/Option: time only.
-            gain = lane_edit.snap(self.gain_at_y(rect, y), reference, self.snap_tolerance(rect, modifiers))
-        points = lane_edit.move_node(points, index, beat, gain, self.clip.length)
-        if points != get_points(self.clip, key): self.set_lane(key, points)
+        tip = self.lane_value_tooltip(key, beat, gain)
+        QToolTip.showText(event.globalPosition().toPoint(), tip, self)
+
+    def node_box_move(self, x, y):
+        """Resize the Shift-drag box and select this lane's nodes inside it, plus the press set."""
+        _, key, rect, press, base, _, moved = self.drag
+        if not moved and (QPointF(x, y) - press).manhattanLength() > CLICK_SLOP:
+            moved = True; self.drag = (*self.drag[:6], True)
+        if self.node_lane_points(key) is None: return
+        top = max(rect.top(), self.roll_top + LANES_TOP - 2); bottom = min(rect.bottom(), self.height())
+        corner = QPointF(min(rect.right(), max(self.gutter, x)), min(bottom, max(top, y)))
+        self.selection_rect = QRectF(press, corner).normalized()
+        try: points = self.node_lane_points(key)
+        except (KeyError, ValueError): return
+        self.node_selection = (key, base | {i for i, node in enumerate(self.node_points(rect, points, key))
+                                            if top <= node.y() <= bottom and self.selection_rect.contains(node)})
+        self.focus_kind = 'nodes'
+        self.update()
 
     def node_menu(self, key, points, index, position):
         self.build_node_menu(key, points, index).exec(position)
@@ -1603,7 +2233,7 @@ class TimelineView(QWidget):
     def build_segment_menu(self, key, points, index):
         menu = QMenu(self)
         action = menu.addAction('Straighten'); action.setEnabled(points[index][2] == 'curve')
-        action.triggered.connect(lambda: self.set_lane(key, lane_edit.straighten(tuple(points), index)))
+        action.triggered.connect(lambda: self.set_lane(key, (tuple(points[:index]) + ((*points[index][:2], 'linear'),) + tuple(points[index+1:])) if is_color(key) else lane_edit.straighten(tuple(points), index)))
         return menu
 
     def build_node_menu(self, key, points, index):
@@ -1613,31 +2243,78 @@ class TimelineView(QWidget):
         delete = menu.addAction('Delete node')
         linear = menu.addAction('Linear to next'); linear.setCheckable(True); linear.setChecked(points[index][2] == 'linear')
         hold = menu.addAction('Hold to next'); hold.setCheckable(True); hold.setChecked(points[index][2] == 'hold')
-        menu.addSeparator(); remove = menu.addAction(f'Remove automation of {lane_label(self.clip, key)}')
+        if is_color(key):
+            curve = menu.addAction('Curve to next'); curve.setCheckable(True); curve.setChecked(points[index][2] == 'curve')
+            curve.triggered.connect(lambda: self.set_lane(key, points[:index] + ((*points[index][:2], 'curve', 1/3, 2/3),) + points[index+1:]))
+        menu.addSeparator(); remove = menu.addAction('Remove lane' if is_beam(key) else f'Remove automation of {self.lane_label(key)}')
         delete.triggered.connect(lambda: self.set_lane(key, points[:index] + points[index+1:]))
+        delete.triggered.connect(lambda: self.prune_node_selection())
         for action, shape in ((linear, 'linear'), (hold, 'hold')):
             action.triggered.connect(lambda checked=False, shape=shape: self.set_lane(key, points[:index] + ((*points[index][:2], shape),) + points[index+1:]))
-        remove.triggered.connect(lambda: self.set_lane(key, ()))
+        remove.triggered.connect(lambda: self.set_beam_lane(key, None) if is_beam(key) else self.set_lane(key, ()))
+        remove.triggered.connect(lambda: self.prune_node_selection())
+        if is_beam(key):
+            menu.addSeparator(); action = menu.addAction('Function…'); action.triggered.connect(lambda: self.edit_beam_function(key))
+            action = menu.addAction('Nodes only'); action.setEnabled(bool(self.beam_lane(key).function))
+            action.triggered.connect(lambda: self.set_beam_lane(key, replace(self.beam_lane(key), function=None)))
         return menu
 
     def lane_tooltip(self, x, y):
-        block, rect = self.block_at(y)
-        if block is None or x < GUTTER: return ''
+        block, rect = self.block_at(y, collapsed=True)
+        if block is not None and block.key in self.collapsed_blocks: return 'Click to expand lane; right-click for lane layout.'
+        if block is None or x < self.gutter: return ''
         key = self.active_key(block); clip = self.clip
-        beat, gain = self.beats_at(x) - clip.start, self.gain_at_y(rect, y)
+        beat, gain = self.beats_at(x) - self.lane_origin(key), self.gain_at_y(rect, y)
         if is_switch(key):
-            points = get_points(clip, key)
+            points = self.node_lane_points(key)
             if not points: return 'On/Off: click to automate'
             state = 'on' if switch_lane.state_at(points, beat) else 'off'
             return f'On/Off: {state} at beat {beat:.2f} of the clip. Drag to paint, click a run to flip it.'
-        try: value = f'{static_value(clip, key) * gain:.4g}'
+        if is_color(key): gain = self.beam_color(key, beat)
+        return self.lane_value_tooltip(key, beat, gain)
+
+    def lane_value_tooltip(self, key, beat, gain):
+        if is_beam(key):
+            value = gain if is_color(key) else beam_lanes.from_roll(key[1], gain)
+            text = str(value) if is_color(key) else (f'×{value:.1f}' if key[1] == 'intensity' else f'{value:.4g} s')
+            return f'{self.lane_label(key).replace(" ƒ", "")} {text} at beat {beat:.2f}'
+        clip = self.clip
+        try:
+            number = static_value(clip, key) * gain
+            if key[0] == 'scene_frequency':
+                number = min(TONE_RANGE[1], max(TONE_RANGE[0], number))
+                value = f'{number:.4g} Hz'
+            elif key[0] == 'scene_colour':
+                field = key[2]
+                low, high = beam_lanes.SCALAR_RANGES[key[1]] if field == 'value' else beam_lanes.COLOUR_RANGES[field]
+                number = number % 360. if field == 'hue' else min(high, max(low, number))
+                value = (f'×{number:.4g}' if key[1] == 'intensity' else
+                         f'{number:.4g} s' if key[1] == 'decay_time' else
+                         f'{number:.4g}°' if field == 'hue' else f'{number:.4g}')
+            else:
+                value = f'{number:.4g}'
         except (KeyError, ValueError, TypeError): value = '—'
         parked = ' (no effect until the object is that type again)' if is_parked(key) else ''
-        return f'{lane_label(clip, key)}: gain {gain:.2f} → {value} at beat {beat:.2f} of the clip{parked}'
+        return f'{self.lane_label(key)}: gain {gain:.2f} → {value} at beat {beat:.2f} of the clip{parked}'
 
     # Audio track ------------------------------------------------------------------
     def set_audio_gain_lane(self, on):
         self.set_roll_option('roll_audio_gain_lane', bool(on))
+
+    def build_audio_lane_menu(self):
+        menu = QMenu(self)
+        for kind in AUDIO_LANES:
+            action = menu.addAction(AUDIO_LANE_LABELS[kind]); action.setObjectName('audio_lane_' + kind)
+            action.setCheckable(True); action.setChecked(self.roll_audio_gain_lane and self.roll_audio_lane == kind)
+            action.triggered.connect(lambda checked=False, kind=kind: self.set_audio_lane(kind) if checked else self.set_audio_gain_lane(False))
+        return menu
+
+    def open_audio_lane_menu(self, checked=False):
+        self.audio_gain_button.setChecked(self.roll_audio_gain_lane)
+        if self.audio_lane_menu is not None:
+            self.audio_lane_menu.hide(); self.audio_lane_menu.deleteLater()
+        self.audio_lane_menu = self.build_audio_lane_menu()
+        self.audio_lane_menu.popup(self.audio_gain_button.mapToGlobal(self.audio_gain_button.rect().bottomLeft()))
 
     def gain_lane_rect(self, track=None):
         """Track's gain lane (default: the selected clip's track, else the first), or None while hidden."""
@@ -1647,7 +2324,7 @@ class TimelineView(QWidget):
             track = self.project.audio_clips[selected].track if selected is not None and selected < len(self.project.audio_clips) else 0
         row = self.track_row(track)
         if row.lane is None: return None
-        return QRectF(GUTTER, row.lane, max(0, self.width() - GUTTER), GAIN_LANE)
+        return QRectF(self.gutter, row.lane, max(0, self.width() - self.gutter), self.audio_lane_size(row.index))
 
     def audio_seconds(self, beats): return float(self.project.seconds(beats))
 
@@ -1673,7 +2350,7 @@ class TimelineView(QWidget):
     def audio_hit(self, x, y):
         """(index, part) under (x, y) in the Audio track; part is 'fade-in', 'fade-out', 'left', 'right' or None."""
         row, part = self.track_at(y)
-        if x < GUTTER or part != 'track': return None, None
+        if x < self.gutter or part != 'track': return None, None
         for index in self.audio_order():
             clip = self.project.audio_clips[index]
             if clip.track != row.index: continue
@@ -1696,49 +2373,62 @@ class TimelineView(QWidget):
         return wave is not None and wave.peak * clip.gain > 1.
 
     # The output meter sits in the ruler's gutter; each track header has its own (AW1).
-    def clip_lamp_rect(self): return QRectF(GUTTER - 15, 6, 9, 9)
+    def clip_lamp_rect(self): return QRectF(self.gutter - 15, 6, 9, 9)
 
-    def meter_rect(self): return QRectF(4, 20, GUTTER - 11, 4)
+    def meter_rect(self): return QRectF(4, 20, self.gutter - 11, 4)
+
+    @staticmethod
+    def compact_headers(theme):
+        return theme.style in (themes.MODERN, themes.VINTAGE)
+
+    # A partially visible last track (Modern, Vintage, from 30 px shown) keeps its header inside the
+    # track area: its lamp and meter move into the bottom 8 px and the three lines share the rest
+    # (HF1, v093-03).
+    HEADER_STRIP = 8
+
+    def header_visible(self, row):
+        """How much of an audio track's header shows when it is compacted, else None."""
+        if row.height != AUDIO_TRACK or not self.compact_headers(themes.for_widget(self)): return None
+        visible = self.audio_top + self.track_extent[1] - row.top
+        return int(visible) if 30 <= visible < 53 else None
 
     def header_line_rect(self, row, x, y, width, height, line):
-        # A partially visible last track can still fit its three lines above the Add row.
-        if row.height == AUDIO_TRACK and themes.for_widget(self).style == themes.MODERN:
-            visible = self.audio_top + self.track_extent[1] - row.top
-            if 30 <= visible < 43:
-                line_height = min(12, int(visible) // 3)
-                y, height = line * line_height, line_height
+        visible = self.header_visible(row)
+        if visible is not None:
+            line_height = min(12, (visible - self.HEADER_STRIP - 1) // 3)
+            y, height = line * line_height, line_height
         return QRectF(x, row.top + y, width, height)
 
     def name_rect(self, row):
-        width = GUTTER - 8 if row.height == AUDIO_TRACK else GUTTER - 40
+        width = self.gutter - 8 if row.height == AUDIO_TRACK else self.gutter - 40
         if self.track_fx_rect(row) is not None: width -= 13
         return self.header_line_rect(row, 4, 2, width, 14, 0)
 
     def track_fx_rect(self, row):
         """The header's fx badge (expanded tracks with effects): click to open Track effects."""
         if row.height != AUDIO_TRACK or row.track is None or not row.track.effects: return None
-        return self.header_line_rect(row, GUTTER - 16, 3, 13, 12, 0)
+        return self.header_line_rect(row, self.gutter - 16, 3, 13, 12, 0)
 
     def mute_rect(self, row):
-        return self.header_line_rect(row, 4, 17, 15, 12, 1) if row.height == AUDIO_TRACK else QRectF(GUTTER - 35, row.top + 3, 15, 12)
+        return self.header_line_rect(row, 4, 17, 15, 12, 1) if row.height == AUDIO_TRACK else QRectF(self.gutter - 35, row.top + 3, 15, 12)
 
     def solo_rect(self, row):
-        return self.header_line_rect(row, 21, 17, 15, 12, 1) if row.height == AUDIO_TRACK else QRectF(GUTTER - 18, row.top + 3, 15, 12)
+        return self.header_line_rect(row, 21, 17, 15, 12, 1) if row.height == AUDIO_TRACK else QRectF(self.gutter - 18, row.top + 3, 15, 12)
 
     def header_right_room(self, rect):
         # Modern leaves room at the right edge for the track scrollbar.
-        return rect.adjusted(0, 0, -2, 0) if themes.for_widget(self).style == themes.MODERN else rect
+        return rect.adjusted(0, 0, -2, 0) if self.compact_headers(themes.for_widget(self)) else rect
 
     def track_gain_rect(self, row):
         if row.height != AUDIO_TRACK: return None
-        return self.header_right_room(self.header_line_rect(row, 37, 17, GUTTER - 39, 12, 1))
+        return self.header_right_room(self.header_line_rect(row, 37, 17, self.gutter - 39, 12, 1))
 
     def track_pan_rect(self, row):
         return self.header_line_rect(row, 4, 31, 26, 12, 2) if row.height == AUDIO_TRACK else None
 
     def track_phase_rect(self, row):
         if row.height != AUDIO_TRACK: return None
-        return self.header_right_room(self.header_line_rect(row, 32, 31, GUTTER - 34, 12, 2))
+        return self.header_right_room(self.header_line_rect(row, 32, 31, self.gutter - 34, 12, 2))
 
     def header_hit_targets(self, row):
         """(kind, rect) of a track header's controls in precedence order: the rectangles painted,
@@ -1757,7 +2447,7 @@ class TimelineView(QWidget):
         if fx is not None:
             hit = fx.adjusted(-1, -1, 1, 1)
             if gain is not None: hit.setBottom(min(hit.bottom(), gain.top()))
-            hit.setRight(min(hit.right(), GUTTER - 2))
+            hit.setRight(min(hit.right(), self.gutter - 2))
             targets.append(('fx', hit))
         targets += [(kind, rect) for kind, rect in (('gain', gain), ('pan', pan), ('phase', phase)) if rect is not None]
         targets.append(('name', self.name_rect(row)))
@@ -1768,10 +2458,16 @@ class TimelineView(QWidget):
         return next((kind for kind, rect in self.header_hit_targets(row) if rect.contains(point)), None)
 
     def track_lamp_rect(self, row):
-        return QRectF(GUTTER - 11, row.top + 45, 7, 7) if row.height == AUDIO_TRACK else None
+        if row.height != AUDIO_TRACK: return None
+        visible = self.header_visible(row)
+        top = visible - self.HEADER_STRIP if visible is not None else 45
+        return QRectF(self.gutter - 11, row.top + top, 7, 7)
 
     def track_meter_rect(self, row):
-        return QRectF(4, row.top + 47, GUTTER - 19, 4) if row.height == AUDIO_TRACK else None
+        if row.height != AUDIO_TRACK: return None
+        visible = self.header_visible(row)
+        top = visible - self.HEADER_STRIP + 2 if visible is not None else 47
+        return QRectF(4, row.top + top, self.gutter - 19, 4)
 
     def set_meter(self, peak):
         """Show the summed output's peak since the last call; returns True when it clipped."""
@@ -1781,7 +2477,7 @@ class TimelineView(QWidget):
         clipped = self.meter_clipped or peak > 1.
         if level != self.meter_level or clipped != self.meter_clipped:
             self.meter_level, self.meter_clipped = level, clipped
-            self.update(0, 0, GUTTER, self.metrics.ruler_height)
+            self.update(0, 0, self.gutter, self.metrics.ruler_height)
         return peak > 1.
 
     def set_track_meters(self, peaks):
@@ -1797,7 +2493,7 @@ class TimelineView(QWidget):
             if peak > 1.: self.track_clipped.add(t)
         if levels != old or clipped != self.track_clipped:
             self.track_meters = levels
-            self.update(0, int(self.audio_top), GUTTER, int(self.audio_end - self.audio_top))
+            self.update(0, int(self.audio_top), self.gutter, int(self.audio_end - self.audio_top))
 
     def reset_meter(self):
         self.meter_clipped = False; self.update()
@@ -1815,7 +2511,7 @@ class TimelineView(QWidget):
         total, shown = self.track_extent
         if total > shown:  # A thin bar at the gutter's edge: where the shown rows are among all of them.
             bar = QColor(c['text']); bar.setAlpha(m.track_handle_alpha)
-            p.fillRect(QRectF(GUTTER - 3, self.audio_top + shown * self.track_scroll / total, 2, max(6., shown * shown / total)), bar)
+            p.fillRect(QRectF(self.gutter - 3, self.audio_top + shown * self.track_scroll / total, 2, max(6., shown * shown / total)), bar)
         p.restore()
         self.paint_add_row(p, c, drop_row)
 
@@ -1826,23 +2522,23 @@ class TimelineView(QWidget):
             top, height = row.top, row.height
             if self.dragging_audio:
                 band = QColor(c['accent']); band.setAlpha(m.drop_target_alpha if self.drop_beat is not None and drop_row == row.index else m.drop_row_alpha)
-                p.fillRect(QRectF(GUTTER, top, w - GUTTER, height), band)
+                p.fillRect(QRectF(self.gutter, top, w - self.gutter, height), band)
             p.setPen(c['grid']); p.drawLine(0, int(top + height), w, int(top + height))
             self.paint_track_header(p, c, row)
-            if top > self.audio_end or top + height + GAIN_LANE < self.audio_top: continue  # Scrolled out of view.
-            p.save(); p.setClipRect(QRectF(GUTTER, top, w - GUTTER, height), Qt.ClipOperation.IntersectClip)
+            if top > self.audio_end or top + height + self.audio_lane_size(row.index) < self.audio_top: continue  # Scrolled out of view.
+            p.save(); p.setClipRect(QRectF(self.gutter, top, w - self.gutter, height), Qt.ClipOperation.IntersectClip)
             for index in reversed(self.audio_order()):
                 clip = self.project.audio_clips[index]
                 if clip.track != row.index: continue
                 rect = self.audio_rect(clip)
-                if rect.right() < GUTTER or rect.left() > w: continue
+                if rect.right() < self.gutter or rect.left() > w: continue
                 self.paint_audio_clip(p, c, index, clip, rect)
             if self.drop_beat is not None and drop_row == row.index:
                 x = self.x_of(self.drop_beat); p.setPen(QPen(c['accent'], 2)); p.drawLine(QPointF(x, top), QPointF(x, top + height))
             empty = not any(clip.track == row.index for clip in self.project.audio_clips)
             if empty and not self.dragging_audio and height == AUDIO_TRACK:
                 hint = QColor(c['text']); hint.setAlpha(m.track_hint_alpha); p.setPen(hint)
-                p.drawText(QRectF(GUTTER + 8, top, w - GUTTER - 16, height), Qt.AlignmentFlag.AlignVCenter,
+                p.drawText(QRectF(self.gutter + 8, top, w - self.gutter - 16, height), Qt.AlignmentFlag.AlignVCenter,
                            'Drop audio files here, or double-click to add one')
             p.restore()
             self.paint_gain_lane(p, c, row)
@@ -1854,9 +2550,9 @@ class TimelineView(QWidget):
         add = self.add_row_rect()
         if self.dragging_audio:
             band = QColor(c['accent']); band.setAlpha(m.drop_target_alpha if self.drop_beat is not None and drop_row == -1 else m.drop_row_alpha)
-            p.fillRect(add.adjusted(GUTTER, 0, 0, 0), band)
+            p.fillRect(add.adjusted(self.gutter, 0, 0, 0), band)
         hint = QColor(c['text']); hint.setAlpha(m.add_hint_alpha); p.setPen(hint)
-        p.drawText(add.adjusted(GUTTER + 8, 0, 0, 0), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+        p.drawText(add.adjusted(self.gutter + 8, 0, 0, 0), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
                    '+ Add audio track' + ('  (drop files here for a new track)' if self.dragging_audio else ''))
         p.setPen(c['grid']); p.drawLine(0, int(add.bottom()), w, int(add.bottom()))
 
@@ -1868,15 +2564,15 @@ class TimelineView(QWidget):
             p.drawText(self.name_rect(row), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, 'Audio')
             return
         theme = themes.for_widget(self)
-        if theme.style == themes.MODERN and (row.top >= self.audio_end or row.top + row.height <= self.audio_top):
+        if self.compact_headers(theme) and (row.top >= self.audio_end or row.top + row.height <= self.audio_top):
             return
         t, track = row.index, row.track
         if t in self.track_picks:
-            shade = QColor(c['accent']); shade.setAlpha(m.track_selected_alpha); p.fillRect(QRectF(0, row.top + 1, GUTTER - 2, row.height - 1), shade)
+            shade = QColor(c['accent']); shade.setAlpha(m.track_selected_alpha); p.fillRect(QRectF(0, row.top + 1, self.gutter - 2, row.height - 1), shade)
         base = QFont(p.font())
         font = QFont(base); font.setBold(t in self.track_picks)
         rect = self.name_rect(row)
-        if theme.style == themes.MODERN:
+        if self.compact_headers(theme):
             font.setPixelSize(theme.fonts.timeline_px)
             while font.pixelSize() > 8 and QFontMetrics(font).height() > rect.height():
                 font.setPixelSize(font.pixelSize() - 1)
@@ -1887,7 +2583,7 @@ class TimelineView(QWidget):
         gain, pan, phase = self.track_gain_rect(row), self.track_pan_rect(row), self.track_phase_rect(row)
         gain_label, pan_label, phase_label = f'×{track.gain:.2f}', pan_text(track), phase_text(track)
         small = QFont(base); small.setPixelSize(theme.fonts.timeline_small_px)
-        if theme.style == themes.MODERN and gain is not None:
+        if self.compact_headers(theme) and gain is not None:
             values = ((gain, gain_label), (pan, pan_label), (phase, phase_label))
             while True:
                 metrics = QFontMetrics(small)
@@ -1939,9 +2635,9 @@ class TimelineView(QWidget):
 
     def paint_meter(self, p, c):
         """The output meter and its clip lamp in the ruler's gutter, and every track's meter."""
-        p.fillRect(QRectF(0, 0, GUTTER, self.metrics.ruler_height - 1), c['background'])
+        p.fillRect(QRectF(0, 0, self.gutter, self.metrics.ruler_height - 1), c['background'])
         p.setPen(c['text'])
-        p.drawText(QRectF(4, 3, GUTTER - 22, 14), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, 'Out')
+        p.drawText(QRectF(4, 3, self.gutter - 22, 14), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, 'Out')
         p.fillRect(self.clip_lamp_rect(), QColor(themes.for_widget(self).colors['clip_red']) if self.meter_clipped else c['grid'])
         meter = self.meter_rect(); p.fillRect(meter, c['grid'])
         if self.meter_level > 0:
@@ -1950,7 +2646,7 @@ class TimelineView(QWidget):
             p.fillRect(QRectF(meter.left(), meter.top(), meter.width() * fraction, meter.height()),
                        QColor(themes.for_widget(self).colors['clip_red']) if self.meter_level > 1 else c['trace'])
         if self.project is not None and self.project.audio_tracks:
-            p.save(); p.setClipRect(QRectF(0, self.audio_top, GUTTER, self.audio_end - self.audio_top))
+            p.save(); p.setClipRect(QRectF(0, self.audio_top, self.gutter, self.audio_end - self.audio_top))
             for row in self.track_rows(): self.paint_track_meter(p, c, row)
             p.restore()
 
@@ -2020,7 +2716,7 @@ class TimelineView(QWidget):
         m = self.metrics
         wave = waveform(clip.path, clip.fingerprint)
         if wave is None or not len(wave.peaks): return
-        left, right = max(GUTTER, rect.left()), min(self.width(), rect.right())
+        left, right = max(self.gutter, rect.left()), min(self.width(), rect.right())
         if right - left < 1: return
         xs = np.arange(math.floor(left), math.ceil(right) + 1, dtype=float)
         local = np.asarray(self.project.seconds(np.maximum(0., self.beats_at(xs))), dtype=float) - self.audio_seconds(clip.start)
@@ -2046,27 +2742,34 @@ class TimelineView(QWidget):
 
     def gain_items(self, index):
         clip = self.project.audio_clips[index]; s0 = self.audio_seconds(clip.start)
-        beats = np.asarray(self.project.beats(s0 + np.array([t for t, _, _ in clip.gain_points], dtype=float)), dtype=float)
-        return [LaneItem(float(b), g, selected=index == self.selected_audio and k == self.gain_node, hold=shape == 'hold')
-                for k, (b, (_, g, shape)) in enumerate(zip(beats, clip.gain_points))]
+        ref = ('audio-gain', index); points = self.node_lane_points(ref) or ()
+        beats = np.asarray(self.project.beats(s0 + np.array([p[0] for p in points], dtype=float)), dtype=float)
+        picked = self.picked_nodes(ref)
+        return [LaneItem(float(b), p[1], selected=k in picked, hold=p[2] == 'hold', curve=p[2] == 'curve',
+                         c1=p[3] if len(p) == 5 else None, c2=p[4] if len(p) == 5 else None)
+                for k, (b, p) in enumerate(zip(beats, points))]
 
     def track_lane_items(self, t):
-        track = self.project.audio_tracks[t]; points = track_lane_points(track, self.lane_for(t))
-        beats = np.asarray(self.project.beats(np.array([s for s, _, _ in points], dtype=float)), dtype=float)
-        return [LaneItem(float(b), v, selected=self.track_lane_node() == (t, k), hold=shape == 'hold')
-                for k, (b, (_, v, shape)) in enumerate(zip(beats, points))]
+        ref = ('track-lane', t, self.lane_for(t)); points = self.node_lane_points(ref) or ()
+        beats = np.asarray(self.project.beats(np.array([p[0] for p in points], dtype=float)), dtype=float)
+        picked = self.picked_nodes(ref)
+        return [LaneItem(float(b), p[1], selected=k in picked, hold=p[2] == 'hold', curve=p[2] == 'curve',
+                         c1=p[3] if len(p) == 5 else None, c2=p[4] if len(p) == 5 else None)
+                for k, (b, p) in enumerate(zip(beats, points))]
 
     def paint_track_lane(self, p, c, row, rect):
         track = row.track; lane = self.lane_for(row.index)
         label = track_lane_label(track, lane)
         p.setPen(c['text'])
-        p.drawText(QRectF(2, rect.top(), GUTTER - 6, rect.height()), Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, label)
+        p.drawText(QRectF(2, rect.top(), self.gutter - 6, rect.height()), Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, label)
         self.gain_strip.set_rect(rect)
         items = self.track_lane_items(row.index)
         start, end = 0., max(float(self.project.end_beats), self.beats_at(self.width()))
         default = lane_to(track, lane, track_static(track, lane))
-        self.gain_strip.paint(p, c, self.x_of, items, span=(start, end), default=default)
+        self.gain_strip.paint(p, c, self.x_of, items, span=(start, end), default=default,
+                              clock=(self.project.seconds, self.project.beats))
         self.paint_tempo_bends(p, c, row.index)
+        self.paint_audio_handles(p, c, ('track-lane', row.index, lane))
         p.setPen(c['grid']); p.drawLine(QPointF(0, rect.bottom()), QPointF(self.width(), rect.bottom()))
 
     def paint_tempo_bends(self, p, c, t):
@@ -2076,9 +2779,10 @@ class TimelineView(QWidget):
         points = track_lane_points(self.project.audio_tracks[t], self.lane_for(t))
         bends = [float(self.project.seconds(change[0])) for change in self.project.tempo_changes]
         p.save(); p.setClipRect(self.gain_strip.rect); p.setPen(QPen(c['trace'], 1.5))
-        for (s0, v0, shape), (s1, v1, _) in zip(points, points[1:]):
+        for a, b in zip(points, points[1:]):
+            s0, v0, shape = a[:3]; s1, v1 = b[:2]
             inside = [s for s in bends if s0 < s < s1]
-            if shape == 'hold' or not inside: continue
+            if shape != 'linear' or not inside: continue
             seconds = [s0, *inside, s1]
             values = [v0 + (v1 - v0) * (s - s0) / (s1 - s0) for s in seconds]
             beats = np.asarray(self.project.beats(np.array(seconds)), dtype=float)
@@ -2094,53 +2798,73 @@ class TimelineView(QWidget):
         m = self.metrics
         rect = self.gain_lane_rect(row.index)
         if rect is None: return
+        if row.index in self.collapsed_audio_lanes:
+            lane = self.lane_for(row.index)
+            label = track_lane_label(row.track, lane) if row.track is not None and lane != 'gain' else 'Gain'
+            self.paint_lane_collapsed(p, c, rect, label); return
         if self.lane_for(row.index) != 'gain' and row.track is not None:
             self.paint_track_lane(p, c, row, rect); return
         p.setPen(c['text'])
-        p.drawText(QRectF(2, rect.top(), GUTTER - 6, rect.height()), Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, 'Gain')
+        p.drawText(QRectF(2, rect.top(), self.gutter - 6, rect.height()), Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, 'Gain')
         self.gain_strip.set_rect(rect)
         self.gain_strip.paint(p, c, self.x_of, [])
         for index in reversed(self.audio_order()):
             clip = self.project.audio_clips[index]
             if clip.track != row.index: continue
             span = self.audio_span(clip)
-            if self.x_of(span[1]) < GUTTER or self.x_of(span[0]) > self.width(): continue
+            if self.x_of(span[1]) < self.gutter or self.x_of(span[0]) > self.width(): continue
             selected = index == self.selected_audio
             trace = QColor(c['trace']); trace.setAlpha(m.selected_alpha if selected else m.gain_alpha)
             if selected:
                 shade = QColor(c['accent']); shade.setAlpha(m.gain_shade_alpha)
                 p.fillRect(QRectF(self.x_of(span[0]), rect.top(), (span[1] - span[0]) * self.scale, rect.height()).intersected(rect), shade)
-            self.gain_strip.paint(p, dict(c, trace=trace), self.x_of, self.gain_items(index), span=span, background=False)
+            self.gain_strip.paint(p, dict(c, trace=trace), self.x_of, self.gain_items(index), span=span, background=False,
+                                  clock=(self.project.seconds, self.project.beats))
+            self.paint_audio_handles(p, c, ('audio-gain', index))
         p.setPen(c['grid']); p.drawLine(QPointF(0, rect.bottom()), QPointF(self.width(), rect.bottom()))
 
     def audio_tooltip(self, x, y):
         cursor = Qt.CursorShape.ArrowCursor
-        if y < self.metrics.ruler_height and x < GUTTER:
+        if y < self.metrics.ruler_height and x < self.gutter:
             level = f'{20 * math.log10(self.meter_level):.1f} dB' if self.meter_level > 0 else 'silent'
             return (f'Output meter: the summed output\'s peak ({level}). The lamp turns red when the output clips'
                     ' (passes full scale); click it to reset.'), cursor
         row, part = self.track_at(y)
+        if part == 'lane' and row.index in self.collapsed_audio_lanes: return 'Click to expand lane; right-click for lane layout.', cursor
+        if part == 'lane' and x < self.gutter: return 'Right-click to collapse lane. Choose the shown lane from the track header menu.', cursor
         if part == 'add':
-            if x < GUTTER: return 'Gain: show a gain lane under every expanded audio track.', cursor
+            if x < self.gutter: return 'Gain: show a gain lane under every expanded audio track.', cursor
             return 'Click to add an audio track; drop audio files here to put them on a new track.', cursor
         if part == 'lane' and row.track is not None and self.lane_for(row.index) != 'gain':
             track = row.track; lane = self.lane_for(row.index)
-            if x < GUTTER: return 'Track lane: right-click a track header or this lane › Lane to show Gain, Pan, Phase or an effect parameter.', cursor
-            seconds = self.track_lane_seconds(x)
+            seconds = self.track_lane_seconds(x, fine=True)
             self.gain_strip.set_rect(self.gain_lane_rect(row.index))
             value = track_value(track, lane, seconds)
+            ref = ('track-lane', row.index, lane)
+            points = self.node_lane_points(ref) or ()
+            on_curve = any(a[2] == 'curve' and a[0] <= seconds < b[0] for a, b in zip(points, points[1:]))
+            if (self.gain_strip.node_at(x, y, self.x_of, self.track_lane_items(row.index)) is not None
+                    or self.handle_at(ref, self.gain_strip.rect, points, x, y) is not None
+                    or self.audio_segment_at(ref, points, x, y) is not None
+                    or not on_curve and abs(y - self.gain_strip.y_of(lane_to(track, lane, value))) <= SEGMENT_PIXELS): cursor = Qt.CursorShape.PointingHandCursor
             return (f'{track.name}: {lane_value_text(track, lane, value)} at {seconds:.2f} s. Click to add a node; drag a node '
-                    '(Shift: value only, Alt: time only); right-click a node for Delete or Hold. Nodes set the value; '
+                    '(Shift: one direction, Ctrl/Cmd: fine); right-click a node for Delete or Hold. Nodes set the value; '
                     'without nodes the header value plays.'), cursor
         if part == 'lane':
-            index = self.gain_clip_at(x, row.index) if x >= GUTTER else None
+            index = self.gain_clip_at(x, row.index) if x >= self.gutter else None
             if index is None: return 'Gain lane: shows the audio clips\' gain (×0 to ×1 of the clip gain).', cursor
             clip = self.project.audio_clips[index]
             self.gain_strip.set_rect(self.gain_lane_rect(row.index))
             seconds = self.audio_seconds(max(0., self.beats_at(x))) - self.audio_seconds(clip.start)
+            ref = ('audio-gain', index); points = clip.gain_points
+            on_curve = any(a[2] == 'curve' and a[0] <= seconds < b[0] for a, b in zip(points, points[1:]))
+            if (self.gain_strip.node_at(x, y, self.x_of, self.gain_items(index)) is not None
+                    or self.handle_at(ref, self.gain_strip.rect, points, x, y) is not None
+                    or self.audio_segment_at(ref, points, x, y) is not None
+                    or not on_curve and abs(y - self.gain_strip.y_of(audio_edit.lane_value(points, seconds))) <= SEGMENT_PIXELS): cursor = Qt.CursorShape.PointingHandCursor
             return (f'{clip.name}: gain ×{audio_edit.lane_value(clip.gain_points, seconds):.2f} at {seconds:.2f} s. Click to add a node; '
-                    'drag a node (Shift: gain only, Alt: time only); right-click a node for Delete or Hold.'), cursor
-        if x < GUTTER: return self.header_tooltip(row, x, y), cursor
+                    'drag a node (Shift: one direction, Ctrl/Cmd: fine); right-click a node for Delete or Hold.'), cursor
+        if x < self.gutter: return self.header_tooltip(row, x, y), cursor
         index, part = self.audio_hit(x, y)
         if index is None: return 'Audio track: drop audio files here, or double-click to add one.', cursor
         clip = self.project.audio_clips[index]
@@ -2186,20 +2910,21 @@ class TimelineView(QWidget):
     def select_audio(self, index):
         self.selected_audio, self.focus_kind = index, 'audio'
         self.track_picks = set()
-        if index is None: self.gain_node = None
+        if self.node_selection[0] is not None and self.node_selection[0][0] in ('audio-gain', 'track-lane'):
+            self.node_selection = (None, set())
 
     def audio_area_press(self, event, x, y):
         """A press anywhere in the audio tracks: a header, a clip row, a gain lane or the Add row."""
         row, part = self.track_at(y)
         if part == 'lane':
-            if x >= GUTTER: self.gain_lane_press(event, x, y, row.index)
+            if x >= self.gutter: self.gain_lane_press(event, x, y, row.index)
             return
         if part == 'add':
-            if x >= GUTTER and event.button() == Qt.MouseButton.LeftButton: self.add_track()
-            elif x >= GUTTER and event.button() == Qt.MouseButton.RightButton:
+            if x >= self.gutter and event.button() == Qt.MouseButton.LeftButton: self.add_track()
+            elif x >= self.gutter and event.button() == Qt.MouseButton.RightButton:
                 self.pending_audio_menu = ('header', None, None, event.globalPosition().toPoint())
             return
-        if x < GUTTER: self.track_header_press(event, x, y, row); return
+        if x < self.gutter: self.track_header_press(event, x, y, row); return
         self.audio_press(event, x, y, row)
 
     def audio_press(self, event, x, y, row=None):
@@ -2208,10 +2933,9 @@ class TimelineView(QWidget):
         index, part = self.audio_hit(x, y)
         position = event.globalPosition().toPoint()
         if index is None:
-            self.selected_audio = None; self.gain_node = None
+            self.select_audio(None)
             if right: self.pending_audio_menu = ('track', row.index, self.snapped(self.beats_at(x)), position)
             self.update(); return
-        if index != self.selected_audio: self.gain_node = None
         self.select_audio(index)
         if right: self.pending_audio_menu = ('clip', index, None, position); self.update(); return
         if event.button() != Qt.MouseButton.LeftButton: return
@@ -2261,12 +2985,12 @@ class TimelineView(QWidget):
                      if (track is None or self.project.audio_clips[i].track == track)
                      and self.audio_span(self.project.audio_clips[i])[0] <= beat <= self.audio_span(self.project.audio_clips[i])[1]), None)
 
-    def gain_seconds(self, clip, x):
-        beat = self.snapped(self.beats_at(x)) if self.snap else max(0., self.beats_at(x))
+    def gain_seconds(self, clip, x, fine=False):
+        beat = self.snapped(self.beats_at(x)) if self.snap and not fine else max(0., self.beats_at(x))
         return min(max(0., self.audio_seconds(beat) - self.audio_seconds(clip.start)), clip.duration)
 
-    def track_lane_seconds(self, x):
-        beat = self.snapped(self.beats_at(x)) if self.snap else max(0., self.beats_at(x))
+    def track_lane_seconds(self, x, fine=False):
+        beat = self.snapped(self.beats_at(x)) if self.snap and not fine else max(0., self.beats_at(x))
         return max(0., self.audio_seconds(beat))
 
     def set_track_lane(self, t, points):
@@ -2277,58 +3001,346 @@ class TimelineView(QWidget):
         lane = self.lane_for(t)
         track = self.project.audio_tracks[t]; points = track_lane_points(track, lane)
         node = self.gain_strip.node_at(x, y, self.x_of, self.track_lane_items(t)) if points else None
-        self.track_picks, self.selected_audio, self.gain_node = set(), None, None
-        self.focus_kind = 'track-lane'  # Delete acts on the lane node, never on tracks selected earlier.
+        self.track_picks, self.selected_audio = set(), None
+        self.focus_kind = 'nodes'
+        ref = ('track-lane', t, lane)
+        self.audio_lane_target, self.lane_target = ref, None
+        self.pressed_node = (ref, node) if node is not None else None
+        if self.audio_handle_press(event, ref, points, x, y): return
         if event.button() == Qt.MouseButton.RightButton:
-            self.track_node = (t, lane, node) if node is not None else None
+            if node is None and self.audio_curve_menu(event, ref, points, x, y): return
+            if node is not None and node not in self.picked_nodes(ref): self.node_selection = (ref, {node})
+            elif node is None: self.node_selection = (ref, set())
             self.pending_audio_menu = ('track-lane', t, node, event.globalPosition().toPoint()); self.update(); return
         if event.button() != Qt.MouseButton.LeftButton: return
+        added = node is None
+        if added and self.audio_segment_press(ref, points, x, y, event): return
+        if added and self.audio_box_press(event, ref, x, y): return
+        was = node in self.picked_nodes(ref)
         if node is None:
-            points, node = add_track_node(points, self.track_lane_seconds(x), round(self.gain_strip.value_at(y), 3))
+            seconds = min(self.audio_node_limit(ref), self.track_lane_seconds(x))
+            value = self.audio_add_value(ref, points, seconds, x, y)
+            points, node = add_track_node(points, seconds, value)
             if not self.set_track_lane(t, points): return
-            self.track_picks, self.focus_kind = set(), 'track-lane'
-        self.track_node = (t, lane, node)
-        self.drag = ('track-lane', t, node, x, y, False, lane, self.project.audio_tracks[t])
+            self.track_picks, self.focus_kind = set(), 'nodes'
+        picked = {node} if added else lane_nodes.pick(self.picked_nodes(ref), node, bool(event.modifiers() & Qt.KeyboardModifier.ShiftModifier))
+        self.node_selection = (ref, picked)
+        self.audio_node_group = (ref, points, frozenset(picked), was and bool(event.modifiers() & Qt.KeyboardModifier.ShiftModifier))
+        self.drag = ('track-lane', t, node, x, y, False, lane, self.project.audio_tracks[t], None, points[node][:2])
+        self.setCursor(Qt.CursorShape.ClosedHandCursor)
         self.update()
 
-    def track_lane_node(self):
-        """(track, node) of the selected lane node while it still names a node of the shown lane."""
-        if self.track_node is None or self.project is None: return None
-        t, lane, node = self.track_node
-        if t >= len(self.project.audio_tracks) or lane != self.lane_for(t): return None
-        return (t, node) if node < len(track_lane_points(self.project.audio_tracks[t], lane)) else None
+    def node_space(self, ref):
+        if is_beam(ref): return 'beam-color' if is_color(ref) else f'beam:{ref[1]}'
+        if ref[0] == 'audio-gain': return 'clip-gain'
+        if ref[0] != 'track-lane': return 'gain'
+        _, t, lane = ref; track = self.project.audio_tracks[t]
+        return f'effect:{track.effects[lane[1]].kind}.{lane[2]}' if is_effect_lane(lane) else lane_kind(track, lane)
+
+    def audio_node_limit(self, ref):
+        return self.project.audio_clips[ref[1]].duration if ref[0] == 'audio-gain' else TRACK_LANE_SECONDS
+
+    def audio_node_start(self, ref):
+        return float(self.project.seconds(self.project.audio_clips[ref[1]].start)) if ref[0] == 'audio-gain' else 0.
+
+    def set_node_points(self, ref, points):
+        if ref[0] == 'audio-gain': return self.set_audio_gain_points(ref[1], points)
+        if ref[0] == 'track-lane':
+            result = self.set_track_lane(ref[1], points); self.focus_kind = 'nodes'; return result
+        return self.set_lane(ref, points)
+
+    def audio_add_value(self, ref, points, seconds, x, y):
+        raw = max(0., self.audio_seconds(max(0., self.beats_at(x))) - self.audio_node_start(ref))
+        def value(at):
+            if ref[0] == 'audio-gain': return audio_edit.lane_value(points, at)
+            track = self.project.audio_tracks[ref[1]]; lane = ref[2]
+            return lane_to(track, lane, track_value(track, lane, at))
+        start = self.audio_node_start(ref)
+        nodes = [(self.x_of(float(self.project.beats(start + p[0]))), self.gain_strip.y_of(p[1])) for p in points]
+        left, right = self.gain_strip.rect.left(), self.gain_strip.rect.right()
+        if ref[0] == 'audio-gain':
+            left = max(left, self.x_of(float(self.project.beats(start))))
+            right = min(right, self.x_of(float(self.project.beats(start + self.audio_node_limit(ref)))))
+        segments = []
+        if nodes:
+            segments.extend((((left, nodes[0][1]), nodes[0]), (nodes[-1], (right, nodes[-1][1]))))
+            for i, (p, a, b) in enumerate(zip(points, nodes, nodes[1:])):
+                if p[2] == 'hold': segments.extend(((a, (b[0], a[1])), ((b[0], a[1]), b)))
+                elif p[2] == 'curve':
+                    samples = self.audio_segment_samples(ref, points, i)
+                    segments.extend(zip(samples, samples[1:]))
+                else: segments.append((a, b))
+        else: segments.append(((left, self.gain_strip.y_of(value(raw))), (right, self.gain_strip.y_of(value(raw)))))
+        def distance(segment):
+            (ax, ay), (bx, by) = segment; dx, dy = bx - ax, by - ay
+            fraction = min(1., max(0., ((x - ax) * dx + (y - ay) * dy) / (dx * dx + dy * dy))) if dx or dy else 0.
+            return math.hypot(x - ax - fraction * dx, y - ay - fraction * dy)
+        return value(seconds) if min(map(distance, segments)) <= SEGMENT_PIXELS else round(self.gain_strip.value_at(y), 3)
+
+    def audio_box_press(self, event, ref, x, y):
+        if not event.modifiers() & Qt.KeyboardModifier.ShiftModifier: return False
+        rect = QRectF(self.gain_strip.rect)
+        if ref[0] == 'audio-gain':
+            clip = self.project.audio_clips[ref[1]]
+            rect.setLeft(max(rect.left(), self.x_of(clip.start)))
+            rect.setRight(min(rect.right(), self.x_of(float(self.project.beats(self.audio_node_start(ref) + clip.duration)))))
+        self.drag = ('audio-node-box', ref, rect, QPointF(x, y), self.picked_nodes(ref), event.modifiers(), False)
+        self.selection_rect = QRectF(QPointF(x, y), QPointF(x, y)); self.update(); return True
+
+    def paint_audio_handles(self, painter, colors, ref):
+        points = self.node_lane_points(ref) or ()
+        painter.save(); painter.setClipRect(self.gain_strip.rect)
+        painter.setPen(QPen(colors['text'], 1.))
+        start = self.audio_node_start(ref)
+        for index, which, handle in self.curve_handles(ref, self.gain_strip.rect, points):
+            node = points[index if which == 1 else index+1]
+            endpoint = QPointF(self.x_of(float(self.project.beats(start + node[0]))), self.gain_strip.y_of(node[1]))
+            painter.drawLine(endpoint, handle)
+            painter.drawEllipse(handle, 3., 3.)
+        painter.restore()
+
+    def audio_handle_press(self, event, ref, points, x, y):
+        if event.button() != Qt.MouseButton.LeftButton: return False
+        handle = self.handle_at(ref, self.gain_strip.rect, points, x, y)
+        if handle is None: return False
+        self.pressed_node = None
+        self.drag = ('audio-handle', ref, tuple(points), *handle, y)
+        self.setCursor(Qt.CursorShape.ClosedHandCursor); return True
+
+    def audio_handle_move(self, event, x, y):
+        _, ref, original, index, which, press_y = self.drag
+        if self.node_lane_points(ref) is None: return
+        track = self.project.audio_clips[ref[1]].track if ref[0] == 'audio-gain' else ref[1]
+        rect = self.gain_lane_rect(track)
+        if rect is None: return
+        self.gain_strip.set_rect(rect)
+        fine = bool(event.modifiers() & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.MetaModifier))
+        delta = (press_y-y) * (lane_nodes.FINE if fine else 1.) / max(1., self.gain_strip.rect.height()-2*self.gain_strip.pad)
+        points = audio_edit.set_gain_handle(original, index, which, original[index][which+2]+delta)
+        if points != self.node_lane_points(ref): self.set_node_points(ref, points)
+        QToolTip.showText(event.globalPosition().toPoint(), f'Handle {which}: {points[index][which+2]:.4f}', self)
+
+    def audio_segment_samples(self, ref, points, index):
+        a, b = points[index:index+2]
+        item = LaneItem(a[0], a[1], curve=a[2] == 'curve',
+                        c1=a[3] if len(a) == 5 else None, c2=a[4] if len(a) == 5 else None)
+        samples = segment_samples(item, LaneItem(b[0], b[1]))
+        start = self.audio_node_start(ref)
+        return tuple((self.x_of(float(self.project.beats(start+t))), self.gain_strip.y_of(v)) for t, v in samples)
+
+    def audio_segment_at(self, ref, points, x, y):
+        start = self.audio_node_start(ref)
+        for i, (p, q) in enumerate(zip(points, points[1:])):
+            left, right = (self.x_of(float(self.project.beats(start+node[0]))) for node in (p, q))
+            if right <= left or not left <= x <= right: continue
+            samples = self.audio_segment_samples(ref, points, i)
+            if p[2] == 'hold': samples = (samples[0], (samples[-1][0], samples[0][1]))
+            for (ax, ay), (bx, by) in zip(samples, samples[1:]):
+                if bx <= ax or not ax <= x <= bx: continue
+                if abs(y - (ay+(by-ay)*(x-ax)/(bx-ax))) <= SEGMENT_PIXELS: return i
+        return None
+
+    def audio_curve_menu(self, event, ref, points, x, y):
+        index = self.audio_segment_at(ref, points, x, y)
+        if index is None or points[index][2] != 'curve': return False
+        self.pending_audio_menu = ('straighten', ref, index, event.globalPosition().toPoint())
+        return True
+
+    def audio_segment_press(self, ref, points, x, y, event=None):
+        i = self.audio_segment_at(ref, points, x, y)
+        if i is not None:
+            self.node_selection = (ref, set())
+            bend = event is not None and bool(event.modifiers() & Qt.KeyboardModifier.AltModifier)
+            if bend and self.alt_wheel_filter is not None: self.alt_wheel_filter.mark()
+            self.drag = ('audio-bend' if bend else 'audio-segment', ref, tuple(points), i, x, y, False, None)
+            self.setCursor(Qt.CursorShape.ClosedHandCursor); self.update(); return True
+        return False
+
+    def audio_segment_move(self, event, x, y):
+        _, ref, original, index, press_x, press_y, moved, axis = self.drag
+        if self.node_lane_points(ref) is None: return
+        if not moved and abs(x - press_x) < CLICK_SLOP and abs(y - press_y) < CLICK_SLOP: return
+        (_, py), axis, fine, shift = self.audio_node_pointer(event, x, y, press_x, press_y, axis)
+        kind = self.drag[0]
+        self.drag = (kind, ref, original, index, press_x, press_y, True, axis)
+        t = self.project.audio_clips[ref[1]].track if ref[0] == 'audio-gain' else ref[1]
+        rect = self.gain_lane_rect(t)
+        if rect is None: return
+        self.gain_strip.set_rect(rect)
+        delta = (press_y - py) / max(1., self.gain_strip.rect.height() - 2 * self.gain_strip.pad)
+        if kind == 'audio-bend':
+            points = audio_edit.bend_gain_segment(original, index, delta)
+            if points != self.node_lane_points(ref): self.set_node_points(ref, points)
+            QToolTip.showText(event.globalPosition().toPoint(), f'Bend: {delta:+.3f}', self)
+            return
+        picked = (index,) if original[index][2] == 'hold' else (index, index + 1)
+        targets = (1.,)
+        if ref[0] == 'track-lane':
+            track, lane = self.project.audio_tracks[t], ref[2]
+            caps = lane_nodes.CAPS['effect' if is_effect_lane(lane) else lane]
+            targets = (lane_to(track, lane, track_static(track, lane)), *caps.detents)
+        if not (shift and axis == 'time'):
+            tolerance = 0. if fine else SNAP_PIXELS / max(1., self.gain_strip.rect.height() - 2 * self.gain_strip.pad)
+            offsets = [target - original[i][1] for i in picked for target in targets]
+            delta = lane_nodes.snap_value(delta, offsets, tolerance)
+        else: delta = 0.
+        delta = max(-min(original[i][1] for i in picked), min(delta, 1. - max(original[i][1] for i in picked)))
+        points = tuple((p[0], max(0., min(1., p[1] + delta)), p[2],
+                        *(max(0., min(1., h+delta)) for h in p[3:])) if i in picked else p for i, p in enumerate(original))
+        if points != self.node_lane_points(ref): self.set_node_points(ref, points)
+        self.setCursor(Qt.CursorShape.ClosedHandCursor)
+
+    def audio_box_move(self, x, y):
+        _, ref, rect, press, base, modifiers, moved = self.drag
+        if self.node_lane_points(ref) is None: return
+        moved = moved or (QPointF(x, y) - press).manhattanLength() > CLICK_SLOP
+        self.drag = ('audio-node-box', ref, rect, press, base, modifiers, moved)
+        corner = QPointF(min(rect.right(), max(rect.left(), x)), min(rect.bottom(), max(rect.top(), y)))
+        self.selection_rect = QRectF(press, corner).normalized()
+        self.gain_strip.set_rect(rect)
+        start = self.audio_node_start(ref)
+        points = self.node_lane_points(ref)
+        if points is None: return
+        self.node_selection = (ref, base | {i for i, p in enumerate(points) if self.selection_rect.contains(
+            QPointF(self.x_of(float(self.project.beats(start + p[0]))), self.gain_strip.y_of(p[1])))})
+        self.focus_kind = 'nodes'; self.update()
+
+    def add_audio_node(self, ref, x, y):
+        points = self.node_lane_points(ref)
+        if points is None: return
+        if ref[0] == 'audio-gain':
+            clip = self.project.audio_clips[ref[1]]; seconds = self.gain_seconds(clip, x)
+            points, node = audio_edit.add_gain_node(points, clip.duration, seconds, self.audio_add_value(ref, points, seconds, x, y))
+        else:
+            seconds = min(self.audio_node_limit(ref), self.track_lane_seconds(x))
+            points, node = add_track_node(points, seconds, self.audio_add_value(ref, points, seconds, x, y))
+        self.set_node_points(ref, points); self.node_selection = (ref, {node}); self.focus_kind = 'nodes'
+
+    def audio_value_dialog(self, ref, points, node, picked):
+        if self.node_lane_points(ref) != points: return
+        low, high, unit, value, label = 0., 1., '×', points[node][1], 'Clip gain'
+        if ref[0] == 'track-lane':
+            track = self.project.audio_tracks[ref[1]]; lane = ref[2]; kind = lane_kind(track, lane)
+            label, value = track_lane_label(track, lane), lane_from(track, lane, value)
+            if is_effect_lane(lane):
+                field = effect_field(track, lane); low, high, unit = field.low, field.high, field.unit
+            else:
+                high = {'pan': 1., 'phase': 180., 'delay': MAX_DELAY_MS}[kind]
+                low, unit = -high, {'pan': '', 'phase': '°', 'delay': 'ms'}[kind]
+        value, ok = QInputDialog.getDouble(self, label, f'Value ({unit}):', value, low, high, 3)
+        if not ok: return
+        if ref[0] == 'track-lane': value = lane_to(track, lane, value)
+        self.set_node_points(ref, tuple((p[0], value, *p[2:]) if i in picked else p for i, p in enumerate(points)))
+        self.node_selection = (ref, set(picked)); self.focus_kind = 'nodes'; self.update()
+
+    def audio_menu_edits(self, menu, node):
+        if node is not None: self.edit_actions(menu); return
+        payload = self.clipboard_payload()
+        action = menu.addAction('Paste' + (f' {clipboard.describe(payload)}' if payload else '') + ' at the playhead')
+        action.setEnabled(payload is not None and payload['kind'] == 'nodes'); action.triggered.connect(self.paste)
+        menu.addSeparator()
+
+    def node_step(self, beat, bar=False):
+        return float(Meter(self.project.meter_changes).beats_per_bar_at(max(0., beat))) if bar else self.snap_step(beat) or .25
+
+    def nudge_nodes(self, key, shift):
+        ref, picked = self.node_selection; points = self.node_lane_points(ref)
+        if not points or not picked: return
+        time, bar, value = lane_nodes.nudge(key, shift)
+        audio = ref[0] in ('audio-gain', 'track-lane')
+        first = min(points[i][0] for i in picked)
+        start = self.audio_node_start(ref) if audio else self.lane_origin(ref)
+        beat = float(self.project.beats(start + first)) if audio else start + first
+        delta = time * self.node_step(beat, bar)
+        try:
+            if is_color(ref):
+                if not time: return
+                result = self.move_color_nodes(points, picked, delta, self.lane_length(ref))
+            elif audio:
+                delta = float(self.project.seconds(max(0., beat + delta))) - (start + first)
+                if not time: delta = 0.
+                result = audio_edit.move_gain_nodes(points, picked, delta, value, self.audio_node_limit(ref))
+            else:
+                low, high = lane_nodes.CAPS['object'].value_range
+                result = lane_edit.move_nodes(points, picked, delta, value * (high - low), self.lane_length(ref))
+            self.set_node_points(ref, result)
+        except ValueError as error: self.notice.emit(str(error))
+
+    def duplicate_nodes(self):
+        ref, picked = self.node_selection; points = self.node_lane_points(ref)
+        if not points or not picked: return
+        try:
+            absolute = self.beam_lane(ref).points if is_beam(ref) else points
+            payload = clipboard.copy_nodes(absolute, sorted(picked), self.node_space(ref))
+            last = max(points[i][0] for i in picked)
+            if is_beam(ref):
+                at = last + self.node_step(self.lane_origin(ref) + last)
+                result, indices = clipboard.paste_beam_nodes(absolute, payload, at, self.lane_length(ref), self.node_space(ref))
+                result = beam_points(ref, result, beam_lanes.to_roll)
+            elif self.node_space(ref) == 'gain':
+                at = last + self.node_step(self.lane_origin(ref) + last)
+                result, indices = clipboard.paste_nodes(points, payload, at, self.lane_length(ref))
+            else:
+                start = self.audio_node_start(ref); beat = float(self.project.beats(start + last))
+                at = float(self.project.seconds(beat + self.node_step(beat))) - start
+                result, indices = clipboard.paste_audio_nodes(points, payload, at, self.audio_node_limit(ref))
+            self.set_node_points(ref, result)
+            self.node_selection = (ref, set(indices)); self.focus_kind = 'nodes'; self.update()
+        except ValueError as error: self.notice.emit(str(error))
 
     def delete_track_node(self, t, node):
         points = track_lane_points(self.project.audio_tracks[t], self.lane_for(t))
-        self.track_node = None
+        self.node_selection = (None, set())
         return self.set_track_lane(t, points[:node] + points[node + 1:])  # One node left still sets the whole song.
 
+    def audio_node_pointer(self, event, x, y, press_x, press_y, axis):
+        modifiers = event.modifiers()
+        fine = bool(modifiers & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.MetaModifier))
+        shift = bool(modifiers & Qt.KeyboardModifier.ShiftModifier)
+        point, axis = lane_nodes.drag_point((press_x, press_y), (x, y), shift=shift, fine=fine, axis=axis)
+        return point, axis, fine, shift
+
+    def audio_node_value(self, y, targets, fine):
+        tolerance = SNAP_PIXELS / max(1., self.gain_strip.rect.height() - 2 * self.gain_strip.pad)
+        return lane_nodes.snap_value(self.gain_strip.value_at(y), targets, 0. if fine else tolerance)
+
     def track_lane_move(self, event, x, y):
-        _, t, node, press_x, press_y, moved, lane, track = self.drag
+        _, t, node, press_x, press_y, moved, lane, track, axis, origin = self.drag
+        if self.node_lane_points(('track-lane', t, lane)) is None: return
         if not moved and abs(x - press_x) < CLICK_SLOP and abs(y - press_y) < CLICK_SLOP: return
         if t >= len(self.project.audio_tracks) or lane != self.lane_for(t) or self.project.audio_tracks[t].name != track.name:
             self.drag = None; return  # The lane, or the track under the drag, changed: stop.
-        self.drag = ('track-lane', t, node, press_x, press_y, True, lane, track)
+        (px, py), axis, fine, shift = self.audio_node_pointer(event, x, y, press_x, press_y, axis)
+        self.drag = ('track-lane', t, node, press_x, press_y, True, lane, track, axis, origin)
         points = track_lane_points(self.project.audio_tracks[t], lane)
         if node >= len(points): return
-        seconds, value = points[node][:2]
         self.gain_strip.set_rect(self.gain_lane_rect(t))
-        if not event.modifiers() & Qt.KeyboardModifier.ShiftModifier: seconds = self.track_lane_seconds(x)
-        if not event.modifiers() & Qt.KeyboardModifier.AltModifier: value = round(self.gain_strip.value_at(y), 3)
-        moved_points = audio_edit.move_gain_node(points, node, seconds, value)
+        seconds = origin[0] if shift and axis == 'value' else self.track_lane_seconds(px, fine)
+        caps = lane_nodes.CAPS['effect' if is_effect_lane(lane) else lane]
+        targets = (lane_to(track, lane, track_static(track, lane)), *caps.detents)
+        value = origin[1] if shift and axis == 'time' else self.audio_node_value(py, targets, fine)
+        ref, original, picked, _ = self.audio_node_group
+        moved_points = audio_edit.move_gain_nodes(original, picked, seconds - origin[0], value - origin[1], self.audio_node_limit(ref))
         if moved_points != points:
             try: project = set_any_lane(self.project, t, lane, moved_points)
             except ValueError as error: self.notice.emit(str(error)); return
             self.emit(project)
+        seconds, value = moved_points[node][:2]
+        QToolTip.showText(event.globalPosition().toPoint(), f'{track.name}: {lane_value_text(track, lane, lane_from(track, lane, value))} at {seconds:.2f} s', self)
+        self.setCursor(Qt.CursorShape.ClosedHandCursor)
 
     def build_track_lane_menu(self, t, node):
         if t is None or t >= len(self.project.audio_tracks): return QMenu(self)
         lane = self.lane_for(t); track = self.project.audio_tracks[t]
         points = track_lane_points(track, lane)
         menu = QMenu(self)
+        self.audio_menu_edits(menu, node)
         if node is not None and node < len(points):
-            menu.addAction('Delete node').triggered.connect(lambda: self.delete_track_node(t, node))
-            for text, shape in (('Linear to next', 'linear'), ('Hold to next', 'hold')):
+            ref = ('track-lane', t, lane)
+            if node not in self.picked_nodes(ref): self.node_selection = (ref, {node})
+            self.focus_kind = 'nodes'
+            menu.addAction('Delete node').triggered.connect(self.delete_selection)
+            for text, shape in (('Linear to next', 'linear'), ('Hold to next', 'hold'), ('Curve to next', 'curve')):
                 action = menu.addAction(text); action.setCheckable(True); action.setChecked(points[node][2] == shape)
                 action.triggered.connect(lambda checked=False, shape=shape: self.set_track_lane(t, audio_edit.set_gain_shape(points, node, shape)))
             menu.addSeparator()
@@ -2339,42 +3351,62 @@ class TimelineView(QWidget):
         return menu
 
     def gain_lane_press(self, event, x, y, track=0):
+        self.pressed_node = None
         if track < len(self.project.audio_tracks) and self.lane_for(track) != 'gain':
             self.track_lane_press(event, x, y, track); return
         self.gain_strip.set_rect(self.gain_lane_rect(track))
         index = self.gain_clip_at(x, track)
         if index is None:
+            self.audio_lane_target, self.lane_target = None, None
             if event.button() == Qt.MouseButton.RightButton:
                 self.pending_audio_menu = ('lane-choices', None, None, event.globalPosition().toPoint())
             return
-        if index != self.selected_audio: self.gain_node = None
-        self.select_audio(index)
+        self.selected_audio, self.track_picks, self.focus_kind = index, set(), 'nodes'
+        ref = ('audio-gain', index)
+        self.audio_lane_target, self.lane_target = ref, None
         clip = self.project.audio_clips[index]; points = clip.gain_points
         node = self.gain_strip.node_at(x, y, self.x_of, self.gain_items(index)) if points else None
+        self.pressed_node = (ref, node) if node is not None else None
+        if self.audio_handle_press(event, ref, points, x, y): return
         if event.button() == Qt.MouseButton.RightButton:
-            self.gain_node = node
+            if node is None and self.audio_curve_menu(event, ref, points, x, y): return
+            if node is not None and node not in self.picked_nodes(ref): self.node_selection = (ref, {node})
+            elif node is None: self.node_selection = (ref, set())
             self.pending_audio_menu = ('gain', index, node, event.globalPosition().toPoint()); self.update(); return
         if event.button() != Qt.MouseButton.LeftButton: return
+        added = node is None
+        if added and self.audio_segment_press(ref, points, x, y, event): return
+        if added and self.audio_box_press(event, ref, x, y): return
+        was = node in self.picked_nodes(ref)
         if node is None:
-            points, node = audio_edit.add_gain_node(points, clip.duration, self.gain_seconds(clip, x), round(self.gain_strip.value_at(y), 3))
+            seconds = self.gain_seconds(clip, x)
+            points, node = audio_edit.add_gain_node(points, clip.duration, seconds, self.audio_add_value(ref, points, seconds, x, y))
             project, index = audio_edit.set_gain_points(self.project, index, points)
             self.emit(project)
-        self.gain_node = node
-        self.drag = ('audio-gain', index, node, x, y, False)
+        picked = {node} if added else lane_nodes.pick(self.picked_nodes(ref), node, bool(event.modifiers() & Qt.KeyboardModifier.ShiftModifier))
+        self.node_selection = (ref, picked)
+        self.audio_node_group = (ref, points, frozenset(picked), was and bool(event.modifiers() & Qt.KeyboardModifier.ShiftModifier))
+        self.drag = ('audio-gain', index, node, x, y, False, None, points[node][:2])
+        self.setCursor(Qt.CursorShape.ClosedHandCursor)
         self.update()
 
     def gain_lane_move(self, event, x, y):
-        _, index, node, press_x, press_y, moved = self.drag
+        _, index, node, press_x, press_y, moved, axis, origin = self.drag
+        if self.node_lane_points(('audio-gain', index)) is None: return
         if not moved and abs(x - press_x) < CLICK_SLOP and abs(y - press_y) < CLICK_SLOP: return
-        self.drag = ('audio-gain', index, node, press_x, press_y, True)
+        (px, py), axis, fine, shift = self.audio_node_pointer(event, x, y, press_x, press_y, axis)
+        self.drag = ('audio-gain', index, node, press_x, press_y, True, axis, origin)
         clip = self.project.audio_clips[index]; points = clip.gain_points
         if node >= len(points): return
-        seconds, gain = points[node][:2]
         self.gain_strip.set_rect(self.gain_lane_rect(clip.track))
-        if not event.modifiers() & Qt.KeyboardModifier.ShiftModifier: seconds = self.gain_seconds(clip, x)
-        if not event.modifiers() & Qt.KeyboardModifier.AltModifier: gain = round(self.gain_strip.value_at(y), 3)
-        moved_points = audio_edit.move_gain_node(points, node, seconds, gain)
+        seconds = origin[0] if shift and axis == 'value' else self.gain_seconds(clip, px, fine)
+        gain = origin[1] if shift and axis == 'time' else self.audio_node_value(py, (1.,), fine)
+        ref, original, picked, _ = self.audio_node_group
+        moved_points = audio_edit.move_gain_nodes(original, picked, seconds - origin[0], gain - origin[1], clip.duration)
         if moved_points != points: self.emit(audio_edit.set_gain_points(self.project, index, moved_points)[0])
+        seconds, gain = moved_points[node][:2]
+        QToolTip.showText(event.globalPosition().toPoint(), f'{clip.name}: gain ×{gain:.2f} at {seconds:.2f} s', self)
+        self.setCursor(Qt.CursorShape.ClosedHandCursor)
 
     def apply_audio(self, operation, index, *args):
         """Run an audio_edit operation on the project and select the clip it returns."""
@@ -2393,10 +3425,13 @@ class TimelineView(QWidget):
     def duplicate_audio(self, index): return self.apply_audio(audio_edit.duplicate, index)
 
     def delete_audio(self, index):
-        self.gain_node = None
+        self.node_selection = (None, set())
         return self.apply_audio(audio_edit.delete, index)
 
-    def set_audio_gain_points(self, index, points): return self.apply_audio(audio_edit.set_gain_points, index, tuple(points))
+    def set_audio_gain_points(self, index, points):
+        result = self.apply_audio(audio_edit.set_gain_points, index, tuple(points))
+        self.focus_kind = 'nodes'; self.prune_node_selection()
+        return result
 
     def audio_gain_dialog(self, index):
         clip = self.project.audio_clips[index]
@@ -2465,10 +3500,11 @@ class TimelineView(QWidget):
         if isinstance(picks, int): picks = [picks]
         if picks is not None: self.track_picks = set(picks); self.track_anchor = min(picks) if picks else None
         self.focus_kind = 'tracks' if self.track_picks else self.focus_kind
-        self.selected_audio, self.gain_node = None, None
+        self.selected_audio = None
         reordered = operation is audio_tracks.reorder and any(a is not b for a, b in zip(project.audio_tracks, self.project.audio_tracks))
         if reordered or project != self.project: self.emit(project)
         else: self.update()
+        self.prune_node_selection()
         return True
 
     def add_track(self, at=None):
@@ -2547,8 +3583,9 @@ class TimelineView(QWidget):
     def set_audio_lane(self, kind):
         """Show the lane under every expanded track, set to clip gain, track pan or track phase."""
         if kind not in AUDIO_LANES: return
-        self.track_node = None; self.effect_lanes = {}
-        if self.drag and self.drag[0] == 'track-lane': self.drag = None
+        self.audio_lane_target = self.pressed_node = None
+        self.node_selection = (None, set()); self.effect_lanes = {}
+        if self.drag and self.drag[0] in ('audio-gain', 'track-lane', 'audio-node-box', 'audio-segment'): self.drag = None
         if kind != self.roll_audio_lane: self.set_roll_option('roll_audio_lane', kind)
         if not self.roll_audio_gain_lane: self.set_audio_gain_lane(True)
         self.shown_lane_changed.emit()
@@ -2567,20 +3604,22 @@ class TimelineView(QWidget):
     def remap_effect_lane(self, t, order):
         """After a chain edit on track t: order[new index] = old index (None for an added effect).
         The track's effect lane follows its effect, or ends when the effect was removed."""
+        self.audio_lane_target = self.pressed_node = None
         chosen = self.effect_lanes.get(t)
         if chosen is None: return
         if chosen[0] in order: self.effect_lanes[t] = (order.index(chosen[0]), chosen[1])
         else: self.effect_lanes.pop(t, None)
         self.shown_lane_changed.emit()
-        self.track_node = None
-        if self.drag and self.drag[0] == 'track-lane': self.drag = None
+        self.node_selection = (None, set())
+        if self.drag and self.drag[0] in ('track-lane', 'audio-segment'): self.drag = None
 
     def show_effect_lane(self, t, e, name):
         """Show effect e's parameter `name` in track t's lane (the other tracks keep theirs)."""
+        self.audio_lane_target = self.pressed_node = None
         if self.project is None or t >= len(self.project.audio_tracks) or e >= len(self.project.audio_tracks[t].effects): return
-        self.track_node = None
-        if self.drag and self.drag[0] == 'track-lane': self.drag = None
-        self.effect_lanes[t] = (e, name)
+        self.node_selection = (None, set())
+        if self.drag and self.drag[0] in ('track-lane', 'audio-segment'): self.drag = None
+        self.effect_lanes[t] = (e, name); self.collapsed_audio_lanes.discard(t)
         if self.project.audio_tracks[t].collapsed: self.collapse_tracks([t], False)
         if not self.roll_audio_gain_lane: self.set_audio_gain_lane(True)
         self.reveal_track_lane(t)
@@ -2594,7 +3633,7 @@ class TimelineView(QWidget):
         if not 0 <= t < len(rows) or rows[t].lane is None: return
         row, (total, shown) = rows[t], self.track_extent
         top = row.top - self.audio_top + self.track_scroll  # In track-content pixels.
-        bottom = row.lane - self.audio_top + self.track_scroll + GAIN_LANE
+        bottom = row.lane - self.audio_top + self.track_scroll + self.audio_lane_size(t)
         top = max(top, bottom - shown)
         scroll = min(max(self.track_scroll, bottom - shown), top)
         self.scroll_tracks(scroll - self.track_scroll)
@@ -2647,7 +3686,7 @@ class TimelineView(QWidget):
         else:
             self.track_picks, self.track_anchor = {t}, t
         self.focus_kind = 'tracks' if self.track_picks else 'audio'
-        self.selected_audio, self.gain_node = None, None
+        self.selected_audio = None; self.node_selection = (None, set())
         self.update()
         if t in self.track_picks: self.track_selected.emit(t)
 
@@ -2714,7 +3753,7 @@ class TimelineView(QWidget):
         tops = {}; top = self.audio_top - self.track_scroll
         for t, track in enumerate(original.audio_tracks):
             height = COLLAPSED_TRACK if track.collapsed else AUDIO_TRACK
-            lane = GAIN_LANE if self.roll_audio_gain_lane and height == AUDIO_TRACK else 0
+            lane = self.audio_lane_size(t) if self.roll_audio_gain_lane and height == AUDIO_TRACK else 0
             tops[t] = (top, height + lane); top += height + lane
         target = sum(1 for t in others if tops[t][0] + tops[t][1] / 2 < y)
         order, new = audio_tracks.moved_order(len(original.audio_tracks), picks, target)
@@ -2769,12 +3808,21 @@ class TimelineView(QWidget):
         menu.delete = menu.addAction('Delete ' + noun); menu.delete.triggered.connect(lambda: self.delete_tracks(tracks))
         return menu
 
+    def delete_gain_lane_node(self, index, node):
+        points = self.project.audio_clips[index].gain_points
+        self.node_selection = (None, set())
+        return self.set_audio_gain_points(index, audio_edit.delete_gain_node(points, node))
+
     def build_gain_menu(self, index, node):
         points = self.project.audio_clips[index].gain_points
         menu = QMenu(self)
+        self.audio_menu_edits(menu, node)
         if node is not None:
-            menu.addAction('Delete node').triggered.connect(lambda: self.set_audio_gain_points(index, audio_edit.delete_gain_node(points, node)))
-            for text, shape in (('Linear to next', 'linear'), ('Hold to next', 'hold')):
+            ref = ('audio-gain', index)
+            if node not in self.picked_nodes(ref): self.node_selection = (ref, {node})
+            self.selected_audio, self.focus_kind = index, 'nodes'
+            menu.addAction('Delete node').triggered.connect(self.delete_selection)
+            for text, shape in (('Linear to next', 'linear'), ('Hold to next', 'hold'), ('Curve to next', 'curve')):
                 action = menu.addAction(text); action.setCheckable(True); action.setChecked(points[node][2] == shape)
                 action.triggered.connect(lambda checked=False, shape=shape: self.set_audio_gain_points(index, audio_edit.set_gain_shape(points, node, shape)))
             menu.addSeparator()
@@ -2785,13 +3833,18 @@ class TimelineView(QWidget):
 
     def open_audio_menu(self, kind, index, extra, position):
         if self.project is None: return
-        if kind == 'track': menu = self.build_audio_track_menu(extra, index)
+        if kind == 'straighten':
+            ref = index; points = self.node_lane_points(ref)
+            if points is None or extra >= len(points): return
+            menu = QMenu(self)
+            menu.addAction('Straighten').triggered.connect(lambda: self.set_node_points(ref, audio_edit.set_gain_shape(points, extra, 'linear')))
+        elif kind == 'track': menu = self.build_audio_track_menu(extra, index)
         elif kind == 'header': menu = self.build_track_menu(index)
         elif kind == 'phase-mode':
             if index is None or index >= len(self.project.audio_tracks): return
             menu = self.build_phase_mode_menu(index)
         elif kind == 'track-lane': menu = self.build_track_lane_menu(index, extra)
-        elif kind == 'lane-choices': menu = QMenu(self); self.add_lane_choices(menu)
+        elif kind == 'lane-choices': menu = QMenu(self); self.audio_menu_edits(menu, None); self.add_lane_choices(menu)
         elif index is None or index >= len(self.project.audio_clips): return
         else: menu = self.build_audio_menu(index) if kind == 'clip' else self.build_gain_menu(index, extra)
         menu.exec(position); menu.deleteLater()
@@ -2803,9 +3856,22 @@ class TimelineView(QWidget):
         return [url.toLocalFile() for url in mime.urls()
                 if url.isLocalFile() and url.toLocalFile().lower().endswith(AUDIO_FILE_TYPES)]
 
+    @staticmethod
+    def scene_path(mime):
+        from phosphor.editor.browser_panel import library_payload
+        payload = library_payload(mime)
+        return payload[1] if payload is not None and payload[0] == 'scenes' else None
+
+    def scene_drop_allowed(self, position):
+        if self.project is None or position.x() < self.gutter: return False
+        if not self.metrics.ruler_height <= position.y() < self.audio_top: return False
+        beat = self.snapped(self.beats_at(position.x()))
+        return beat <= MAX_BEATS and not any(clip.start - 1e-9 <= beat < clip.end - 1e-9
+                                             for clip in self.project.clips)
+
     def drop_target(self, position):
         """The track a file drop at position lands on (-1: the Add row, a new track), or None."""
-        if position.x() < GUTTER: return None
+        if position.x() < self.gutter: return None
         row, part = self.track_at(position.y())
         return row.index if part == 'track' else -1 if part == 'add' else None
 
@@ -2814,26 +3880,43 @@ class TimelineView(QWidget):
     def dragEnterEvent(self, event):
         if self.project is not None and self.audio_paths(event.mimeData()):
             self.dragging_audio = True; event.acceptProposedAction(); self.update()
+        elif self.project is not None and self.scene_path(event.mimeData()):
+            self.dragging_scene = True; event.acceptProposedAction(); self.update()
         else: event.ignore()
 
     def dragMoveEvent(self, event):
-        if self.audio_paths(event.mimeData()) and self.drop_allowed(event.position()):
-            self.drop_beat = self.snapped(self.beats_at(event.position().x())); event.acceptProposedAction()
-            self.drop_track = self.drop_target(event.position())
+        position = event.position()
+        if self.audio_paths(event.mimeData()) and self.drop_allowed(position):
+            self.dragging_audio = True
+            self.drop_beat = self.snapped(self.beats_at(position.x())); event.acceptProposedAction()
+            self.drop_track = self.drop_target(position)
+        elif self.scene_path(event.mimeData()) and self.scene_drop_allowed(position):
+            self.dragging_scene = True
+            self.drop_beat = self.snapped(self.beats_at(position.x())); self.drop_track = None
+            event.acceptProposedAction()
         else:
-            self.drop_beat = self.drop_track = None; event.ignore()
+            self.drop_beat = self.drop_track = None; self.dragging_scene = False; event.ignore()
         self.update()
 
     def dragLeaveEvent(self, event):
-        self.drop_beat, self.drop_track, self.dragging_audio = None, None, False; self.update()
+        self.drop_beat, self.drop_track, self.dragging_audio, self.dragging_scene = None, None, False, False
+        self.update()
 
     def dropEvent(self, event):
+        position = event.position()
         paths = self.audio_paths(event.mimeData())
-        target = self.drop_target(event.position()) if paths else None
-        self.drop_beat, self.drop_track, self.dragging_audio = None, None, False; self.update()
-        if target is None: event.ignore(); return
-        event.acceptProposedAction()
-        self.audio_files_dropped.emit(paths, self.snapped(self.beats_at(event.position().x())), target)
+        path = self.scene_path(event.mimeData())
+        target = self.drop_target(position) if paths else None
+        beat = self.snapped(self.beats_at(position.x()))
+        self.drop_beat, self.drop_track, self.dragging_audio, self.dragging_scene = None, None, False, False
+        self.update()
+        if target is not None:
+            event.acceptProposedAction()
+            self.audio_files_dropped.emit(paths, beat, target)
+        elif path is not None and self.scene_drop_allowed(position):
+            event.acceptProposedAction()
+            QTimer.singleShot(0, lambda: self.scene_file_dropped.emit(path, beat))
+        else: event.ignore()
 
     # Hit tests -----------------------------------------------------------------
     def clip_hit(self, x):
@@ -2847,7 +3930,7 @@ class TimelineView(QWidget):
         return None, False
 
     def note_hit(self, x, y):
-        if y >= self.note_bottom() or y < self.roll_top or x < GUTTER: return None, False
+        if y >= self.note_bottom() or y < self.roll_top or x < self.gutter: return None, False
         beats, pitch = self.beats_at(x), self.pitch_at(y)
         # The last matching note in score order wins (drawn on top), as before the index.
         for index in reversed(self.note_index().overlapping(beats, beats)):
@@ -2864,6 +3947,7 @@ class TimelineView(QWidget):
 
     def velocity_press(self, event, x, y):
         self.focus_kind = 'notes'
+        self.velocity_focus = True
         if self.velocity_strip.collapsed:
             if event.button() == Qt.MouseButton.RightButton:
                 position = event.globalPosition().toPoint()
@@ -2915,9 +3999,15 @@ class TimelineView(QWidget):
 
     def mousePressEvent(self, event):
         if self.project is None: return
+        self.node_group = None  # Every new press starts a fresh drag, never a stale group.
         x, y = event.position().x(), event.position().y()
+        self.velocity_focus = False
+        if self.drag and self.drag[0] == 'gutter': return  # Other buttons wait for the gutter drag to end.
+        if event.button() == Qt.MouseButton.LeftButton and self.on_gutter_edge(x, y):
+            self.drag = ('gutter', x, self.gutter); return
+        if self.lane_layout_press(event, x, y): return
         right = event.button() == Qt.MouseButton.RightButton
-        if y < self.metrics.ruler_height and x < GUTTER:  # The output meter.
+        if y < self.metrics.ruler_height and x < self.gutter:  # The output meter.
             if self.clip_lamp_rect().adjusted(-4, -4, 4, 4).contains(QPointF(x, y)): self.reset_meter()
             return
         if y < self.metrics.ruler_height:
@@ -2976,7 +4066,7 @@ class TimelineView(QWidget):
                          QPointF(x, y), [self.project])  # Press point; the project this drag last showed.
             self.update(); return
         if self.roll == TRANSFORM_ROLL: self.lane_press(event, x, y); return
-        if x < GUTTER: return
+        if x < self.gutter: return
         rect = self.velocity_lane_rect()
         if rect is not None and rect.contains(QPointF(x, y)):
             self.velocity_press(event, x, y); return
@@ -3031,6 +4121,7 @@ class TimelineView(QWidget):
         if self.note_click is not None and (QPointF(x, y) - self.note_click[1]).manhattanLength() > CLICK_SLOP:
             self.note_click = None
         if not self.drag:
+            if self.gutter_hover(x, y): return
             rect = self.velocity_lane_rect()
             if rect is not None and rect.contains(QPointF(x, y)) and self.velocity_strip.collapsed:
                 self.setToolTip('Velocity lane, collapsed: right-click › Expand velocity lane.')
@@ -3039,21 +4130,36 @@ class TimelineView(QWidget):
                 self.velocity_strip.set_rect(rect)
                 self.setToolTip('Velocity is off for this project (Transport › Velocity): it is kept and exported to MIDI.' if not self.project.velocity else f'Velocity {round(self.velocity_strip.value_at(y) * 127)}')
                 self.setCursor(Qt.CursorShape.ArrowCursor); return
-            if self.audio_top <= y < self.roll_top or (y < self.metrics.ruler_height and x < GUTTER):
+            if self.audio_top <= y < self.roll_top or (y < self.metrics.ruler_height and x < self.gutter):
                 tip, cursor = self.audio_tooltip(x, y)
                 self.setToolTip(tip); self.setCursor(cursor); return
             if self.roll == TRANSFORM_ROLL and y >= self.roll_top:
-                self.setToolTip(self.lane_tooltip(x, y) or self.hint_text); self.setCursor(Qt.CursorShape.ArrowCursor); return
+                self.setToolTip(self.lane_tooltip(x, y) or self.hint_text)
+                block, rect = self.block_at(y); over = False
+                if block is not None and x >= self.gutter and not is_switch(self.active_key(block)):
+                    key, node = self.node_at(block, rect, x, y)
+                    points = self.node_lane_points(key) or ()
+                    over = self.handle_at(key, rect, points, x, y) is not None or node is not None or self.segment_at(rect, points, x, y, key) is not None
+                self.setCursor(Qt.CursorShape.PointingHandCursor if over else Qt.CursorShape.ArrowCursor); return
             self.setToolTip(self.dropped_voice_tooltip(x, y) or self.hint_text)
             over = (self.clip_hit(x)[1] if self.metrics.ruler_height <= y < self.audio_top else self.note_hit(x, y)[1] if y >= self.roll_top else False)
             self.setCursor(Qt.CursorShape.SizeHorCursor if over else Qt.CursorShape.ArrowCursor); return
+        if self.drag[0] == 'gutter':
+            if not event.buttons() & Qt.MouseButton.LeftButton:  # The release was lost (a menu took it).
+                self.drag = None; self.roll_preferences_changed.emit(); return
+            _, start_x, start_width = self.drag
+            self.roll_gutter = round(start_width + (x - start_x)); return
         kind = self.drag[0]; beats = self.beats_at(x)
         if kind.startswith('velocity-'): self.velocity_move(x, y); return
         if kind == 'audio-gain': self.gain_lane_move(event, x, y); return
         if kind == 'track-lane': self.track_lane_move(event, x, y); return
+        if kind == 'audio-node-box': self.audio_box_move(x, y); return
+        if kind in ('audio-segment', 'audio-bend'): self.audio_segment_move(event, x, y); return
+        if kind == 'audio-handle': self.audio_handle_move(event, x, y); return
         if kind.startswith('audio-'): self.audio_move(x, y); return
         if kind.startswith('track-'): self.track_drag_move(event, y); return
-        if kind in ('node', 'segment', 'bend'): self.lane_move(event, x, y); return
+        if kind in ('node', 'segment', 'bend', 'handle'): self.lane_move(event, x, y); return
+        if kind == 'node-box': self.node_box_move(x, y); return
         if kind == 'switch': self.switch_move(x); return
         if kind == 'flag':
             _, flag_kind, index, origin, original = self.drag
@@ -3136,7 +4242,7 @@ class TimelineView(QWidget):
             if kind == 'note-copy': self.selected_note = None
             self.emit(project)
         elif kind == 'note-box':
-            self.selection_rect = QRectF(self.drag[1], QPointF(max(GUTTER, x), min(self.note_bottom(), max(self.roll_top, y)))).normalized()
+            self.selection_rect = QRectF(self.drag[1], QPointF(max(self.gutter, x), min(self.note_bottom(), max(self.roll_top, y)))).normalized()
             self.note_selection = self.drag[2] | {
                 i for i, n in enumerate(self.project.notes)
                 if self.selection_rect.intersects(QRectF(self.x_of(n.start), self.y_of(n.pitch) + 1,
@@ -3153,15 +4259,64 @@ class TimelineView(QWidget):
 
     def add_node_on_line(self, key, original, segment, rect, x):
         """A click on a segment: a new node at the clicked beat, exactly on the line."""
+        if self.node_lane_points(key) is None: return
         clip = self.clip; points = list(original)
-        beat = min(max(0., self.snapped(self.beats_at(x) - clip.start, origin=clip.start)), clip.length)
+        beat = min(max(0., self.snapped(self.beats_at(x) - self.lane_origin(key), origin=self.lane_origin(key))), self.lane_length(key))
         b0, b1 = points[segment][0], points[segment+1][0]
         if not b0 < beat < b1: return  # Snapped onto (or past) an existing node.
+        if is_beam(key) and not is_color(key):
+            absolute = self.beam_lane(key).points
+            left, right = audio_edit._split_gain(absolute, segment, beat)
+            points = list(absolute); points[segment:segment+1] = [left, right]
+            self.set_beam_lane(key, replace(self.beam_lane(key), points=tuple(points)))
+            self.node_selection = (key, {segment+1}); self.lane_target = key; return
         left, right = lane_edit.split_segment(tuple(points), segment, (beat-b0)/(b1-b0))
         points[segment:segment+1] = [left, right]
         self.set_lane(key, points); self.node_selection = (key, {segment+1}); self.lane_target = key
 
     def mouseReleaseEvent(self, event):
+        pending = getattr(self, 'pending_beam_menu', None)
+        self.pending_beam_menu = None
+        if pending is not None and event.button() == Qt.MouseButton.RightButton:
+            key, position = pending
+            self.drag = None
+            QTimer.singleShot(0, lambda: self.build_beam_menu(key).exec(position)); return
+        self.setCursor(Qt.CursorShape.ArrowCursor)
+        pending, self.pending_lane_layout_menu = self.pending_lane_layout_menu, None
+        if pending is not None and event.button() == Qt.MouseButton.RightButton:
+            kind, target, position = pending
+            def open_layout():
+                menu = self.build_lane_layout_menu(kind, target); menu.exec(position); menu.deleteLater()
+            QTimer.singleShot(0, open_layout); return
+        if self.drag and self.drag[0] == 'audio-handle':
+            self.audio_handle_move(event, event.position().x(), event.position().y())
+            self.drag = None; self.update(); return
+        if self.drag and self.drag[0] in ('audio-segment', 'audio-bend'):
+            self.audio_segment_move(event, event.position().x(), event.position().y())
+            _, ref, _, _, x, y, moved, _ = self.drag
+            self.drag = None
+            if not moved: self.add_audio_node(ref, x, y)
+            self.setCursor(Qt.CursorShape.ArrowCursor); self.update(); return
+        if self.pending_audio_value is not None and event.button() == Qt.MouseButton.LeftButton:
+            pending, self.pending_audio_value = self.pending_audio_value, None
+            self.drag = None; self.audio_node_group = None
+            QTimer.singleShot(0, lambda: self.audio_value_dialog(*pending)); return
+        if self.drag and self.drag[0] == 'audio-node-box':
+            self.audio_box_move(event.position().x(), event.position().y())
+            _, ref, rect, press, base, modifiers, moved = self.drag
+            self.drag = None; self.selection_rect = None
+            if not moved: self.add_audio_node(ref, press.x(), press.y())
+            self.update(); return
+        if self.drag and self.drag[0] in ('audio-gain', 'track-lane') and self.audio_node_group is not None:
+            ref, _, _, remove = self.audio_node_group
+            if remove and not self.drag[5]: self.node_selection = (ref, self.picked_nodes(ref) - {self.drag[2]})
+            self.audio_node_group = None
+        if self.drag and self.drag[0] == 'gutter':
+            if event.button() != Qt.MouseButton.LeftButton: return  # Only the left button ends it.
+            self.drag = None; self.roll_preferences_changed.emit()
+            x, y = event.position().x(), event.position().y()
+            if not self.gutter_hover(x, y): self.setCursor(Qt.CursorShape.ArrowCursor)
+            return
         pending_audio, self.pending_audio_menu = self.pending_audio_menu, None
         if pending_audio is not None and event.button() == Qt.MouseButton.RightButton:
             QTimer.singleShot(0, lambda: self.open_audio_menu(*pending_audio)); return
@@ -3224,7 +4379,7 @@ class TimelineView(QWidget):
             QTimer.singleShot(0, lambda: self.marker_menu(*pending_marker))
             return
         if self.drag and self.drag[0] in ('marker', 'flag'): self.mouseMoveEvent(event)
-        if self.drag and self.drag[0] == 'note-box': self.mouseMoveEvent(event)
+        if self.drag and self.drag[0] in ('note-box', 'node-box'): self.mouseMoveEvent(event)
         if self.drag and self.drag[0] in ('note-move', 'note-copy'):
             if not self.drag[8][0]:
                 self.note_selection = {self.drag[1]}
@@ -3233,23 +4388,51 @@ class TimelineView(QWidget):
         pending, self.pending_reference = self.pending_reference, None
         if pending is not None and event.button() == Qt.MouseButton.RightButton:
             QTimer.singleShot(0, lambda: self.reference_menu(*pending)); return  # After this release is fully handled.
-        drag = self.drag; self.drag = None
+        drag = self.drag; self.drag = None; self.node_group = None
+        if drag and drag[0] == 'node-box':
+            if not drag[6] and self.node_lane_points(drag[1]) is not None:
+                try: points = self.node_lane_points(drag[1])
+                except (KeyError, ValueError): points = ()
+                if points: self.add_lane_node(drag[1], drag[2], points, *drag[5][:2], drag[5][2])
+                self.update()
+            return
         if drag and drag[0] == 'switch' and self.clip is not None:
-            if not drag[6]: self.set_lane(drag[1], switch_lane.flip(drag[2], drag[3], self.clip.length))
+            if not drag[6]:
+                a, b, _ = next(run for run in reversed(switch_lane.blocks(drag[2], self.lane_length(drag[1]))) if run[0] <= drag[3])
+                self.switch_pick = (drag[1], a, b)
+                self.set_lane(drag[1], switch_lane.flip(drag[2], drag[3], self.lane_length(drag[1])))
             self.update(); return
-        if drag and drag[0] == 'segment' and not drag[6][1] and self.clip is not None:
+        if drag and drag[0] == 'segment' and not drag[6][1] and self.node_lane_points(drag[1]) is not None:
             self.add_node_on_line(drag[1], drag[4], drag[2], drag[3], drag[6][0]); self.update(); return
-        if drag and drag[0] in ('node', 'segment', 'bend') and self.clip is not None:
-            try: points = get_points(self.clip, drag[1])
+        if drag and drag[0] in ('node', 'segment', 'bend') and self.node_lane_points(drag[1]) is not None:
+            try: points = self.node_lane_points(drag[1])
             except (KeyError, ValueError): points = ()
-            tidy = lane_edit.tidy(points) if points else points
+            tidy = lane_edit.tidy(points) if points and not is_color(drag[1]) else points
             if tidy != points: self.set_lane(drag[1], tidy)  # Drop step nodes that ended up level.
-            self.update()
+            self.update(); self.prune_node_selection()
         if drag and drag[0] == 'node' and drag[4] and not drag[5]:  # Shift-click on a selected node.
             key, index = drag[1], drag[2]; self.node_selection = (key, self.picked_nodes(key) - {index}); self.update()
 
     def mouseDoubleClickEvent(self, event):
         x, y = event.position().x(), event.position().y()
+        if self.on_gutter_edge(x, y) and event.button() == Qt.MouseButton.LeftButton:
+            self.drag = None; self.roll_gutter = GUTTER_DEFAULT; self.roll_preferences_changed.emit()
+            if not self.gutter_hover(x, y): self.setCursor(Qt.CursorShape.ArrowCursor)
+            return
+        row, part = self.track_at(y) if self.project is not None else (None, None)
+        if part == 'lane' and row.index in self.collapsed_audio_lanes: return
+        if part == 'lane' and x >= self.gutter and event.button() == Qt.MouseButton.LeftButton:
+            ref = self.audio_lane_target
+            points = self.node_lane_points(ref)
+            if points is not None:
+                self.gain_strip.set_rect(self.gain_lane_rect(row.index))
+                items = self.gain_items(ref[1]) if ref[0] == 'audio-gain' else self.track_lane_items(ref[1])
+                node = self.gain_strip.node_at(x, y, self.x_of, items)
+                if node is not None and self.pressed_node == (ref, node):
+                    picked = self.picked_nodes(ref)
+                    self.pending_audio_value = (ref, points, node, picked if node in picked else {node})
+                    self.drag = None
+            return
         rect = self.velocity_lane_rect()
         if self.project is not None and rect is not None and rect.contains(QPointF(x, y)) and event.button() == Qt.MouseButton.LeftButton:
             if self.velocity_strip.collapsed: return
@@ -3259,31 +4442,31 @@ class TimelineView(QWidget):
                 self.drag = None
                 QTimer.singleShot(0, lambda: self.note_tool_dialog('Set velocity'))
             return
-        if (self.project is not None and self.clip is not None and self.roll == TRANSFORM_ROLL
-                and y >= self.roll_top and x >= GUTTER and event.button() == Qt.MouseButton.LeftButton):
+        if (self.project is not None and self.roll == TRANSFORM_ROLL
+                and y >= self.roll_top and x >= self.gutter and event.button() == Qt.MouseButton.LeftButton):
             block, rect = self.block_at(y)
             if block is not None:
                 key, index = self.node_at(block, rect, x, y)
-                if index is not None and self.pressed_node == (key, index):
+                if index is not None and self.node_lane_points(key) is not None and self.pressed_node == (key, index):
                     # The first click already selected an unselected node and left a selected
                     # one's selection alone, so a double-click on a selected node edits them all.
                     self.drag = None
                     picked = self.picked_nodes(key)
                     indices = picked if index in picked else {index}
-                    self.pending_node_gain = (key, get_points(self.clip, key), index, indices)
+                    self.pending_node_gain = (key, self.node_lane_points(key), index, indices)
                     return
         row, part = self.track_at(y)
         if part == 'track' and event.button() == Qt.MouseButton.LeftButton:
-            if x >= GUTTER and self.audio_hit(x, y)[0] is None:
+            if x >= self.gutter and self.audio_hit(x, y)[0] is None:
                 self.drag = None; self.audio_add_requested.emit(self.snapped(self.beats_at(x)), row.index); return
-            if x < GUTTER and row.track is not None:
+            if x < self.gutter and row.track is not None:
                 self.drag = None; kind = self.header_target(row, QPointF(x, y))
                 if kind == 'gain': QTimer.singleShot(0, lambda: self.track_gain_dialog(row.index))
                 elif kind == 'pan': QTimer.singleShot(0, lambda: self.track_pan_dialog(row.index))
                 elif kind == 'phase': QTimer.singleShot(0, lambda: self.track_phase_dialog(row.index))
                 elif kind == 'name': QTimer.singleShot(0, lambda: self.rename_track_dialog(row.index))
                 return
-        if self.metrics.ruler_height <= y < self.audio_top and self.clip_hit(x)[0] is None and x >= GUTTER:
+        if self.metrics.ruler_height <= y < self.audio_top and self.clip_hit(x)[0] is None and x >= self.gutter:
             meter = Meter(self.project.meter_changes)
             start = float(meter.bar_start(int(meter.bar_of(max(0., self.beats_at(x)))[0])))
             try: project, index = add_clip(self.project, start)
@@ -3321,9 +4504,9 @@ class TimelineView(QWidget):
             steps = math.copysign(self.wheel_sensitivity, delta) if delta else 0.
             dx, dy = scroll_mapping.wheel_notches(angle.x(), self.wheel_sensitivity), steps
         x, y = event.position().x(), event.position().y()
-        if zoom and self.roll == NOTE_ROLL and x < GUTTER and y >= self.roll_top and steps:
-            self.resize_rows(y, self.height_steps.add(steps))
-        elif height and y >= self.roll_top and steps:
+        if zoom and self.roll == NOTE_ROLL and x < self.gutter and y >= self.roll_top and steps:
+            self.resize_rows(y, self.height_steps.add(steps), pitch_only=True)
+        elif height and (y >= self.roll_top or self.track_at(y)[1] == 'lane') and steps:
             # Command (Alt elsewhere) over the cells: note row or automation block height.
             self.resize_rows(y, self.height_steps.add(steps))
         elif zoom or height:  # Height off the cells also zooms time.
@@ -3359,7 +4542,7 @@ class TimelineView(QWidget):
     def zoom_at(self, x, factor):
         """Zoom time by factor keeping the beat under x in place."""
         old = self.scale; self.zoom(factor)
-        self.scroll = max(0., scroll_mapping.zoom_about(x - GUTTER, self.scroll, old, self.scale))
+        self.scroll = max(0., scroll_mapping.zoom_about(x - self.gutter, self.scroll, old, self.scale))
 
     def event(self, event):
         # Trackpad pinch (UI2): zoom time around the pointer; with Option/Alt, row or block height.
@@ -3369,26 +4552,69 @@ class TimelineView(QWidget):
                 factor = scroll_mapping.pinch_factor(event.value(), self.trackpad_sensitivity)
                 x, y = event.position().x(), event.position().y()
                 if (event.modifiers() | QApplication.keyboardModifiers()) & Qt.KeyboardModifier.AltModifier:
-                    self.resize_rows(max(y, self.roll_top), self.height_steps.add((factor - 1) * PINCH_ROW_STEPS))
+                    self.resize_rows(y if self.track_at(y)[1] == 'lane' else max(y, self.roll_top), self.height_steps.add((factor - 1) * PINCH_ROW_STEPS))
                 else: self.zoom_at(x, factor)
                 self.update(); event.accept(); return True
             if kind in (Qt.NativeGestureType.BeginNativeGesture, Qt.NativeGestureType.EndNativeGesture):
                 self.height_steps.reset(); event.accept(); return True
         return super().event(event)
 
-    def resize_rows(self, y, step):
+    def resize_rows(self, y, step, pitch_only=False):
         """Taller (step > 0) or shorter (< 0) note rows or automation blocks, keeping the row under y."""
         if not step: return
-        if self.roll == TRANSFORM_ROLL:
-            offset = y - self.roll_top - LANES_TOP + self.lane_scroll; old = self.block
-            self.block = min(BLOCK_RANGE[1], max(BLOCK_RANGE[0], self.block + step * BLOCK_STEP))
-            self.lane_scroll = int(min(self.lane_room(), max(0, offset * self.block / old - (y - self.roll_top - LANES_TOP))))
+        row, part = self.track_at(y)
+        rect = None if pitch_only else self.velocity_lane_rect()
+        before = (self.audio_lane_height, self.velocity_height, self.block)
+        if part == 'lane':
+            if row.index in self.collapsed_audio_lanes: return
+            self.roll_audio_lane_height = self.audio_lane_height + step * BLOCK_STEP
+        elif rect is not None and rect.top() <= y < rect.bottom():
+            if self.velocity_strip.collapsed: return
+            self.roll_velocity_height = self.velocity_height + step * BLOCK_STEP
+        elif y < self.roll_top: return
+        elif self.roll == TRANSFORM_ROLL:
+            offset = y - self.roll_top - LANES_TOP + self.lane_scroll
+            layout = self.block_offsets()
+            index = next((i for i, (top, height) in enumerate(layout) if top <= offset < top + height), None)
+            fraction = (offset - layout[index][0]) / layout[index][1] if index is not None else 0
+            self.roll_block_height = self.block + step * BLOCK_STEP
+            if index is not None:
+                top, height = self.block_offsets()[index]
+                self.lane_scroll = int(min(self.lane_room(), max(0, top + fraction * height - (y - self.roll_top - LANES_TOP))))
         else:
             pitch = self.top_pitch - (y - self.roll_top) / self.row
             self.row = min(ROW_RANGE[1], max(ROW_RANGE[0], self.row + step))
             self.top_pitch = int(round(min(PITCH_RANGE[1], max(PITCH_RANGE[0] + 12, pitch + (y - self.roll_top) / self.row))))
+        if before != (self.audio_lane_height, self.velocity_height, self.block): self.height_save.start()
+        self.place_roll_buttons(); self.update()
 
     def keyPressEvent(self, event):
+        if self.project is not None and self.focus_kind == 'switch' and self.clip is not None:
+            pick = self.switch_pick
+            modifiers = event.modifiers() & ~Qt.KeyboardModifier.KeypadModifier
+            if pick is not None and event.key() in (Qt.Key.Key_Left, Qt.Key.Key_Right) and modifiers in (Qt.KeyboardModifier.NoModifier, Qt.KeyboardModifier.ShiftModifier):
+                pick = self.valid_switch_pick()
+                if pick is None: return
+                key, start, end = pick
+                step = float(Meter(self.project.meter_changes).beats_per_bar_at(self.lane_origin(key) + start)) if modifiers & Qt.KeyboardModifier.ShiftModifier else self.snap_step(self.lane_origin(key) + start) or .25
+                delta = max(-start, min(step * (1 if event.key() == Qt.Key.Key_Right else -1), self.lane_length(key) - end))
+                try:
+                    original = self.node_lane_points(key)
+                    points = switch_lane.move_run(original, start, end, delta, self.lane_length(key))
+                except ValueError as error: self.switch_pick = None; self.notice.emit(str(error)); return
+                self.switch_pick = (key, start + delta, end + delta)
+                if points != original: self.set_lane(key, points)
+                self.update(); return
+        if self.project is not None and self.focus_kind == 'nodes':
+            ref, picked = self.node_selection
+            if event.matches(QKeySequence.StandardKey.SelectAll):
+                points = self.node_lane_points(ref)
+                if points is not None: self.node_selection = (ref, set(range(len(points)))); self.update()
+                return
+            names = {Qt.Key.Key_Left: 'left', Qt.Key.Key_Right: 'right', Qt.Key.Key_Up: 'up', Qt.Key.Key_Down: 'down'}
+            modifiers = event.modifiers() & ~Qt.KeyboardModifier.KeypadModifier
+            if picked and event.key() in names and modifiers in (Qt.KeyboardModifier.NoModifier, Qt.KeyboardModifier.ShiftModifier):
+                self.nudge_nodes(names[event.key()], bool(modifiers & Qt.KeyboardModifier.ShiftModifier)); return
         if self.project is not None and self.roll == NOTE_ROLL and self.focus_kind == 'notes':
             if event.matches(QKeySequence.StandardKey.SelectAll):
                 self.note_selection = set(range(len(self.project.notes)))
@@ -3397,6 +4623,12 @@ class TimelineView(QWidget):
             modifiers = event.modifiers() & ~Qt.KeyboardModifier.KeypadModifier
             if (self.note_selection and modifiers in (Qt.KeyboardModifier.NoModifier, Qt.KeyboardModifier.ShiftModifier)
                     and key in (Qt.Key.Key_Up, Qt.Key.Key_Down, Qt.Key.Key_Left, Qt.Key.Key_Right)):
+                if self.velocity_focus and key in (Qt.Key.Key_Up, Qt.Key.Key_Down):
+                    steps = (10 if modifiers & Qt.KeyboardModifier.ShiftModifier else 1) * (1 if key == Qt.Key.Key_Up else -1)
+                    notes = tuple(replace(n, velocity=max(0, min(127, round(n.velocity*127) + steps))/127)
+                                  if i in self.note_selection else n for i, n in enumerate(self.project.notes))
+                    if notes != self.project.notes: self.emit(replace(self.project, notes=notes))
+                    return
                 semitones = (12 if modifiers & Qt.KeyboardModifier.ShiftModifier else 1) * (
                     1 if key == Qt.Key.Key_Up else -1 if key == Qt.Key.Key_Down else 0)
                 beats = (self.snap_step(self.playhead) or .25) * (1 if key == Qt.Key.Key_Right else -1 if key == Qt.Key.Key_Left else 0)
@@ -3427,15 +4659,30 @@ class TimelineView(QWidget):
         if kind == 'notes' and self.note_selection: return clipboard.copy_notes(project, sorted(self.note_selection))
         if kind == 'clips' and self.clip is not None: return clipboard.copy_clips(project, [self.selected_clip])
         if kind == 'tracks' and self.track_picks: return clipboard.copy_tracks(project, sorted(self.track_picks))
-        if kind == 'nodes' and self.node_selection[1] and self.clip is not None:
+        if kind == 'switch' and self.clip is not None:
+            if self.switch_pick is not None and self.valid_switch_pick() is None: return None
+            key = self.switch_target
+            if key is None: return None
+            try: points = self.node_lane_points(key)
+            except ValueError as error: self.notice.emit(str(error)); return None
+            if not points: return None
+            pick = self.switch_pick
+            start, end = pick[1:] if pick is not None and pick[0] == key else (0., self.lane_length(key))
+            nodes = ((start, float(switch_lane.state_at(points, start)), 'hold'),
+                     *(p for p in points if start < p[0] < end),
+                     (end, float(switch_lane.state_at(points, max(start, end - 1e-9))), 'hold'))
+            return clipboard.copy_nodes(nodes, range(len(nodes)), 'switch')
+        if kind == 'nodes' and self.node_selection[1]:
             key, picked = self.node_selection
-            try: points = get_points(self.clip, key)
-            except (KeyError, ValueError): return None
+            points = self.node_lane_points(key)
+            if points is None: return None
             picked = sorted(i for i in picked if i < len(points))
-            return clipboard.copy_nodes(points, picked) if picked else None
+            if is_beam(key): points = self.beam_lane(key).points
+            return clipboard.copy_nodes(points, picked, self.node_space(key)) if picked else None
         return None
 
     def copy_selection(self):
+        if self.focus_kind == 'nodes' and self.node_selection[0] is None: self.notice.emit('Nothing selected to copy.'); return False
         if self.focus_kind == 'audio':
             self.notice.emit('Audio clips are not copied to the clipboard: right-click › Duplicate, or Alt/Option-drag.'); return False
         try: payload = self.selection_payload()
@@ -3456,6 +4703,8 @@ class TimelineView(QWidget):
 
     def paste(self):
         """Paste notes or clips at the playhead, or nodes into the last edited lane."""
+        if self.focus_kind == 'nodes' and self.node_selection[0] is None:
+            self.notice.emit('Paste failed: click a lane first; nodes paste into it.'); return
         mime = QApplication.clipboard().mimeData()
         if mime is None or not mime.hasFormat(clipboard.MIME): self.notice.emit('The clipboard has no phosphor notes, clips or nodes.'); return
         try:
@@ -3474,11 +4723,42 @@ class TimelineView(QWidget):
                 self.selected_clip, self.focus_kind = indices[0], 'clips'
                 self.emit(project); self.clip_selected.emit(indices[0])
             else:
+                space = payload.get('space', 'gain')
+                if space == 'switch':
+                    clip, key = self.clip, self.switch_target
+                    if self.focus_kind != 'switch' or clip is None or key is None:
+                        raise ValueError('Click an On/Off lane first.')
+                    try: original = self.node_lane_points(key)
+                    except ValueError: original = None
+                    if not original: raise ValueError('Click an On/Off lane first.')
+                    points = clipboard.paste_switch_nodes(original, payload, beat - self.lane_origin(key), self.lane_length(key))
+                    self.switch_pick = None
+                    self.set_lane(key, points); self.update()
+                    self.notice.emit(f'Pasted {clipboard.describe(payload)}.'); return
+                if self.focus_kind == 'switch': raise ValueError('On/Off lanes accept only On/Off nodes.')
+                target = self.audio_lane_target or self.lane_target
+                if target is None or self.node_lane_points(target) is None or self.node_space(target) != space:
+                    raise ValueError(f'these are {space} nodes; click a {space} lane first.')
+                if is_beam(target):
+                    points, indices = clipboard.paste_beam_nodes(self.beam_lane(target).points, payload,
+                                                               beat - self.lane_origin(target), self.lane_length(target), space)
+                    self.set_lane(target, beam_points(target, points, beam_lanes.to_roll))
+                    self.node_selection, self.focus_kind = (target, set(indices)), 'nodes'
+                    self.update(); self.notice.emit(f'Pasted {clipboard.describe(payload)}.'); return
+                if space != 'gain':
+                    points = self.node_lane_points(target)
+                    if points is None: raise ValueError(f'these are {space} nodes; click a {space} lane first.')
+                    seconds = float(self.project.seconds(beat)) - self.audio_node_start(target)
+                    if not 0 <= seconds <= self.audio_node_limit(target): raise ValueError('The playhead is outside the clip.')
+                    points, indices = clipboard.paste_audio_nodes(points, payload, seconds, self.audio_node_limit(target))
+                    self.set_node_points(target, points)
+                    self.node_selection, self.focus_kind = (target, set(indices)), 'nodes'
+                    self.update(); self.notice.emit(f'Pasted {clipboard.describe(payload)}.'); return
                 clip, key = self.clip, self.lane_target
                 if clip is None or key is None: raise ValueError('Click a lane in the transform roll first; nodes paste into it.')
-                try: points = get_points(clip, key)
+                try: points = self.node_lane_points(key)
                 except (KeyError, ValueError): raise ValueError('The lane nodes were copied from is gone; click another lane.') from None
-                points, indices = clipboard.paste_nodes(points, payload, beat - clip.start, clip.length)
+                points, indices = clipboard.paste_nodes(points, payload, beat - self.lane_origin(key), self.lane_length(key))
                 self.node_selection, self.focus_kind = (key, set(indices)), 'nodes'
                 self.active[block_of(key)] = key; self.set_lane(key, points)
                 if self.roll != TRANSFORM_ROLL: self.set_roll(TRANSFORM_ROLL)
@@ -3488,6 +4768,8 @@ class TimelineView(QWidget):
 
     def delete_selection(self):
         kind = self.focus_kind
+        if kind == 'switch':
+            self.notice.emit('On/Off lanes: click a run to flip it, or right-click › Remove On/Off automation.'); return
         if kind == 'notes' and self.note_selection:
             notes = [n for i, n in enumerate(self.project.notes) if i not in self.note_selection]
             self.note_selection, self.selected_note = set(), None
@@ -3496,18 +4778,18 @@ class TimelineView(QWidget):
             self.delete_audio(self.selected_audio)
         elif kind == 'tracks' and self.track_picks:
             self.delete_tracks(self.track_picks)
-        elif kind == 'track-lane':
-            node = self.track_lane_node()
-            if node is not None: self.delete_track_node(*node)
         elif kind == 'clips' and self.clip is not None:
             if len(self.project.clips) > 1: self.delete_clip(self.selected_clip)
             else: self.notice.emit('The last clip cannot be deleted.')
-        elif kind == 'nodes' and self.node_selection[1] and self.clip is not None:
+        elif kind == 'nodes' and self.node_selection[1]:
             key, picked = self.node_selection
-            try: points = get_points(self.clip, key)
-            except (KeyError, ValueError): return
+            points = self.node_lane_points(key)
+            if points is None: return
             self.node_selection = (key, set())
-            self.set_lane(key, [point for i, point in enumerate(points) if i not in picked])
+            points = tuple(point for i, point in enumerate(points) if i not in picked)
+            if key[0] == 'audio-gain': self.set_audio_gain_points(key[1], points)
+            elif key[0] == 'track-lane': self.set_track_lane(key[1], points)
+            else: self.set_lane(key, points)
 
     def edit_actions(self, menu):
         """Copy / Cut / Paste at the top of a right-click menu."""
@@ -3578,6 +4860,7 @@ class TimelineView(QWidget):
         if self.project is not None and track_layout(self.project) != track_layout(project):
             self.track_meters, self.track_clipped = [], set()
             self.effect_lanes = {}  # Tracks moved or changed: an index may name another track (review).
+            self.collapsed_audio_lanes.clear()  # Collapse is by track index too (AN2L review).
         self.project = project; self.update(); self.edited.emit(project, self.selected_clip)
         if previous_lanes != self.effect_lanes: self.shown_lane_changed.emit()
 
@@ -3609,15 +4892,35 @@ class TimelineView(QWidget):
         if clip is None:
             menu.addAction('No clip selected').setEnabled(False)
             return menu
+        for kind, title in (('beam', 'Beam'),):
+            sub = QMenu(title, menu); menu.addMenu(sub)
+            for name in beam_lanes.BEAM_LANES:
+                key = (kind, name); active = beam_lanes.active(self.beam_lane(key))
+                act = sub.addAction(self.lane_label(key)); act.setCheckable(True); act.setChecked(active); act.setData(key)
+                act.triggered.connect(lambda _=False, key=key, on=not active: self.automate_beam(key, on))
+        menu.addSeparator()
         keys = [k for k in automatable(clip) if not is_parked(k)]
         # Group by object index (0..N-1) and 'mix'
         by_obj = {}
-        mix_keys = []
+        mix_keys, scene_keys = [], []
         for k in keys:
             if k[0] == 'mix':
                 mix_keys.append(k)
+            elif k[0] in ('scene_transform', 'scene_colour', 'scene_frequency'):
+                scene_keys.append(k)
             else:
                 by_obj.setdefault(k[1], []).append(k)
+        if scene_keys:
+            scene_sub = QMenu('Scene', menu); menu.addMenu(scene_sub)
+            for k in scene_keys:
+                active = bool(get_points(clip, k))
+                title = (f'{k[1] + 1}. {clip.settings.scene_stack[k[1]].kind} › {lane_label(clip, k)}'
+                         if k[0] == 'scene_transform' else lane_label(clip, k))
+                act = scene_sub.addAction(title)
+                act.setCheckable(True); act.setChecked(active)
+                act.setData(k)
+                act.triggered.connect(lambda _=False, key=k, on=not active: self.automate_requested.emit(key, on))
+            if by_obj or mix_keys: menu.addSeparator()
         for obj_i, okeys in by_obj.items():
             shape = clip.settings.shapes[obj_i]
             sub = QMenu(f'{obj_i + 1:02}  {shape.solid}', menu); menu.addMenu(sub)
@@ -3739,13 +5042,15 @@ class ComposerPanel(QWidget):
         menu.addSeparator()
         self.record_midi_menu = menu.addMenu('MIDI input')
         self.record.setMenu(menu); row.addWidget(self.record)
-        row.addSpacing(8); row.addWidget(QLabel('Tempo'))
+        # 4 px group gaps: Classic's menu-indicator padding on Record and Notes (HF1, bc-01) left the one-row
+        # transport 2 px too wide at 1000 x 700 (HF5, smoke_note_tools).
+        row.addSpacing(4); row.addWidget(QLabel('Tempo'))
         self.bpm = QDoubleSpinBox(); self.bpm.setRange(*BPM_RANGE); self.bpm.setDecimals(1); self.bpm.setSuffix(' BPM'); self.bpm.setKeyboardTracking(False)
         row.addWidget(self.bpm)
         self.tap = QToolButton(); self.tap.setText('Tap'); self.tap.setToolTip('Tap tempo (last four taps; resets after 2 seconds)')
         row.addWidget(self.tap)
         self.loop = QCheckBox('Loop'); self.loop.setToolTip('Repeat the loop range (Shift-drag on the ruler to set it)'); row.addWidget(self.loop)
-        row.addSpacing(8); row.addWidget(QLabel('Snap'))
+        row.addSpacing(4); row.addWidget(QLabel('Snap'))
         self.snap = QComboBox(); self.snap.addItems(list(SNAPS)); self.snap.setCurrentText('1/16'); row.addWidget(self.snap)
         self.zoom_out = QToolButton(); self.zoom_out.setText('−'); self.zoom_out.setToolTip('Zoom out (Control+wheel)')
         self.zoom_in = QToolButton(); self.zoom_in.setText('+'); self.zoom_in.setToolTip('Zoom in (Control+wheel)')

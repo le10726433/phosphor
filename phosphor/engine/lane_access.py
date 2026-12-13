@@ -1,6 +1,7 @@
 """Pure addressing and display groups for a clip's gain lanes.
 
-Keys: ('shape', i, field), ('path', i, field), ('transform', i, j, field), ('variable', i,
+Keys: ('scene_transform', j, field), ('scene_colour', row_name, field),
+('shape', i, field), ('path', i, field), ('transform', i, j, field), ('variable', i,
 name), ('mix', field), and the On/Off lanes ('on', i) for object i and ('on', i, j) for its
 transform j (engine/switch_lane.py). Every On/Off lane is its own block in the roll.
 ('parked', i, name) is a parked variable lane (object Replace, engine/object_replace.py): kept
@@ -13,9 +14,10 @@ variable's key nor a parked lane, and it stays when the object is replaced.
 from collections import Counter
 from dataclasses import dataclass, replace
 
-from phosphor.engine import automation, transforms, switch_lane
+from phosphor.engine import automation, beam_lanes, transforms, switch_lane
 from phosphor.engine.lane_edit import shift_lane
-from phosphor.engine.object_replace import declaring_type
+from phosphor.engine.object_replace import declaring_type, EQUATIONS
+from phosphor.engine.script_object import SCRIPT_OBJECT
 from phosphor.engine.signal_engine import PARAMETRIC_OBJECT, is_motion_guide
 from phosphor.engine.recurrence import RECURRENCE_OBJECT
 from phosphor.engine.vector_text import TEXT_OBJECT
@@ -24,6 +26,15 @@ from phosphor.engine.matrix_rain import MATRIX_OBJECT, MATRIX_FIELDS
 
 def automatable(clip):
     keys = []
+    for j, step in enumerate(clip.settings.scene_stack):
+        keys.extend(('scene_transform', j, field.name) for field in transforms.FIELDS[step.kind]
+                    if not field.toggle and not field.integer and not field.formula)
+    for row in clip.settings.colour:
+        keys.extend(('scene_colour', row.name, field)
+                    for field, param in zip(beam_lanes.COLOUR_FIELDS[row.name], row.params)
+                    if row.on or param.points)
+    if clip.settings.drive == 'frequency' or clip.settings.frequency.points:
+        keys.append(('scene_frequency', 'value'))
     for i, shape in enumerate(clip.settings.shapes):
         guide = is_motion_guide(shape)
         if not guide:
@@ -37,7 +48,7 @@ def automatable(clip):
                         if not field.toggle and not field.integer and not field.formula)
             if not guide: keys.append(('on', i, j))
         keys.extend(('transform_variable', i, variable.name) for variable in shape.transform_variables)
-        if shape.solid in (PARAMETRIC_OBJECT, RECURRENCE_OBJECT):
+        if shape.solid in EQUATIONS:
             keys.extend(('variable', i, variable.name) for variable in equation(shape).variables)
         keys.extend(('parked', i, name) for name in automation.parked_lanes(shape.lanes))
     keys.extend(('mix', name) for name in automation.CLIP_LANE_FIELDS)
@@ -56,19 +67,24 @@ def is_switch(key):
 
 def _check(clip, key):
     if (not isinstance(key, tuple) or not key
-            or (key[0] != 'mix' and (len(key) < 2 or type(key[1]) is not int))
+            or (key[0] not in ('mix', 'scene_colour', 'scene_frequency') and (len(key) < 2 or type(key[1]) is not int))
             or (key[0] == 'transform' and (len(key) < 3 or type(key[2]) is not int))
             or key not in automatable(clip)):
         raise ValueError(f'Invalid automation key: {key!r}')
 
 
 def equation(shape):
-    return shape.recurrence if shape.solid == RECURRENCE_OBJECT else shape.plot
+    return getattr(shape, EQUATIONS[shape.solid])
 
 
 def _number(clip, key):
     kind, *parts = key
+    if kind == 'scene_frequency': return clip.settings.frequency
     if kind == 'mix': return getattr(clip.settings, parts[0])
+    if kind == 'scene_transform': return clip.settings.scene_stack[parts[0]].param(parts[1])
+    if kind == 'scene_colour':
+        row = next(row for row in clip.settings.colour if row.name == parts[0])
+        return row.params[beam_lanes.COLOUR_FIELDS[row.name].index(parts[1])]
     shape = clip.settings.shapes[parts[0]]
     if kind == 'matrix': return getattr(shape.matrix, parts[1])
     if kind == 'transform': return shape.transforms[parts[1]].param(parts[2])
@@ -94,8 +110,20 @@ def set_points(clip, key, points):
     _check(clip, key)
     (switch_lane.validate_switch if is_switch(key) else automation.validate_points)(points, label(clip, key))
     kind = key[0]
+    if kind == 'scene_frequency':
+        return replace(clip, settings=replace(clip.settings, frequency=replace(clip.settings.frequency, points=points)))
     if kind == 'mix':
         return replace(clip, lanes=automation.with_lane(clip.lanes, key[1], points))
+    if kind == 'scene_transform':
+        steps = list(clip.settings.scene_stack)
+        steps[key[1]] = steps[key[1]].with_param(key[2], replace(_number(clip, key), points=points))
+        return replace(clip, settings=replace(clip.settings, scene_stack=tuple(steps)))
+    if kind == 'scene_colour':
+        rows = tuple(replace(row, params=tuple(
+            replace(param, points=points) if field == key[2] else param
+            for field, param in zip(beam_lanes.COLOUR_FIELDS[row.name], row.params)))
+            if row.name == key[1] else row for row in clip.settings.colour)
+        return replace(clip, settings=replace(clip.settings, colour=rows))
     i = key[1]
     shape = clip.settings.shapes[i]
     if kind == 'shape':
@@ -122,7 +150,7 @@ def set_points(clip, key, points):
             shape = replace(shape, transform_variables=tuple(number if v.name == key[2] else v for v in shape.transform_variables))
         else:
             variables = tuple(number if v.name == key[2] else v for v in equation(shape).variables)
-            field = 'recurrence' if shape.solid == RECURRENCE_OBJECT else 'plot'
+            field = EQUATIONS[shape.solid]
             shape = replace(shape, **{field: replace(equation(shape), variables=variables)})
     shapes = list(clip.settings.shapes)
     shapes[i] = shape
@@ -144,6 +172,15 @@ def label(clip, key):
     _check(clip, key)
     kind = key[0]
     if kind == 'on': return 'On/Off'
+    if kind == 'scene_frequency': return 'Frequency'
+    if kind == 'scene_colour':
+        name = {'intensity': 'Intensity', 'decay_time': 'Decay time',
+                'flash_color': 'Flash colour', 'decay_color': 'Decay colour'}[key[1]]
+        return name if key[2] == 'value' else f'{name} {key[2]}'
+    if kind == 'scene_transform':
+        step = clip.settings.scene_stack[key[1]]
+        field = next(f for f in transforms.FIELDS[step.kind] if f.name == key[2])
+        return transforms.field_label(step.kind, field)
     if kind == 'transform':
         step = clip.settings.shapes[key[1]].transforms[key[2]]
         field = next(f for f in transforms.FIELDS[step.kind] if f.name == key[3])
@@ -152,7 +189,7 @@ def label(clip, key):
     if kind == 'transform_variable': return f'Object variable {key[2]}'
     if kind == 'parked':
         solid = declaring_type(clip.settings.shapes[key[1]], key[2])
-        names = {PARAMETRIC_OBJECT: 'Parametric', RECURRENCE_OBJECT: 'Recurrence'}
+        names = {PARAMETRIC_OBJECT: 'Parametric', RECURRENCE_OBJECT: 'Recurrence', SCRIPT_OBJECT: 'Script'}
         return f'Variable {key[2]} (parked: {names[solid]})' if solid else f'Variable {key[2]} (parked)'
     return {'position_x': 'Position X', 'position_y': 'Position Y', 'shape_size': 'Size',
             'path_start': 'Path Start', 'path_trace': 'Path Trace',
@@ -167,10 +204,10 @@ def static_value(clip, key):
         shape = clip.settings.shapes[key[1]]
         solid = declaring_type(shape, key[2])
         if solid is None: return 1.
-        plot = shape.recurrence if solid == RECURRENCE_OBJECT else shape.plot
+        plot = getattr(shape, EQUATIONS[solid])
         return next(v.value for v in plot.variables if v.name == key[2])
     number = _number(clip, key)
-    return number.value if key[0] in ('transform', 'path', 'matrix', 'variable', 'transform_variable') else number
+    return number.value if key[0] in ('scene_frequency', 'scene_transform', 'scene_colour', 'transform', 'path', 'matrix', 'variable', 'transform_variable') else number
 
 
 @dataclass(frozen=True)
@@ -184,8 +221,11 @@ def block_of(key):
     if not isinstance(key, tuple) or not key:
         raise ValueError(f'Invalid automation key: {key!r}')
     lengths = {'mix': (2,), 'shape': (3,), 'path': (3,), 'matrix': (3,), 'variable': (3,), 'parked': (3,), 'transform_variable': (3,),
-               'transform': (4,), 'on': (2, 3)}
+               'transform': (4,), 'scene_transform': (3,), 'scene_colour': (3,), 'scene_frequency': (2,), 'on': (2, 3)}
     if key[0] not in lengths or len(key) not in lengths[key[0]]:
+        raise ValueError(f'Invalid automation key: {key!r}')
+    if key[0] == 'scene_colour': return ('scene_colour',)
+    if key[0] == 'scene_frequency' and key != ('scene_frequency', 'value'):
         raise ValueError(f'Invalid automation key: {key!r}')
     return key if key[0] == 'on' else key[:-1]
 
@@ -203,6 +243,12 @@ def blocks(clip, include=()):
         kind = group[0]
         if kind == 'mix':
             title = 'Mix'
+        elif kind == 'scene_transform':
+            title = f'Scene › {group[1]+1}. {clip.settings.scene_stack[group[1]].kind}'
+        elif kind == 'scene_colour':
+            title = 'Scene › Colour'
+        elif kind == 'scene_frequency':
+            title = 'Scene › Frequency'
         elif kind == 'on':
             step = '' if len(group) == 2 else f'{group[2]+1}. {clip.settings.shapes[group[1]].transforms[group[2]].kind} '
             title = f'{names[group[1]]} › {step}On/Off'

@@ -11,7 +11,8 @@ from PySide6.QtWidgets import QApplication
 from phosphor.editor import qt_app as q
 from phosphor.engine.composition import COMPOSER, SANDBOX, Clip, Note, Project, song_cycle
 from phosphor.engine.function_plot import FunctionPlot, PARAMETRIC_OBJECT
-from phosphor.engine.signal_engine import Settings, Shape, TONE_SOURCE
+from phosphor.engine.signal_engine import Settings, Shape
+from phosphor.audio.score_source import SCALE_NAME
 
 
 q.configure_graphics()
@@ -39,7 +40,7 @@ def events(milliseconds=180):
 
 
 def expected_length(seconds):
-    machine = replace(w.output_settings(), source=TONE_SOURCE, motion_time_offset=0.)
+    machine = replace(w.output_settings(), drive='notes', source=SCALE_NAME, motion_time_offset=0.)
     samples, period, reason = song_cycle(w.project, seconds, machine)
     assert reason == '' and samples is not None
     assert len(samples) == round(period * w.audio.sample_rate)

@@ -39,7 +39,7 @@ class SceneMoveTests(unittest.TestCase):
 class NewShortcutsTests(unittest.TestCase):
     def test_new_window_shortcuts_registered_and_conflict_free(self):
         expected = (
-            'zoom_selection', 'toggle_library', 'panel_input', 'panel_scene',
+            'zoom_selection', 'toggle_library', 'toggle_effects', 'panel_input', 'panel_scene',
             'panel_mix', 'panel_appearance', 'panel_signal', 'switch_workspace',
         )
         view_actions = dict(MENU_GROUPS)['View']

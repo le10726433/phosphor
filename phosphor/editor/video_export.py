@@ -71,7 +71,8 @@ class VideoExportJob:
     that fails restarts the video with x264. The target is replaced only on success.
     """
     def __init__(self, parent, ffmpeg, target, preferences, width, height, fps, prepare, finished, container='MP4',
-                 encoder='Auto', sample_count=None):
+                 encoder='Auto', sample_count=None, beam_at=None):
+        self.beam_at = beam_at
         self.target = Path(target); self.preferences = dict(preferences)
         self.width, self.height, self.fps = width, height, fps
         self.finished = finished; self.container = container; self.ffmpeg = ffmpeg
@@ -120,7 +121,8 @@ class VideoExportJob:
     def start_video(self):
         """(Re)start the renderer and the video-only encoder at frame 0."""
         if self.renderer is not None: self.renderer.close()
-        self.renderer = VideoRenderer(self.preferences, self.width, self.height, self.fps, self.samples, 48000, nv12=True)
+        self.renderer = VideoRenderer(self.preferences, self.width, self.height, self.fps, self.samples, 48000, nv12=True,
+                                      beam_at=self.beam_at)
         nv12 = self.renderer.nv12 is not None
         self.canvas = (Nv12Canvas(self.width, self.height, self.renderer.side, PALETTES[self.preferences['palette']]['background'])
                        if nv12 else None)

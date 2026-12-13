@@ -1,4 +1,5 @@
 """Scene-17 orientation, import axes and the main-window build indicator."""
+from tests.unit.scene_versions import downgrade
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -36,7 +37,7 @@ class OrientationTests(unittest.TestCase):
     def test_migration_preserves_old_pose_and_save_is_idempotent(self):
         shapes = self.shapes()
         doc = scene_document(Settings(shapes=shapes), 'drawing', '')
-        doc['version'] = 16
+        doc = downgrade(doc, 16)
         loaded = scene_from_document(doc)[0]
         for before, after in zip(shapes, loaded.shapes):
             self.assertEqual(after.transforms, (resting_tilt_step(),) if used_resting_tilt(before.solid) else ())
@@ -55,7 +56,7 @@ class OrientationTests(unittest.TestCase):
 
     def test_project_embedded_scene_migrates(self):
         doc = project_document(Project(clips=(Clip(0, 4, Settings(shapes=self.shapes())),)))
-        doc['clips'][0]['scene']['version'] = 16
+        doc['clips'][0]['scene'] = downgrade(doc['clips'][0]['scene'], 16)
         loaded = project_from_document(doc)
         from phosphor.storage.project_files import PROJECT_VERSION
         self.assertEqual(doc['version'], PROJECT_VERSION)  # The scene migrates; the project version is unchanged by it.
@@ -64,7 +65,7 @@ class OrientationTests(unittest.TestCase):
     def test_migration_of_a_full_transform_stack(self):
         shape = Shape(transforms=(new_transform(SPIN),) * MAX_TRANSFORMS)
         doc = scene_document(Settings(shapes=(shape,)), 'drawing', '')
-        doc['version'] = 16
+        doc = downgrade(doc, 16)
         loaded = scene_from_document(doc)[0]
         self.assertEqual(loaded.shapes[0].transforms, (resting_tilt_step(),) + shape.transforms)
         self.assertEqual(scene_from_document(scene_document(loaded, 'drawing', ''))[0], loaded)
@@ -97,7 +98,7 @@ class OrientationTests(unittest.TestCase):
             'Guide', ((0, 0., 0.), (1, 1., 1.)), ((0, 1),), motion_path=True))
         follower = Shape(motion=Motion('g', follow=True))
         doc = scene_document(Settings(shapes=(follower, guide)), 'drawing', '')
-        doc['version'] = 16
+        doc = downgrade(doc, 16)
         migrated = scene_from_document(doc)[0].shapes
         # Guide routes/tangents and builder internals use projected_solid only for
         # custom objects, which never had a resting tilt or receive a migration step.

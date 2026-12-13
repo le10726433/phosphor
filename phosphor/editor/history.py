@@ -32,7 +32,8 @@ class SceneState:
 
 # Settings fields a scene file never saves (machine signal preferences and runtime clocks);
 # Sandbox undo keeps their current values (live_fields, with_live).
-LIVE_FIELDS = tuple(f.name for f in fields(Settings) if f.name not in GLOBAL_FIELDS and f.name != 'shapes')
+# The scene stack (RX2) and scene colour (AN3) are saved, so undo restores them.
+LIVE_FIELDS = tuple(f.name for f in fields(Settings) if f.name not in GLOBAL_FIELDS and f.name not in ('shapes', 'scene_stack', 'colour'))
 SCENE_HISTORY_BUDGET = 128 << 20  # Estimated bytes of models and drawings kept alive by undo.
 
 
@@ -51,11 +52,23 @@ def heavy_payloads(state):
     """{id: estimated bytes} of the large frozen objects a SceneState holds (models, drawings).
     Tuples of float tuples cost about 150 bytes a vertex or node and 130 an edge in CPython."""
     found = {}
+    def model_payload(model):
+        size = 150*len(model.vertices) + 130*len(model.edges)
+        if model.has_occluder:
+            size += len(model.occluder_vertices) + len(model.occluder_triangles) + 48*(len(model.occluder_points) + len(model.occluder_faces))
+        found[id(model)] = size
+        for clip in model.all_clips():
+            found[id(clip)] = len(clip.data) + (len(clip.occluder.data) if clip.occluder is not None else 0)
     for shape in state.settings.shapes:
         model, drawing = shape.model, shape.custom
         if model is not None:
-            animation = getattr(model, 'animation', None)
-            found[id(model)] = 150*len(model.vertices) + 130*len(model.edges) + len(getattr(animation, 'data', b''))
+            model_payload(model)
+        trace_model = shape.trace.model if shape.trace is not None else None
+        brush = shape.trace.settings.brush if shape.trace is not None else None
+        if brush is not None:
+            found[id(brush)] = brush.data_bytes
+        if trace_model is not None:
+            model_payload(trace_model)
         if drawing is not None:
             found[id(drawing)] = 150*len(drawing.nodes) + 130*len(drawing.edges) + 150*len(drawing.curves)
     return found
@@ -151,6 +164,7 @@ def describe(before, after):
         if len(before.markers) != len(after.markers):
             return 'Add marker' if len(after.markers) > len(before.markers) else 'Delete marker'
         return 'Edit markers'
+    if before.beam != after.beam: return 'Edit beam automation'
     if before.bpm != after.bpm: return 'Change tempo'
     if (before.loop, before.loop_start, before.loop_end) != (after.loop, after.loop_start, after.loop_end): return 'Change loop'
     if len(before.clips) != len(after.clips): return 'Add clip' if len(after.clips) > len(before.clips) else 'Delete clip'
@@ -160,6 +174,11 @@ def describe(before, after):
     if any(a.muted != b.muted for a, b in pairs):
         return 'Mute clip' if any(b.muted and not a.muted for a, b in pairs) else 'Unmute clip'
     if any(a.settings != b.settings or a.mode != b.mode for a, b in pairs):
+        if any(a.settings.drive != b.settings.drive for a, b in pairs): return 'Change drive'
+        if any(a.settings.frequency != b.settings.frequency for a, b in pairs): return 'Edit frequency'
+        if any(a.settings.scene_stack != b.settings.scene_stack for a, b in pairs):
+            return 'Edit scene transform'
+        if any(a.settings.colour != b.settings.colour for a, b in pairs): return 'Edit scene colour'
         from phosphor.engine.lane_access import without_switches
         if all(a.mode == b.mode and without_switches(a).settings == without_switches(b).settings for a, b in pairs):
             return 'Edit On/Off'
@@ -181,9 +200,13 @@ STRUCTURAL = frozenset(('Add object', 'Delete object', 'Reorder objects', 'Add t
                         'Remove transform', 'Reorder transforms', 'Change shape type',
                         'Add variable', 'Remove variable', 'Rename variable'))
 _SCENE_LABELS = (('source', 'Change source'), ('bpm', 'Change tempo'), ('drawing_gain', 'Change level'),
+                 ('drive', 'Change drive'), ('frequency', 'Edit frequency'),
                  ('music_gain', 'Change original blend'), ('midi_file', 'Change MIDI file'))
 _OBJECT_LABELS = (('solid', 'Change shape type'), ('custom', 'Edit drawing'), ('model', 'Edit model'),
+                  ('trace', 'Edit video trace'), ('hidden_lines', 'Hidden lines'),
+                  ('hidden_change', 'Hidden-line change'),
                   ('text', 'Edit text'), ('plot', 'Edit equations'), ('recurrence', 'Edit recurrence'),
+                  ('script', 'Edit script'),
                   ('path_start', 'Edit path'), ('path_trace', 'Edit path'), ('motion', 'Edit motion path'),
                   ('animation', 'Edit animation'), ('lanes', 'Edit automation'),
                   ('shape_size', 'Resize object'))
@@ -215,6 +238,8 @@ def describe_scene(before, after):
     """The Edit menu name of a Sandbox step between two SceneStates."""
     old, new = before.settings, after.settings
     if before.mode != after.mode: return 'Change listening mode'
+    if old.scene_stack != new.scene_stack: return 'Edit scene transform'
+    if old.colour != new.colour: return 'Edit scene colour'
     a, b = old.shapes, new.shapes
     if len(a) != len(b): return 'Add object' if len(b) > len(a) else 'Delete object'
     if a != b and sorted(map(id, a)) == sorted(map(id, b)): return 'Reorder objects'

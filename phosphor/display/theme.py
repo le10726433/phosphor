@@ -156,6 +156,21 @@ class Theme:
         '''
         return f"QAbstractSpinBox::up-arrow,QAbstractSpinBox::down-arrow {{ width:{w}px; height:2px; background:{c['fg']}; }}"
 
+    def menu_arrow_rules(self, arrows):
+        if not arrows or 'menu_arrow' not in arrows: return ''
+        w, h = self.metrics.spin_arrow
+        rules = f'''
+            QToolButton::menu-indicator {{ subcontrol-origin:padding; subcontrol-position:center right; right:5px; width:{w}px; height:{h}px; image:url("{arrows['menu_arrow']}"); }}
+            QToolButton::menu-button {{ subcontrol-origin:padding; subcontrol-position:center right; width:16px; border:0; }}
+            QToolButton::menu-arrow {{ width:{w}px; height:{h}px; image:url("{arrows['menu_arrow']}"); }}'''
+        if 'menu_arrow_checked' in arrows:
+            rules += f'''
+            QToolButton::menu-arrow:checked {{ image:url("{arrows['menu_arrow_checked']}"); }}'''
+        if 'menu_arrow_off' in arrows:
+            rules += f'''
+            QToolButton::menu-indicator:disabled,QToolButton::menu-arrow:disabled {{ image:url("{arrows['menu_arrow_off']}"); }}'''
+        return rules
+
     def stylesheet(self, arrows):
         """The window's stylesheet."""
         c, f, m = self.colors, self.fonts, self.metrics
@@ -171,6 +186,7 @@ class Theme:
             {self.arrow_rules(arrows)}
             QPushButton:hover,QPushButton:checked,QMenu::item:selected {{ background:{c['active']}; color:{c['accent']}; }}
             QToolButton {{ background:{c['button_fill']}; border:{bw}px solid {c['button_frame']}; padding:{m.tool_padding}; }}
+            QToolButton[popupMode="1"],QToolButton[popupMode="2"] {{ padding-right:18px; }}{self.menu_arrow_rules(arrows)}
             QToolButton:hover {{ border-color:{c['fg']}; }}
             QToolButton:checked,QToolButton:pressed {{ background:{c['button_pressed']}; color:{c['accent']}; border-color:{c['accent']}; font-weight:bold; }}
             QToolButton:disabled {{ color:{c['muted']}; }}
@@ -224,6 +240,8 @@ CLASSIC_CLIPS = (('Rose', '#ff8fa3'), ('Orange', '#ffb878'), ('Gold', '#f4df83')
 
 
 class ModernTheme(Theme):
+    def menu_arrow_rules(self, arrows): return ''
+
     def builder_colors(self):
         return dict(self.colors, background=self.colors['field'], trace=self.colors['fg'])
 
@@ -373,6 +391,8 @@ class VintageTheme(Theme):
     plastic, brushed aluminum, recessed cutout wells, soft cast shadows, glowing 3D glass LED
     domes, and machined ribbed faders with calibrated tick scales.
     """
+    def menu_arrow_rules(self, arrows): return ''
+
     def builder_colors(self):
         return dict(self.colors, background='#131c14', trace='#8ff08a')
 

@@ -7,13 +7,12 @@ import threading
 import time
 from dataclasses import replace
 import numpy as np
-from phosphor.engine.signal_engine import render, select_signal
+from phosphor.engine.signal_engine import render, select_signal, live_midi
 from phosphor.engine import audio_clips, noise_loops, switch_sweep
 from phosphor.engine.composition import render_song, song_seconds
 from phosphor.engine.track_chain import ChainState
 from phosphor.engine.metronome import mix_clicks, mix_clicks_beats
 from phosphor.engine.tempo_map import TempoMap, Meter
-from phosphor.audio.midi_synth import MIDI_SOURCE
 from phosphor.audio.live_midi import LiveMidi
 from phosphor.audio.playback_history import PlaybackHistory
 from phosphor.audio import timer_resolution
@@ -125,24 +124,36 @@ class _ClosedStream:
     def close(self): pass
 
 
+# Live switch fades (HF2): at most this many overlapping fades (a further switch drops the oldest), and
+# the largest effect memory copied to keep an outgoing state's render warm.
+MAX_SWITCH_FADES = 4
+WARM_CHAIN_BYTES = 8 * 1024 * 1024
+
 class AudioPreview:
     # Playback blocks are 10 ms at the stream's rate (playback_block_frames); Live MIDI keeps
     # small blocks for responsiveness. The viewport has its own playback clock because Core Audio
     # may still accept many writes in a burst.
     BLOCK_FRAMES = 512  # Before a stream opens, and for tests that drive blocks by hand.
     def __init__(self):
+        from phosphor.engine.plan_lookahead import Lookahead
+        self.lookahead = Lookahead()
+        self._hide_memo = None  # (shapes, project, uses Hide) of the last state asked about.
         self.thread = None
         self.stop_event = threading.Event()
         # Rate of the open (or last) output stream; settings always carry it.
         self.sample_rate = DEFAULT_RATE
+        self._state_lock = threading.Lock()
         self._parameters = None
         # Composer playback: (project, song second where playback started), or None for a
         # Sandbox scene. Replaced whole (never mutated), so the audio thread reads it safely.
         self._composer = None
-        # Live switch crossfade (mute/solo M3): (old parameters, old composer) waiting for the
-        # audio thread, and the one it is playing: (old parameters, old composer, samples done, total).
-        self._switch_request = None
-        self._switch_fade = None
+        # Only the audio thread detects switches, against the last block's snapshot.
+        self._rendered = None
+        # Live switch fades, oldest first: [old parameters, old composer, samples done, total, warm old
+        # chain]. Each fades from its state to the next layer's (the last to what plays now), so a switch
+        # during a fade starts from the blend being heard, not from a jump (HF2 review).
+        self._switch_fades = []
+        self._block_parameters = None  # The snapshot the last block rendered (Live capture pairs them).
         self.cycle = False
         self._cycle_pending = (None,)
         self._cycle_current = None
@@ -257,8 +268,9 @@ class AudioPreview:
             if settings.sample_rate != self.sample_rate:
                 settings = replace(settings, sample_rate=self.sample_rate)
             value = (settings, mode)
-        self._request_switch_fade(self._parameters, value)
-        self._parameters = value
+        with self._state_lock:
+            self._parameters = value
+        self._note_edit()
 
     @property
     def composer(self):
@@ -266,19 +278,27 @@ class AudioPreview:
 
     @composer.setter
     def composer(self, value):
-        old = self._composer
-        if (old is not None and value is not None and self.running and not self.live and
-                switch_sweep.project_signature(old[0]) != switch_sweep.project_signature(value[0])):
-            self._switch_request = (self._parameters, old)
-        self._composer = value
+        with self._state_lock:
+            self._composer = value
+        self._note_edit()
 
-    def _request_switch_fade(self, old, new):
-        """A live Mute, Solo, bypass or power change crossfades from the old render (playback only)."""
-        if (old is None or new is None or self._composer is not None or not self.running or self.live or
-                self.cycle or self.preview):
-            return
-        if switch_sweep.signature(old[0].shapes) != switch_sweep.signature(new[0].shapes):
-            self._switch_request = (old, None)
+    def _uses_hide(self, settings, composer):
+        from phosphor.engine.plan_lookahead import uses_hide
+        project = None if composer is None else composer[0]
+        # One tuple, replaced whole: the audio thread and the GUI thread both ask.
+        memo = self._hide_memo
+        if memo is None or memo[0] is not settings.shapes or memo[1] is not project:
+            memo = self._hide_memo = (settings.shapes, project, uses_hide(settings, composer))
+        return memo[2]
+
+    def _note_edit(self):
+        if self.running and not (self.preview or self.cycle) and self._parameters is not None:
+            from phosphor.engine.plan_lookahead import Note
+            settings = self._parameters[0]
+            if self._uses_hide(settings, self._composer):
+                self.lookahead.start()
+                self.lookahead.note(Note(self._parameters, self._composer, settings.sample_rate,
+                                         self.count_in_seconds, self.frames))
 
     @property
     def running(self):
@@ -402,9 +422,19 @@ class AudioPreview:
             sd = self._sounddevice()
         except ImportError as error:
             raise RuntimeError('Install playback support: python -m pip install -r requirements.txt') from error
+        hide = not (self.preview or self.cycle) and self._uses_hide(settings, self._composer)
+        if not (self.preview or self.cycle):
+            from phosphor.engine import occlusion, signal_engine
+            self.lookahead.stop(); self.lookahead.wait_stopped(1.)  # An old plan finishes before the store is reset.
+            occlusion.begin_playback(); signal_engine.plan_memo_clear()
         if not self.preview:
-            render(np.arange(2) / settings.sample_rate, settings)
-        self.live = not self.preview and settings.source == MIDI_SOURCE
+            if hide:
+                # Play's first exact sample feeds the borrow store for the first realtime miss.
+                from phosphor.engine import occlusion
+                with occlusion.feeding(): render(np.arange(2) / settings.sample_rate, settings)
+            else:
+                render(np.arange(2) / settings.sample_rate, settings)
+        self.live = not self.preview and live_midi(settings)
         # S2: PortAudio's device list and default are read when it initialises; refresh them
         # (no stream is open here) so playback uses today's default and connected devices.
         output_devices.refresh(sd)
@@ -434,6 +464,9 @@ class AudioPreview:
                     audio_clips.prime(project, rate, begin)
                 self.sample_rate = rate
                 self._prepare(stream, replace(settings, sample_rate=rate), mode, options['blocksize'], label)
+                if hide:
+                    self.lookahead.prime(self._parameters, self._composer, self.count_in_seconds, rate)
+                    self.lookahead.start()
                 if song is not None and project.audio_clips:
                     origins = self._chain_origins(project, begin, rate)
                     audio_clips.warm_chains(project, origins, rate, settings.switch_sweep_ms, self.chain_state)
@@ -453,6 +486,7 @@ class AudioPreview:
                 self.thread = threading.Thread(target=target, args=(stream,), daemon=True)
                 self.thread.start()
             except Exception:
+                self.lookahead.stop()
                 self.midi.accepting = False
                 self.thread = None
                 self._stream_state = None
@@ -549,7 +583,7 @@ class AudioPreview:
         # Audio-track memory across blocks (AW1b): a seek, a loop or a new start is a
         # discontinuity that the chain detects and primes itself.
         self.chain_state = ChainState()
-        self._switch_request = self._switch_fade = None
+        self._rendered = None; self._switch_fades = []
         if self.live:
             self.midi.reset(settings.sample_rate)
 
@@ -557,7 +591,10 @@ class AudioPreview:
         previous = noise_loops.realtime()
         noise_loops.set_realtime(True)
         try: return self._render_block(count)
-        finally: noise_loops.set_realtime(previous)
+        finally:
+            from phosphor.engine.signal_engine import plan_memo_end_block
+            plan_memo_end_block()
+            noise_loops.set_realtime(previous)
 
     def _chain_state(self):
         """The playback ChainState (start() makes a fresh one; tests that drive blocks directly
@@ -601,44 +638,75 @@ class AudioPreview:
                 self.track_peaks = [max(peak, old[t]) if t < len(old) else peak for t, peak in enumerate(peaks)]
         return signal, elapsed, positions
 
-    def _switch_crossfade(self, signal, times):
-        """Blend the start of a block after a live switch from the old state's render."""
-        request, self._switch_request = self._switch_request, None
-        settings = self._parameters[0]
-        total = round(settings.switch_sweep_ms / 1000 * settings.sample_rate)
-        if request is not None:
-            self._switch_fade = (*request, 0, total) if total > 0 and request[0] is not None else None
-        if self._switch_fade is None: return signal
-        old_parameters, old_composer, done, total = self._switch_fade
-        n = min(len(signal), total - done)
-        old_settings, old_mode = old_parameters
-        old_settings = replace(old_settings, sample_rate=settings.sample_rate)
+    def _switch_crossfade(self, signal, times, settings):
+        """Blend the start of a block after live switches from the old states' renders."""
+        layers = self._switch_fades
+        if not layers: return signal
+        n = min(len(signal), max(total - done for _, _, done, total, _ in layers))
+        olds = []
         try:
-            if old_composer is not None:
-                old = self._song_block(times[:n], old_settings, old_composer)[0]
-            else:
-                drawing, music, mixed = render(times[:n], old_settings)
-                old = select_signal(drawing, music, mixed, old_settings, old_mode, clip_output=False).astype('float32')
+            for old_parameters, old_composer, done, total, old_chain in layers:
+                old_settings, old_mode = old_parameters
+                old_settings = replace(old_settings, sample_rate=settings.sample_rate)
+                if old_composer is not None:
+                    olds.append(self._song_block(times[:n], old_settings, old_composer, chain_state=old_chain)[0])
+                else:
+                    drawing, music, mixed = render(times[:n], old_settings)
+                    olds.append(select_signal(drawing, music, mixed, old_settings, old_mode, clip_output=False).astype('float32'))
         except ValueError:
-            self._switch_fade = None; return signal
-        weight = ((done + 1 + np.arange(n)) / total)[:, None]
+            self._switch_fades = []; return signal
+        def weight(layer):
+            done, total = layer[2], layer[3]
+            return np.minimum(1., (done + 1 + np.arange(n)) / total)[:, None]
+        heard = olds[0]  # What each fade starts from: the blend of the ones before it.
+        for layer, old in zip(layers, olds[1:]):
+            heard = heard + weight(layer) * (old - heard)
         signal = signal.copy()
-        signal[:n] = old + weight * (signal[:n] - old)
-        self._switch_fade = (old_parameters, old_composer, done + n, total) if done + n < total else None
+        signal[:n] = heard + weight(layers[-1]) * (signal[:n] - heard)
+        for layer in layers: layer[2] = min(layer[3], layer[2] + n)
+        finished = [i for i, layer in enumerate(layers) if layer[2] >= layer[3]]
+        if finished: del layers[:finished[-1] + 1]  # A finished fade makes every older one inaudible.
         return signal
 
     def _render_block(self, count):
         """Render one playback block without waiting for spectrum workers."""
-        settings, mode = self.parameters
+        with self._state_lock:
+            snapshot = (self._parameters, self._composer)
+        parameters, composer = snapshot
+        settings, mode = parameters
         times = (self.frames + np.arange(count)) / settings.sample_rate
-        composer = self.composer
+        eligible = (not self.live and not self.cycle and not self.preview and
+                    settings.switch_sweep_ms > 0 and self.running)
+        self._block_parameters = parameters
+        if not eligible:
+            self._switch_fades = []
+        elif self._rendered is not None:
+            old_parameters, old_composer = self._rendered
+            changed = False
+            if composer is not None and old_composer is not None:
+                # Frozen project identity skips the score scan on unchanged blocks.
+                changed = (composer[0] is not old_composer[0] and
+                           switch_sweep.project_signature(composer[0]) !=
+                           switch_sweep.project_signature(old_composer[0]))
+            elif composer is None and old_composer is None:
+                changed = ((settings.shapes is not old_parameters[0].shapes or settings.scene_stack is not old_parameters[0].scene_stack) and
+                           switch_sweep.signature(settings.shapes, settings.scene_stack) !=
+                           switch_sweep.signature(old_parameters[0].shapes, old_parameters[0].scene_stack))
+            if changed:
+                total = round(settings.switch_sweep_ms / 1000 * settings.sample_rate)
+                if total > 0:
+                    # Warm when it is cheap enough for the audio thread; a very large chain (long
+                    # delays at high rates) renders its old state cold, as before HF2.
+                    old_chain = self._chain_state().copy(limit=WARM_CHAIN_BYTES) if composer is not None else None
+                    if len(self._switch_fades) >= MAX_SWITCH_FADES: del self._switch_fades[0]
+                    self._switch_fades.append([old_parameters, old_composer, 0, total, old_chain])
         click_positions = None
         if self.preview and not self.live:
             signal = self._preview_block(count, settings.sample_rate)
         elif composer is not None and not self.live:
             signal, elapsed, positions = self._song_block(times, settings, composer, meter=True,
                                                           chain_state=self._chain_state())
-            signal = self._switch_crossfade(signal, times)
+            signal = self._switch_crossfade(signal, times, settings)
             project = composer[0]
             click_positions = np.where(elapsed < 0, elapsed, positions)
         elif self.cycle and not self.live:
@@ -650,7 +718,7 @@ class AudioPreview:
             else:
                 drawing, music, mixed = render(times, settings)
             signal = select_signal(drawing, music, mixed, settings, mode, clip_output=False).astype('float32')
-            if not self.live: signal = self._switch_crossfade(signal, times)
+            if not self.live: signal = self._switch_crossfade(signal, times, settings)
         self.clipped_samples += int(np.count_nonzero(abs(signal) > 1))
         if len(signal): self.output_peak = max(self.output_peak, float(np.abs(signal).max()))  # Before the limit.
         signal = np.clip(signal, -1, 1)
@@ -670,10 +738,15 @@ class AudioPreview:
                                    settings.sample_rate, self.metronome_level)
             if not self.metronome: clicks[elapsed >= 0] = 0
             signal = np.clip(signal + clicks, -1, 1).astype('float32')
+        self._rendered = snapshot
+        if not (self.preview or self.cycle) and self._uses_hide(settings, composer):
+            from phosphor.engine.plan_lookahead import Note
+            self.lookahead.note(Note(parameters, composer, settings.sample_rate,
+                                     self.count_in_seconds, self.frames + count))
         return signal
 
     def _publish_block(self, signal, submitted_at, underflow):
-        settings, mode = self.parameters
+        settings, mode = self._block_parameters or self.parameters  # The state this block rendered.
         self.playback.publish(self.frames,signal,submitted_at,underflow)
         if self.live and self.midi.capture:
             self.midi.capture.write(self.frames, signal, settings, mode)
@@ -748,6 +821,7 @@ class AudioPreview:
             self._finish_stream(stream)
 
     def _finish_stream(self, stream):
+        self.lookahead.stop()
         self.midi.accepting = False
         try:
             self.midi.finish_record()
@@ -821,6 +895,8 @@ class AudioPreview:
         return peak
 
     def stop(self):
+        from phosphor.engine.signal_engine import plan_memo_clear
+        self.lookahead.stop()
         if self.cycle_running or self.preview_running:
             self._cycle_stop.set()
             if self.thread is not None: self.thread.join(timeout=1)
@@ -829,6 +905,7 @@ class AudioPreview:
             self.thread.join(timeout=2)
         if self.running:
             raise RuntimeError('Audio device is still stopping; try again shortly.')
+        plan_memo_clear()
         self.preview = False
         self._preview_samples = None
         self.cycle = False

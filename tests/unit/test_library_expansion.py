@@ -31,6 +31,21 @@ class LibraryObjectsTests(unittest.TestCase):
         self.assertGreaterEqual(tuple(int(part) for part in VERSION.split('-')[0].split('.')), (0, 93, 0))
         self.assertGreaterEqual(SCENE_VERSION, 25)
 
+    def test_torus_route_spreads_its_ring_changes(self):
+        # HF3 (v093-04): a generic Euler circuit put 20 of the 50 ring/spoke changes on one
+        # spoke, and at A2 the cut corners there drew a jagged kink.
+        verts, edges = geometry('Torus')
+        route = route_for('Torus')
+        steps = [tuple(sorted(map(int, pair))) for pair in zip(route[:-1], route[1:])]
+        self.assertEqual(sorted(steps), sorted(tuple(sorted(edge)) for edge in edges))
+        self.assertEqual(route[0], route[-1])
+        minor = 10
+        kinds = ['ring' if a // minor != b // minor else 'spoke' for a, b in steps]
+        kinds.append(kinds[0])
+        changes = np.bincount([int(route[k+1]) // minor for k in range(len(steps)) if kinds[k] != kinds[k+1]],
+                              minlength=len(verts) // minor)
+        self.assertLessEqual(changes.max(), 4, changes)
+
     def test_all_new_solids_have_valid_normalized_geometry_and_closed_routes(self):
         new_names = (*EXTRA_SOLIDS, *EXTRA_2D, *EXTRA_CURVES)
         self.assertGreaterEqual(len(new_names), 19)
@@ -162,6 +177,23 @@ class LibraryTransformsTests(unittest.TestCase):
         g_pts, g_route, _, g_conn, _ = apply_topology_stack(verts, route, edges, (), (grid, scale_gx), 0.0)
         self.assertEqual(len(g_pts), len(verts) * 4)
         self.assertGreater(len(g_conn), 0)
+
+    def test_pointify_respects_points_after_topology(self):
+        scene_plan.cache_clear()
+        subdivide = new_transform(SUBDIVIDE).with_param('pieces', Param(4.))
+        pointify = new_transform(POINTIFY).with_param('points', Param(10.))
+        shape = Shape(transforms=(subdivide, pointify))
+        settings = Settings()
+        spans = scene_plan(0, 60., (shape,), settings.travel_mode, settings.travel_speed)[5]
+        self.assertTrue(spans)
+        self.assertTrue(all(count == 10 for _, _, count, _ in spans))
+
+        pointify = new_transform(POINTIFY).with_param('points', Param(3.))
+        shape = Shape(transforms=(pointify,))
+        spans = scene_plan(0, 60., (shape,), settings.travel_mode, settings.travel_speed)[5]
+        vertices, _ = geometry('Cube')
+        self.assertTrue(spans)
+        self.assertTrue(all(count >= len(vertices) for _, _, count, _ in spans))
 
     def test_pointify_phase_and_render_staircase(self):
         ph = np.linspace(0., 0.999, 100)

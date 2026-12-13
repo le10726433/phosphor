@@ -16,6 +16,7 @@ under its own license. Versions are those pinned for the release builds.
 | python-soundfile | Reading audio clips; WAV and FLAC export | BSD-3-Clause | https://github.com/bastibe/python-soundfile |
 | libsndfile (bundled by soundfile, with its codecs) | Audio file decoding and encoding | LGPL-2.1-or-later (codecs: BSD-style and LGPL) | https://libsndfile.github.io/libsndfile/ |
 | FFmpeg libraries (shipped with Qt Multimedia) | Video file input | LGPL-2.1-or-later | https://ffmpeg.org |
+| OpenCV (opencv-python-headless 4.11, with the libraries its wheel bundles) | The Video Tracer's brush, tracking and tracing (builds after 0.93.2) | Apache-2.0; bundled libraries under their own licenses, including FFmpeg under LGPL-2.1-or-later (the wheel's `LICENSE-3RD-PARTY.txt`) | https://opencv.org, https://github.com/opencv/opencv-python |
 | python-sounddevice | Audio output | MIT | https://github.com/spatialaudio/python-sounddevice |
 | PortAudio | Audio output (bundled by sounddevice) | MIT | https://www.portaudio.com |
 | Mido | MIDI files and messages | MIT | https://github.com/mido/mido |
@@ -27,7 +28,11 @@ under its own license. Versions are those pinned for the release builds.
 | Poly Haven textures and HDRI (oak_veneer_01, plastered_wall_02, studio_small_08, and maps derived from them) | 3D Lab Bench materials and lighting | CC0 1.0 ([assets/textures/desk3d/LICENSE.txt](phosphor/assets/textures/desk3d/LICENSE.txt)) | https://polyhaven.com |
 
 Optional, not shipped in the apps: wgpu-py and rendercanvas (BSD-2-Clause), for the 3D Lab
-Bench's live path tracer when run from source.
+Bench's live path tracer when run from source; ONNX Runtime (MIT), for the Video Tracer's
+AI pack when run from source. The AI pack's model files are Meta's SAM 2.1-tiny (Apache-2.0,
+[phosphor/assets/ai/sam2-license.txt](phosphor/assets/ai/sam2-license.txt)), exported to ONNX
+and downloaded only after you accept their licence; they are not in this repository or in
+the apps.
 
 Build-only tools, not shipped in the apps: PyInstaller and its hooks (GPL-2.0-or-later
 with exception), Pillow (MIT-CMU) for the icons, altgraph and macholib (MIT).
@@ -45,10 +50,11 @@ https://www.gnu.org/licenses/lgpl-3.0.html.
 ## libsndfile and FFmpeg (LGPL-2.1-or-later)
 
 libsndfile and the FFmpeg libraries are dynamically linked and shipped as separate
-libraries, from the unmodified PyPI wheels of soundfile and PySide6. You may replace them
-with your own builds. Video export calls an `ffmpeg` program you install yourself; it is not
-shipped with phosphor.
+libraries, from the unmodified PyPI wheels of soundfile, PySide6 and opencv-python-headless.
+You may replace them with your own builds. Video export and video tracing call an `ffmpeg`
+program you install yourself; it is not shipped with phosphor.
 
 ## Music
 
-phosphor bundles no music. MIDI files are read from the user's own disk.
+phosphor bundles no third-party music. Its example projects use a few notes written for
+them (`tools/make_examples.py`). MIDI files are read from the user's own disk.

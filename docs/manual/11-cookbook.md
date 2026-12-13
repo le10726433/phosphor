@@ -6,7 +6,7 @@ These recipes combine scenes, notes, expressions and automation into musical vis
 
 For Composer recipes, select **Composer**, select a clip, and add an object through **Scene › Objects › Add object**. Draw a sustained note in the **♪** note roll across the part you want to hear; without a note, even a populated clip is silent. Use **Length** to give the clip enough bars. Four bars are 16 beats. Set **Mix › Listening mode** to **Fully shaped audio** to hear the drawing.
 
-For an expression, right-click its field, choose **Time varying…**, type the expression and press Enter. For a lane, set the stated base value first, right-click **Automate**, then edit its nodes in the **◆** transform roll. A node's **Linear to next** or **Hold to next** menu controls the following segment. The listed beat numbers are relative to the clip start, not song position. Hold **Command / Ctrl** to override reference-line snapping when needed.
+For an expression, right-click its field, choose **Time varying…**, type the expression and press Enter. For a lane, set the stated base value first, right-click **Automate**, then edit its nodes in the **◆** transform roll. A node's **Linear to next** or **Hold to next** menu controls the following segment. The listed beat numbers are relative to the clip start, not song position. Hold **Command / Ctrl** for a fine drag without reference-line snapping when needed.
 
 All lane values below are gains in −1…1: they multiply the field's base value or expression. A missing lane has gain 1; a lane holds its first gain before its first node and its last gain after its last node. There are at most 256 nodes per lane, two at any one beat, and beats must lie in 0…100,000. The shortened spec keys identify a field on the recipe's selected object; transform indices start at zero. Actual engine lane addresses also include the object index, as described by `lane_access.py`. See [Composer](08-composer.md), [Parametric equations](06-parametric-equations.md) and [Transforms](07-transforms.md).
 
@@ -15,7 +15,7 @@ All lane values below are gains in −1…1: they multiply the field's base valu
 
 ## 11.2 A cube that turns once per beat
 
-1. Add **Cube** and open **Scene › Transform**.
+1. Add **Cube** and open **Scene › Object transform**.
 2. Choose **Add › Rotate**. Set **Z (°)** to the expression `360*p`.
 3. Play the clip and change **Tempo**: the cube still completes one revolution per beat. Rotate expressions can exceed the static ±180° slider range.
 <!-- example: {"id":"cook-beat-turn","kind":"transform","object":"Cube","steps":[{"transform":"Rotate","fields":{"z":"360*p"}}]} -->

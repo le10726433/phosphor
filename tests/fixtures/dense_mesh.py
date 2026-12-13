@@ -5,7 +5,13 @@ The defaults resemble a dense game-character OBJ after feature-edge reduction: a
 odd-degree vertices, which is what makes route planning (model_object.model_route) slow.
 Drafted by the local Gemma 4 12B; jitter and relief tuned by Claude.
 """
+from dataclasses import replace
+from functools import lru_cache
+
 import numpy as np
+
+from phosphor.engine.model_animation import ModelAnimation
+from phosphor.engine.model_object import Model, model_from_obj
 
 
 def dense_mesh_obj(rings: int = 50, segments: int = 50, facets: int = 7,
@@ -51,6 +57,35 @@ def dense_mesh_obj(rings: int = 50, segments: int = 50, facets: int = 7,
             lines.append(f"f {a+1} {b+1} {c+1}")
             lines.append(f"f {a+1} {c+1} {d+1}")
     return "\n".join(lines) + "\n"
+
+
+@lru_cache(maxsize=4)
+def animated_dense_model(rings=50, segments=50, frames=61, fps=30.):
+    """Dense torus with synchronized, deterministic breathing and twisting surfaces."""
+    if not isinstance(frames, int) or frames < 2:
+        raise ValueError('frames must be an integer >= 2')
+    model = model_from_obj(dense_mesh_obj(rings, segments), 'Dense animated')[0]
+    phase = np.sin(2 * np.pi * np.arange(frames) / (frames - 1))
+
+    def animate(rest):
+        rest = np.asarray(rest, dtype=float)
+        angle = np.deg2rad(20 * phase[:, None] * rest[None, :, 2])
+        scale = 1 + .06 * phase[:, None]
+        x, y = rest[:, 0], rest[:, 1]
+        return np.stack((scale * (x * np.cos(angle) - y * np.sin(angle)),
+                         scale * (x * np.sin(angle) + y * np.cos(angle)),
+                         np.broadcast_to(rest[:, 2], angle.shape)), axis=-1)
+
+    wire_frames = animate(model.vertices)
+    occ_frames = animate(model.occluder_points)
+    radius = np.linalg.norm(wire_frames, axis=2).max()
+    clip = replace(ModelAnimation.from_frames(wire_frames / radius, fps, (frames - 1) / fps,
+                                             occluder_frames=occ_frames / radius), name='Dense animated')
+    points, faces = Model.encode_occluder(clip.occluder.frames[0], model.occluder_faces)
+    result = replace(model, vertices=tuple(tuple(float(x) for x in p) for p in clip.frames[0]),
+                     occluder_vertices=points, occluder_triangles=faces, animation=clip)
+    result.validate()
+    return result
 
 
 def write_dense_mesh(path, **kwargs) -> int:

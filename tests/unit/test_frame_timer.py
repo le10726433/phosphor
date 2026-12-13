@@ -13,14 +13,24 @@ class FakeTimer:
     def start(self, ms): self.starts.append(ms)
 
 
-def window(now, rate='60 Hz'):
-    """The attributes paced_frame, schedule_frame and defer_for_audio read, without a Qt window."""
+class FakeView:
+    def __init__(self, hz): self.hz, self.updates = hz, 0
+    def screen(self): return SimpleNamespace(refreshRate=lambda: self.hz)
+    def update(self): self.updates += 1
+
+
+def window(now, rate='60 Hz', hz=60.):
+    """The attributes paced_frame, schedule_frame, swapped and defer_for_audio read, without a Qt window."""
     w = SimpleNamespace(preferences=dict(display_rate=rate), timer=FakeTimer(), frame_timer=FakeTimer(False),
                         views_released=False, next_frame_time=None, frames=[], deferred_frames=0, frame_fresh=False,
-                        last_display_time=now, audio=SimpleNamespace(buffered_seconds=lambda: None, output_latency=.1))
-    w.display_frame = lambda: w.frames.append(clock.now)
+                        last_display_time=now, audio=SimpleNamespace(buffered_seconds=lambda: None, output_latency=.1),
+                        host=SimpleNamespace(view=FakeView(hz)), swap_times=[], content_swap_times=[],
+                        ready_file=None, display_pending=False, swaps_since_frame=0)
+    w.display_frame = lambda: (w.frames.append(clock.now), setattr(w, 'swaps_since_frame', 0))
     w.schedule_frame = lambda: qt_app.Window.schedule_frame(w)
     w.defer_for_audio = lambda at: qt_app.Window.defer_for_audio(w, at)
+    w.swap_divider = lambda: qt_app.Window.swap_divider(w)
+    w.sender = lambda: w.host.view
     return w
 
 
@@ -78,6 +88,50 @@ class FrameTimerTests(unittest.TestCase):
             w.next_frame_time = 9.
             qt_app.Window.paced_frame(w)
             self.assertEqual((w.frames, w.next_frame_time, w.frame_timer.starts), ([], None, []))
+
+
+class VsyncLockedTests(unittest.TestCase):
+    """HF3 (v093-01): '60 Hz' on a 120 Hz screen draws on every second swap, not on a timer."""
+
+    def setUp(self):
+        clock.now = 10.
+        patcher = patch('phosphor.editor.qt_app.time.perf_counter', clock)
+        patcher.start(); self.addCleanup(patcher.stop)
+        queued = patch('phosphor.editor.qt_app.QTimer.singleShot', lambda ms, slot: slot())
+        queued.start(); self.addCleanup(queued.stop)
+
+    def test_divider_follows_the_screen(self):
+        for rate, hz, expected in (('Match monitor', 120., 1), ('Match monitor', 60., 1), ('60 Hz', 60., None),
+                                   ('60 Hz', 120., 2), ('60 Hz', 119.88, 2), ('60 Hz', 180., 3), ('60 Hz', 240., 4),
+                                   ('60 Hz', 144., None), ('60 Hz', 100., None), ('60 Hz', 75., None)):
+            self.assertEqual(qt_app.Window.swap_divider(window(clock.now, rate, hz)), expected, (rate, hz))
+
+    def run_swaps(self, w, count):
+        for k in range(count):
+            clock.now = 10 + k/120
+            w.queued_display_frame = lambda: qt_app.Window.queued_display_frame(w)
+            qt_app.Window.swapped(w)
+
+    def test_120_hz_screen_draws_every_second_swap(self):
+        w = window(clock.now, '60 Hz', 120.)
+        self.run_swaps(w, 12)
+        self.assertEqual(w.frames, [10 + k/120 for k in range(1, 12, 2)])
+        self.assertEqual(w.host.view.updates, 6)  # The swap in between is asked for, never drawn.
+        qt_app.Window.paced_frame(w)  # The timer stands down while swaps drive the display.
+        self.assertEqual((len(w.frames), w.frame_timer.starts, w.next_frame_time), (6, [], None))
+
+    def test_match_monitor_draws_every_swap_and_a_60_hz_screen_keeps_the_timer(self):
+        w = window(clock.now, 'Match monitor', 120.)
+        self.run_swaps(w, 6)
+        self.assertEqual(len(w.frames), 6)
+        w = window(clock.now, '60 Hz', 60.)
+        self.run_swaps(w, 6)
+        self.assertEqual((w.frames, w.host.view.updates), ([], 0))
+
+    def test_a_stopped_clock_ignores_swaps(self):
+        w = window(clock.now, '60 Hz', 120.); w.timer.active = False
+        self.run_swaps(w, 6)
+        self.assertEqual((w.frames, w.swaps_since_frame), ([], 0))
 
 
 class DisplayPacingTests(unittest.TestCase):

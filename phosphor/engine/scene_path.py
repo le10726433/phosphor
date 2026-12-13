@@ -47,7 +47,26 @@ def connector_segments(route, connectors):
     return known[found] == steps
 
 
-def assemble(parts, order, routes, with_index=False):
+def assemble(parts, order, routes, with_index=False, with_hidden=False, with_weights=False):
+    hidden = None
+    weights = None
+    if any(len(p) == 6 and p[5] is not None for p in parts):
+        from phosphor.engine.occlusion import expand_route, expand_weighted, WeightedSplits
+        routes = list(routes)
+        flags = {}
+        weighted = with_weights and any(len(p) == 6 and isinstance(p[5], WeightedSplits) for p in parts)
+        shares = {} if weighted else None
+        for i in order:
+            part = parts[i]
+            if len(part) == 6 and part[5] is not None:
+                base = len(part[0]) - len(part[5].fractions)
+                if weighted and isinstance(part[5], WeightedSplits):
+                    routes[i], flags[i], shares[i] = expand_weighted(routes[i], part[5], base)
+                else: routes[i], flags[i] = expand_route(routes[i], part[5], base)
+            else: flags[i] = np.zeros(len(routes[i])-1, dtype=bool)
+            if weighted and i not in shares: shares[i] = np.ones(len(routes[i])-1)
+        hidden = np.concatenate([np.r_[flags[i], False] for i in order])
+        if weighted: weights = np.concatenate([np.r_[shares[i], 1.] for i in order])
     local = np.concatenate([parts[i][0][routes[i]] for i in order])
     centers = np.concatenate([np.tile(parts[i][1], (len(routes[i]), 1)) for i in order])
     owners = np.concatenate([np.full(len(routes[i]), i) for i in order])
@@ -60,10 +79,14 @@ def assemble(parts, order, routes, with_index=False):
                             else np.zeros(len(routes[i]), dtype=bool) for i in order])
     travel = (owners[:-1] != owners[1:]) | joins
     if not with_index:
-        return local, centers, travel
+        result = (local, centers, travel)
+        if with_weights: return (*result, hidden, weights)
+        return (*result, hidden) if with_hidden else result
     # Which part and which of its vertices each path point is.
     vertices = np.concatenate([routes[i] for i in order])
-    return local, centers, travel, owners, np.concatenate((vertices, vertices[:1]))
+    result = (local, centers, travel, owners, np.concatenate((vertices, vertices[:1])))
+    if with_weights: return (*result, hidden, weights)
+    return (*result, hidden) if with_hidden else result
 
 
 def travel_length(plan):
@@ -71,14 +94,15 @@ def travel_length(plan):
     return float(np.linalg.norm(np.diff(local + centers, axis=0), axis=1)[travel].sum())
 
 
-def plan_scene(parts, mode, with_index=False):
+def plan_scene(parts, mode, with_index=False, with_hidden=False, with_weights=False):
     """Parts: (local vertices, center, closed route, graph edges[, connector edges]).
 
     with_index adds, for every path point, its part and that part's vertex index.
+    with_hidden appends hidden-step flags (None without occlusion splits).
     """
     order = list(range(len(parts)))
     routes = [part[2] for part in parts]
-    baseline = assemble(parts, order, routes, with_index)
+    baseline = assemble(parts, order, routes, with_index, with_hidden, with_weights)
     if len(parts) < 2 or mode in ('No changes', 'Faster travel'):
         return baseline
     points = [part[0] + part[1] for part in parts]
@@ -98,7 +122,7 @@ def plan_scene(parts, mode, with_index=False):
             order.append(index)
             remaining.remove(index)
             current = points[index][vertex]
-        candidate = assemble(parts, order, routes, with_index)
+        candidate = assemble(parts, order, routes, with_index, with_hidden, with_weights)
         # A greedy cycle can have a bad return leg; keep the baseline if worse.
         return candidate if travel_length(candidate) <= travel_length(baseline) else baseline
     if mode == 'Retrace existing edges':
@@ -113,5 +137,5 @@ def plan_scene(parts, mode, with_index=False):
             route = rotate_route(part[2], entries[index])
             retrace = edge_path(part[0], part[3], entries[index], exits[index])
             routes[index] = np.concatenate((route, retrace[1:]))
-        return assemble(parts, order, routes, with_index)
+        return assemble(parts, order, routes, with_index, with_hidden, with_weights)
     raise ValueError('Unknown travel mode.')

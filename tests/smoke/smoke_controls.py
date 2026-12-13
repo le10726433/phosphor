@@ -92,6 +92,16 @@ with patch.object(q, 'write_workspace', lambda *args: None):
             if not widget.isVisible(): continue
             first = widget.tabBar().tabRect(0).translated(widget.tabBar().pos())
             assert first.left() <= 1, (widget.objectName(), first, widget.tabBar().pos())
+        # 2b. Scroll & trackpad shows its '&', and its wrapped captions keep the lines they need when narrow (HF5).
+        from phosphor.editor.panel_widgets import WrappedCaption
+        assert controls.tabs.tabText(1).replace('&&', '&') == 'Scroll & trackpad'
+        controls.tabs.setCurrentIndex(1); dialog.resize(420, dialog.height()); QTest.qWait(100)
+        captions = [c for c in controls.findChildren(WrappedCaption) if c.isVisible()]
+        assert len(captions) == 2 and all(c.minimumHeight() == c.heightForWidth(c.width()) <= c.height()
+                                          for c in captions), [(c.width(), c.height(), c.minimumHeight()) for c in captions]
+        assert any(c.heightForWidth(c.width()) > 2 * c.fontMetrics().lineSpacing() for c in captions), 'not narrow enough'
+        hint = w.findChild(q.QWidget, 'browser_hint')
+        assert isinstance(hint, WrappedCaption)
 
         # 3. Keyboard shortcuts: rebind Trace only, use it, a conflict prompt, reset, export/import, damaged file.
         path = folder / 'shortcuts.json'; w.init_shortcuts(path)
@@ -156,7 +166,7 @@ with patch.object(q, 'write_workspace', lambda *args: None):
         # 4. Wheel, trackpad and pinch on the roll (note roll, Scenes track) and the Builder canvas.
         view = w.composer_panel.timeline; view.scroll, view.scale, view.top_pitch = 4., 40., 68
         w.apply_preferences(dict(w.preferences, wheel_sensitivity=1., trackpad_sensitivity=1.))
-        cell = QPoint(cv.GUTTER + 200, view.roll_top + 60)
+        cell = QPoint(view.gutter + 200, view.roll_top + 60)
         wheel(view, cell, angle=QPoint(0, 120)); assert view.top_pitch == 70  # One notch: two rows, as before.
         w.apply_preferences(dict(w.preferences, wheel_sensitivity=.5))
         wheel(view, cell, angle=QPoint(0, 120)); assert view.top_pitch == 71  # Half sensitivity: one row per notch.
@@ -173,7 +183,7 @@ with patch.object(q, 'write_workspace', lambda *args: None):
         wheel(view, cell, pixel=QPoint(0, -40), phase=Qt.ScrollPhase.ScrollUpdate, modifiers=Qt.KeyboardModifier.ShiftModifier)
         assert view.top_pitch == top and abs(view.scroll - (scroll + 40 / view.scale)) < 1e-9
         # Over the Scenes track the fingers move time the same way.
-        track = QPoint(cv.GUTTER + 200, cv.RULER + 4); scroll = view.scroll
+        track = QPoint(view.gutter + 200, cv.RULER + 4); scroll = view.scroll
         wheel(view, track, pixel=QPoint(-40, 0), phase=Qt.ScrollPhase.ScrollUpdate); assert abs(view.scroll - (scroll + 1)) < 1e-9
         # Pinch zooms time around the pointer; Alt+pinch changes the row height.
         beat, scale = view.beats_at(cell.x()), view.scale

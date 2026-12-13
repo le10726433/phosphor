@@ -4,6 +4,7 @@ from phosphor.engine.signal_engine import (Settings, render, prepare_audio, shap
                            projected_solid, scale_components)
 from phosphor.engine.solids import SOLIDS, POLYGONS, geometry, route_for
 from phosphor.engine.signal_engine import Shape, validate
+from phosphor.engine.transforms import Param
 
 
 class SignalTests(unittest.TestCase):
@@ -166,11 +167,11 @@ class SignalTests(unittest.TestCase):
         settings = Settings(scale_type='Blues', scale_root=45, scale_end=57)
         self.assertAlmostEqual(source_duration(settings), len(scale_notes('Blues', 45, 57)) * .5)
         self.assertAlmostEqual(source_frequency(np.array([0.]), settings)[0], 110.)
-        tone = Settings(source='Single tone', tone_frequency=220., shapes=(Shape(),))
+        tone = Settings(drive='frequency', frequency=Param(220.), shapes=(Shape(),))
         times = np.arange(480) / 48000
         source = render(times, tone)[1]
         np.testing.assert_allclose(source[:, 0], np.sin(2 * np.pi * 220 * times), atol=1e-12)
-        with self.assertRaises(ValueError): validate(Settings(source='Single tone', tone_frequency=0.))
+        with self.assertRaises(ValueError): validate(Settings(drive='frequency', frequency=Param(0.)))
 
     def test_blend_endpoints_and_quarter_note_rhythm(self):
         times = np.arange(48000) / 48000

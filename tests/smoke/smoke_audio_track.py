@@ -139,7 +139,7 @@ with tempfile.TemporaryDirectory() as folder:
             assert len(w.project.audio_clips) == 2 and w.history.undo_label == 'Delete audio clip'
 
             # Gain lane: shown under the track; click adds a node, a drag moves it.
-            view.audio_gain_button.click(); app.processEvents()
+            menu = view.build_audio_lane_menu(); menu.actions()[0].trigger(); app.processEvents()
             assert view.roll_audio_gain_lane and w.preferences['roll_audio_gain_lane']
             assert view.roll_top == view.audio_top + AUDIO_TRACK + GAIN_LANE + ADD_TRACK_ROW
             lane = view.gain_lane_rect(); view.gain_strip.set_rect(lane)
@@ -150,10 +150,11 @@ with tempfile.TemporaryDirectory() as folder:
             assert len(points) == 3 and abs(points[1][1] - .5) < .02 and points[1][0] == .125, points
             gesture(point, QPoint(point.x(), round(view.gain_strip.y_of(.2))), label='Edit audio gain lane')
             assert abs(w.project.audio_clips[0].gain_points[1][1] - .2) < .02
-            view.build_gain_menu(0, 1).actions()[0].trigger(); w.commit_history()  # Delete node.
+            next(a for a in view.build_gain_menu(0, 1).actions() if a.text() == 'Delete node').trigger(); w.commit_history()
             assert len(w.project.audio_clips[0].gain_points) == 2
             assert not view.grab().isNull()
-            view.audio_gain_button.click(); assert not view.roll_audio_gain_lane
+            menu = view.build_audio_lane_menu(); assert menu.actions()[0].isChecked()
+            menu.actions()[0].trigger(); assert not view.roll_audio_gain_lane
 
             # Meter: the lamp latches above full scale; a click on it resets.
             assert view.set_meter(1.4) and view.meter_clipped
@@ -178,8 +179,9 @@ with tempfile.TemporaryDirectory() as folder:
             while w.history.can_redo: w.redo()
             assert w.project == final
 
-            # The transport row still fits on one line at 1800 px with the Audio track.
-            w.resize(1800, 1000); app.processEvents()
+            # The transport row still fits on one line at 1880 px with the Audio track (about 1840 since
+            # HF1 gave Classic's menu buttons room for their indicator).
+            w.resize(1880, 1000); app.processEvents()
             assert not panel.clip_row_wrapped, panel.width()
             assert not view.grab().isNull()
         finally:

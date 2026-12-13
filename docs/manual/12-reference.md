@@ -23,7 +23,8 @@ phosphor keeps them, a glossary, and troubleshooting. Composer's own gesture tab
 | Stop at song end (Composer) | End | End |
 | Zoom to song (Composer) | ⌘0 | Ctrl+0 |
 | Zoom to selection (Composer) | ⇧⌘0 | Ctrl+Shift+0 |
-| Show or hide Library | ⌘B | Ctrl+B |
+| Show or hide the Browser | ⌘B | Ctrl+B |
+| Show or hide Effects | ⇧⌘B | Ctrl+Shift+B |
 | Toggle Input panel | ⌘1 | Ctrl+1 |
 | Toggle Scene panel | ⌘2 | Ctrl+2 |
 | Toggle Mix panel | ⌘3 | Ctrl+3 |
@@ -31,6 +32,7 @@ phosphor keeps them, a glossary, and troubleshooting. Composer's own gesture tab
 | Toggle Signal output panel | ⌘5 | Ctrl+5 |
 | Switch Composer / Sandbox | ⌘\ | Ctrl+\ |
 | Quick Add (search and add objects, equations, transforms, recipes) | ⌘K | Ctrl+K |
+| Insert bars… (Composer) | ⇧⌘I | Ctrl+Shift+I |
 
 These are the default keys. Change them in **Preferences › Controls › Keyboard
 shortcuts** (search, change, reset one or all, export and import; saved on this computer,
@@ -50,9 +52,9 @@ modifier selected in Preferences › Controls.
 
 | Action | macOS | Windows |
 |---|---|---|
-| Select all notes | ⌘A | Ctrl+A |
+| Select all notes (in an automation lane: all its nodes) | ⌘A | Ctrl+A |
 | Transpose selected notes one semitone (scale degree with Snap to scale) | ↑ / ↓ | ↑ / ↓ |
-| Duplicate selected notes | ⌘D | Ctrl+D |
+| Duplicate selected notes (in an automation lane: the selected nodes) | ⌘D | Ctrl+D |
 | Split notes at playhead | ⌘E | Ctrl+E |
 | Join touching selected notes of the same pitch | ⌘J | Ctrl+J |
 | Extend selected notes to the next chord group | ⌘L | Ctrl+L |
@@ -90,22 +92,24 @@ sensitivities; labels name the physical keys.
 
 | Where | Gesture | Result |
 |---|---|---|
-| Monitor (Sandbox) | Drag an object's centre / the selected corner | Move / resize it |
+| Monitor (Sandbox) | Drag an object's centre / the selected top-left corner | Move / resize it |
 | Monitor | Hover the top-right corner | **Pop out** and **Full screen** buttons |
 | Any slider | Double-click | Reset to its default |
 | A transform, Path or equation-variable number | Right-click | **Static** / **Time varying…** (an expression), and in Composer **Automate** / **Remove automation** |
 | Position, Size, Output level, Original blend | Right-click | **Automate** / **Remove automation** (Composer) |
 | Objects row or Transform step | Right-click | **Automate On/Off** / **Remove On/Off automation** (Composer) |
 | Objects row | Right-click › **Replace** | Change the type of that object, or of every selected object, keeping place, transforms and automation ([4.14](04-objects-and-scenes.md#414-replace-an-objects-type)) |
+| Objects list | Right-click › **Rebake video traces…** | Bake the selected video traces, or all of them, again from their recipes ([4.15](04-objects-and-scenes.md#rebake-several-traces)) |
 | Clip on the Scenes track | Right-click | Clip menu, including **Mute clip** |
 | Clip on the Scenes track | Drag / Shift-click | Move or reorder (swap past a neighbour's middle) / add to the block a drag moves |
 | INSPECT CYCLE panel | Esc or **✕ Close inspector** | Turn the inspector off and return to the previous panel |
 | Velocity lane | Right-click › **Collapse velocity lane** / **Expand velocity lane** | A thin strip / full height (saved) |
+| Transform block or audio lane | Right-click its name › **Collapse lane** / **Expand lane**, or click the strip | A thin strip / full height (this session) |
 | Composer edge (the faint line above the timeline) | Drag | Resize the timeline |
 | Side panel edge (the line beside the panel) | Drag / double-click | Resize the panel (280–900 px, kept on this computer) / restore the default width |
 | Timeline (trackpad) | Two-finger drag / pinch / Option + pinch (Alt on Windows) | Move time and pitch with the fingers / zoom time around the pointer / row or block height |
 | Timeline | Shift + wheel / Control + wheel (Ctrl on Windows) | Move in time / zoom time |
-| Note or transform roll | Command + wheel (Alt on Windows) | Row or block height |
+| Note or transform roll, audio or velocity lane | Command + wheel (Alt on Windows) | Row, block or lane height |
 | Shape builder canvas | Wheel or pinch / middle-drag or two-finger drag | Zoom / pan |
 
 The builder's tools and gestures are in [The shape builder](05-shape-builder.md); the
@@ -123,7 +127,7 @@ timeline's are in [Composer](08-composer.md#812-reference-mouse-wheel-and-keys).
 | `x[n-k]`, `y[n-k]`, `z[n-k]` | Earlier sequence point; literal integer k from 1 through Order | Recurrence equations only |
 | `n`, `N` | Current step index and total Steps, including initial rows | Recurrence equations only |
 | user variables | Equation variables | That object's x, y and z equations |
-| object variables | **Scene › Transform › Variables**: the object's own numbers, evaluated once per pose frame | That object's transform fields (Map's formulas included) and Path Start/Trace |
+| object variables | **Scene › Object transform › Variables**: the object's own numbers, evaluated once per pose frame | That object's transform fields (Map's formulas included) and Path Start/Trace |
 | `pi`, `tau`, `e` | Constants (`tau` = 2π) | Everywhere |
 
 Functions and operators: see [Parametric equations](06-parametric-equations.md). Angles in
@@ -152,6 +156,7 @@ a warning with the step index.
 | Shape builder drawing | 16,384 nodes, 32,768 segments, 65,536 points |
 | SVG import | 16 MB, 500,000 source points |
 | 3D model import (OBJ, STL, glTF, GLB) | 512 MB, 2,000,000 faces (including glTF line segments); over 10,000 triangles the import dialog suggests simplifying |
+| Model surfaces (Hidden lines) | 10,000 triangles; a larger model keeps its edges and gets a simplified surface for hiding; an animated model's surfaces share the 16 MB limit of each embedded animation |
 | Time-view window | 0.1–2000 ms |
 | Monitor signal gain | 0–32× (display only) |
 | Output | samples beyond ±1 are clipped; **Mix › Output level** scales the drawing |
@@ -161,8 +166,8 @@ a warning with the step index.
 
 | File | What it holds |
 |---|---|
-| `*.scene.json` | A Sandbox scene: objects, transforms, equations, imported drawings and models (including baked animation), source settings, mix. Scene version 25; versions 11–25 open. Settings an object's type does not use (after **Replace**) are saved as its parked settings; an object's own variables are saved with it. |
-| `*.project.json` | A Composer project: tempo, loop, notes, every clip with its whole scene, automation and optional colour, and the audio tracks (name, gain, pan, phase and its mode, their pan and phase lanes, effects and effect lanes, mute, collapse) with their audio clips, which link to their files. Project version 12; versions 1–12 open (before 10, the audio clips open on one track, **Audio 1**; before 11, tracks have no pan or phase; before 12, no effects). |
+| `*.scene.json` | A Sandbox scene: objects, transforms, equations, imported drawings and models (including baked animation), video traces (their recipe, brush keyframe masks and first frame; the bake is in `<name> traces`), source settings, mix, the scene's beam lanes, and each object's **Hidden lines** choice with the surfaces of imported models. Scene version 36; versions 11–36 open (models saved before 36 have no surfaces). Settings an object's type does not use (after **Replace**) are saved as its parked settings; an object's own variables are saved with it. |
+| `*.project.json` | A Composer project: tempo, loop, notes, every clip with its whole scene, automation and optional colour, and the audio tracks (name, gain, pan, phase and its mode, their pan and phase lanes, effects and effect lanes, mute, collapse) with their audio clips, which link to their files. Project version 13; versions 1–13 open (before 10, the audio clips open on one track, **Audio 1**; before 11, tracks have no pan or phase; before 12, no effects; before 13, no beam lanes and no curves on the audio lanes). |
 | `*.shape.json` | A reusable shape-builder drawing (**Save shape…** / **Load shape…**). |
 | `*.wav` | Exports: stereo, left = X, right = Y. |
 | `*.mid` | MIDI files to play (MIDI file source), import into Composer notes, export from notes, and Live MIDI recordings. |
@@ -208,10 +213,11 @@ device choices are not saved: phosphor always starts on **Generated scene / MIDI
 | **Travel** | The beam's path between objects or strokes. It is visible: phosphor has no blanking channel. |
 | **Cycle** | One complete trace of the scene. With a note playing, the scene is traced once per cycle of the note's frequency. |
 | **Path window** | **Start** and **Trace**: which part of an object's route is drawn. |
+| **Hidden lines** | **Hide**: the parts of an object's lines behind its own surfaces take no time; the beam jumps across them. |
 | **Pose frame** | One update of the transforms (**Mix › Rotation updates (Hz)** times a second). |
 | **Transform stack** | The ordered list of transforms applied to one object. |
 | **Object variable** | A number of one object (**Transform › Variables**) that its transform steps and path window read by name. |
-| **Source** | What supplies the pitch: Scale, MIDI file, Single tone or Live MIDI (Sandbox); the note roll (Composer). |
+| **Source** | What supplies the pitch: Scale, MIDI file, Frequency or Live MIDI (Sandbox); the note roll, or the clip's Frequency when its **Drive** is Frequency (Composer). |
 | **Clip** | A scene placed on Composer's timeline. |
 | **Lane** | An automation line for one number of a clip; its **gain** multiplies the number. |
 | **Parked** | Kept aside by **Replace**: settings and variable lanes of a type the object is not now. They come back when it is that type again. |
@@ -226,7 +232,7 @@ device choices are not saved: phosphor always starts on **Generated scene / MIDI
 |---|---|
 | No sound | Press **Play**. In the Sandbox, check **Input › Monitor input** is **Generated scene / MIDI** and the scene has an object. In Composer, a note must be sounding under a clip that has an object. Check **Mix › Output level** and **Listening mode**. See **About › Audio troubleshooting** for device problems. |
 | The picture is empty or tiny | Add an object (new scenes are empty). Check **Size**, **Path › Trace** (0 hides an object), **Mix › Output level**, and **Appearance › Monitor › Signal gain**. |
-| Clicks, dropouts, "Underruns" rising | Close other audio-heavy programs; very dense imports and many objects cost more per sample. **About › Audio troubleshooting** lists device settings. |
+| Clicks, dropouts, "Underruns" rising | Close other audio-heavy programs; very dense imports and many objects cost more per sample. **View › Performance HUD** shows whether the audio block or the display is the bottleneck (§2.1). **About › Audio troubleshooting** lists device settings. |
 | The trace is a blur | Lower the decay (**Appearance › Phosphor/Decay**), or slow the Spin. |
 | A field shows an error | The expression uses a name or function that is not allowed, or has a syntax error; the message says which. |
 | An automated number does not move in the Sandbox | Expected: the Sandbox has no timeline; it uses the first node's gain. |

@@ -70,6 +70,40 @@ def move_node(points, index, beat, gain, length):
     return _lane(_preserve_bends(points, result))
 
 
+def move_nodes(points, indices, delta_beat, delta_gain, length):
+    """Move a group by one offset, clamped once so its spacing and shape hold."""
+    indices = sorted(set(indices))
+    if not indices: return points
+    for index in indices: _index(points, index)
+    if len(indices) == 1:
+        index = indices[0]
+        return move_node(points, index, points[index][0] + delta_beat, points[index][1] + delta_gain, length)
+    picked = set(indices)
+    lower, upper, paired = -float('inf'), float('inf'), False
+    for index in indices:
+        before = index - 1
+        while before >= 0 and before in picked: before -= 1
+        after = index + 1
+        while after < len(points) and after in picked: after += 1
+        low = points[before][0] + 1e-3 if before >= 0 else 0.
+        high = min(length, MAX_BEATS)
+        if after < len(points): high = min(high, points[after][0] - 1e-3)
+        if ((before >= 0 and points[before][0] == points[index][0])
+                or (after < len(points) and points[after][0] == points[index][0])): paired = True
+        lower = max(lower, low - points[index][0]); upper = min(upper, high - points[index][0])
+    delta_beat = 0. if paired or lower > upper else max(lower, min(delta_beat, upper))
+    gain_low = max(GAIN_RANGE[0] - points[index][1] for index in indices)
+    gain_high = min(GAIN_RANGE[1] - points[index][1] for index in indices)
+    delta_gain = max(gain_low, min(delta_gain, gain_high)) if gain_low <= gain_high else 0.
+    result = list(points)
+    for index in indices:
+        result[index] = (points[index][0] + delta_beat, _gain(points[index][1] + delta_gain), *points[index][2:])
+    if any(a[0] > b[0] for a, b in zip(result, result[1:])): return points
+    if any(result[i][0] == result[i+2][0] for i in range(len(result) - 2)): return points
+    if result == list(points): return points
+    return _lane(_preserve_bends(points, result))
+
+
 def set_gains(points, indices, gain):
     """Set node gains without changing beats, preserving bounded curve bends."""
     validate_points(points, 'Automation lane')
@@ -191,4 +225,14 @@ def straighten(points, index):
     _index(points, index)
     result = list(points)
     result[index] = (*points[index][:2], 'linear')
+    return _lane(result)
+
+
+def set_handle(points, index, which, gain):
+    _index(points, index, segment=True)
+    if which not in (1, 2) or points[index][2] != 'curve':
+        raise ValueError('Expected a curve segment and handle 1 or 2.')
+    result = list(points)
+    point = list(points[index]); point[which + 2] = _gain(gain)
+    result[index] = tuple(point)
     return _lane(result)

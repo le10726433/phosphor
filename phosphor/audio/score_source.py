@@ -1,4 +1,4 @@
-"""Generated sources: a scale, a single tone, or the melody of a MIDI file.
+"""Notes sources: a scale or the melody of a MIDI file.
 
 One phase drives the beam around the scene, so a chord would distort the figure:
 the app plays a MIDI file's top melodic line. No music is bundled with phosphor: the
@@ -12,7 +12,7 @@ from phosphor.storage.app_paths import ASSETS_DIR
 SCALE_NAME = 'Scale'
 MIDI_FILE_SOURCE = 'MIDI file'
 TONE_SOURCE = 'Single tone'
-SOURCES = (SCALE_NAME, MIDI_FILE_SOURCE, TONE_SOURCE)
+SOURCES = (SCALE_NAME, MIDI_FILE_SOURCE)
 SCORE_FOLDER = ASSETS_DIR/'scores'
 # Semitones above the root within one octave.
 SCALE_TYPES = {

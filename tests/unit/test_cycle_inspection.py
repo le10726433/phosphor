@@ -21,7 +21,7 @@ CLOCK = (.5, 0.)  # Baked: 120 BPM, t = 0 at the clip start.
 
 
 def tone(*shapes, **values):
-    return Settings(source='Single tone', shapes=tuple(shapes), **values)
+    return Settings(drive='frequency', shapes=tuple(shapes), **values)
 
 
 class CycleInspectionTests(unittest.TestCase):

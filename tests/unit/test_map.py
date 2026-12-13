@@ -1,4 +1,5 @@
 """Transforms T4: the Map step (X′, Y′, Z′ formulas of the point before the step)."""
+from tests.unit.scene_versions import downgrade
 import json
 import math
 import tempfile
@@ -158,7 +159,7 @@ class MapFileTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder)/'map.scene.json'; atomic_json(path, document)
             self.assertEqual(read_scene(path)[0].shapes, (shape,))
-            path.write_text(json.dumps(dict(document, version=21)), encoding='utf-8')
+            path.write_text(json.dumps(downgrade(document, 21)), encoding='utf-8')
             with self.assertRaisesRegex(ValueError, 'scene version 22'): read_scene(path)
 
 

@@ -6,7 +6,7 @@ In Sandbox, **Input** chooses what supplies the monitor and, for a generated sce
 
 | **Monitor input** | What it does |
 | --- | --- |
-| **Generated scene / MIDI** | Turns the scene into stereo X/Y audio using Scale, MIDI file, Single tone or Live MIDI. |
+| **Generated scene / MIDI** | Turns the scene into stereo X/Y audio using Scale, MIDI file, Frequency or Live MIDI. |
 | **System audio (visualization)** | Displays captured system output. It does not process, record or play the captured audio back. |
 | **Video file (phosphor CRT)** | Displays a decoded video as a monochrome phosphor raster and plays the video's sound through the default output device. It does not convert the video into scope audio. |
 
@@ -14,7 +14,7 @@ The X–Y / **Time: X(t), Y(t)** choice now lives in **Appearance › Monitor �
 
 ## 3.2 How the source drives a drawing
 
-The source provides a phase and envelope. One source cycle traces the scene once, so a 110 Hz Single tone draws 110 scene cycles per second. All objects and their connecting travel fit into that cycle. Higher notes leave fewer samples for each trace; detailed shapes can become less faithful.
+The source provides a phase and envelope. One source cycle traces the scene once, so a 110 Hz Frequency draws 110 scene cycles per second. All objects and their connecting travel fit into that cycle. Higher notes leave fewer samples for each trace; detailed shapes can become less faithful.
 
 **Rotation updates (Hz)** in Mix sets how frequently the pose is evaluated, not the musical pitch or scene repetition rate. **Shape redraw (experimental)** can repeat individual shapes inside the existing cycle. These controls are described in [Mix, signal output and export](09-mix-output-and-export.md).
 
@@ -46,12 +46,23 @@ Select **Source › MIDI file**, then click **Choose…**. The chooser starts in
 
 The file supplies the highest melodic line, rather than a full polyphonic arrangement. Notes beginning within 15 ms are treated as a chord and the highest is selected; lower notes beneath a held melody are skipped. Percussion on MIDI channel 10 is excluded. Longer gaps become rests; gaps of 30 ms or less are joined with note gating. The source uses a flute-like synthesized tone, not the file's instrument patches. The sequence loops during playback.
 
-## 3.5 Single tone
+## 3.5 Frequency
 
-![Single tone input](images/panel-input-tone.png)
-*The Input panel points to the frequency control in Scene.*
+![Frequency input](images/panel-input-tone.png)
+*The Input panel points to the Frequency field in Scene.*
 
-Select **Source › Single tone** for one steady pitch. Open **Scene** and use **Frequency (Hz)** at the bottom, below both tabs. It ranges from 0.01 to 20,000 Hz and defaults to 110 Hz. Its slider is logarithmic; type a value for precise adjustment. Parametric equations see their cycle coordinate `s` run from 0 to 1 at this rate.
+Select **Source › Frequency** to drive the scene by a frequency instead of notes (this replaces the former **Single tone** source; scenes saved with Single tone open with Frequency and the same value). Open **Scene** and use **Frequency (Hz)** at the bottom, below the tabs. It ranges from 0.01 to 20,000 Hz and defaults to 110 Hz. Its slider is logarithmic; type a value for precise adjustment. The whole scene is traced once per cycle at this frequency, and parametric equations see their cycle coordinate `s` run from 0 to 1 at it.
+
+Like other numbers, the Frequency can change over time:
+
+- **Static** (the default): the slider's value.
+- **Time varying…** (right-click, or the **ƒ** button): an expression of `t` (scene seconds) and `p` (scene beats, following the Composer tempo). `s`, `x`, `y` and `z` are not available here. For example, `110*2**(p/4)` rises one octave every four beats, and `220 + 20*sin(tau*t)` wobbles around 220 Hz once a second. Results are limited to 0.01–20,000 Hz; a value that can't be computed (such as `1/t` at `t = 0`) falls back to the slider's value.
+- **Automate** (Composer only): a gain lane in the timeline that multiplies the value or the expression, see [Composer](08-composer.md#frequency-drive). In the Sandbox the item reads **Automate (in Composer)** and the lane's first gain is held.
+
+A changing frequency glides smoothly: it is evaluated at each pose update (**Rotation updates (Hz)**, 60 by default) and ramps between them, so there are no steps or clicks, and playback, loops and exports give the same samples. In **Original audio** the Frequency is heard as a full-level sine.
+
+<!-- example: {"id": "frequency-octave-sweep", "kind": "frequency", "expression": "110*2**(p/4)"} -->
+<!-- example: {"id": "frequency-wobble", "kind": "frequency", "expression": "220 + 20*sin(tau*t)"} -->
 
 ## 3.6 Live MIDI
 

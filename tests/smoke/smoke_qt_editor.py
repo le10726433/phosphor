@@ -89,7 +89,7 @@ w.apply_preferences(baseline)
 w.show_panel(q.PANEL_SCENE)
 w.scene_sections.setCurrentIndex(1)
 assert w.transform_target.currentIndex()==0 and w.transform_target.count()==1
-b=next(b for b in w.findChildren(QPushButton) if b.text()=='Duplicate')
+b=w.duplicate_button  # The object and scene transform panels have their own 'Duplicate' too (RX2).
 QTest.mouseClick(b,Qt.MouseButton.LeftButton);assert len(w.scene.settings.shapes)==2
 assert w.transform_target.count()==2 and w.transform_target.currentIndex()==1
 w.transform_target.activated.emit(0);assert w.scene.selected==0 and w.shape_list.currentRow()==0
@@ -108,8 +108,8 @@ assert w.scene.shape.position_x>.2,w.scene.shape
 QTest.qWait(50)
 corner=w.handles[1][2]
 QTest.mousePress(w.host.view,Qt.MouseButton.LeftButton,Qt.KeyboardModifier.NoModifier,QPoint(*map(round,corner)))
-QTest.mouseMove(w.host.view,QPoint(round(corner[0]+100),round(corner[1]-50)),100)
-QTest.mouseRelease(w.host.view,Qt.MouseButton.LeftButton,Qt.KeyboardModifier.NoModifier,QPoint(round(corner[0]+100),round(corner[1]-50)))
+QTest.mouseMove(w.host.view,QPoint(round(corner[0]-100),round(corner[1]-50)),100)
+QTest.mouseRelease(w.host.view,Qt.MouseButton.LeftButton,Qt.KeyboardModifier.NoModifier,QPoint(round(corner[0]-100),round(corner[1]-50)))
 assert w.scene.shape.shape_size>1,w.scene.shape
 with tempfile.TemporaryDirectory(dir=HERE/'.user') as folder:
     prefs=Path(folder)/'prefs.json'; scene=Path(folder)/'test.scene.json'

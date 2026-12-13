@@ -47,6 +47,18 @@ class VectorTextTests(unittest.TestCase):
         b=render(times,Settings(shapes=(Shape('Text',text='B'),)))[2]
         self.assertGreater(np.max(abs(a-b)),.01)
 
+    def test_route_is_memoized_and_read_only(self):
+        # A plan miss asks for the route every pose frame; it is built once per text.
+        for text in ('Hello world', '   '):
+            with self.subTest(text=text):
+                first = text_route(text)
+                self.assertTrue(all(a is b for a, b in zip(first, text_route(text.upper()))))
+                self.assertIsInstance(first[1], tuple)
+                for array in (first[0], first[2], first[3]):
+                    self.assertFalse(array.flags.writeable)
+                self.assertTrue(all(a is b for a, b in zip(text_geometry(text), first)))
+        with self.assertRaises(ValueError): text_route('❌')
+
     def test_blank_and_invalid_text(self):
         vertices,_,route=text_geometry('   ')
         np.testing.assert_array_equal(vertices,0.)

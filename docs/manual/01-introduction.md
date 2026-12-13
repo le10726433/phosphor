@@ -45,7 +45,7 @@ python3.12 -m venv .venv
 
 | Workspace | Use it for |
 | --- | --- |
-| **Sandbox** | One scene with its own Scale, MIDI file, Single tone or Live MIDI source. Experiment with shapes, audition a controller, or visualize system audio or a video. |
+| **Sandbox** | One scene with its own Scale, MIDI file, Frequency or Live MIDI source. Experiment with shapes, audition a controller, or visualize system audio or a video. |
 | **Composer** | A song with scene clips, a Notes track and automation. The selected clip is edited through the same Scene and Mix panels. See [Composer](08-composer.md). |
 
 The workspace buttons are at the right end of the application bar. Each workspace retains its own document while you switch; switching stops playback. Input is available in Sandbox because Composer's Notes track supplies pitch. The app normally starts in the last workspace you used.
@@ -57,9 +57,9 @@ The workspace buttons are at the right end of the application bar. Each workspac
 
 1. Click **Sandbox** at the right of the application bar.
 2. Click **Scene**, then **Objects › Add object › 3D solids › Cube**. A new scene is empty until you add an object.
-3. Click **Input**. Set **Monitor input** to **Generated scene / MIDI** and **Source** to **Scale**. The initial scale is **Major**, from **C3** to **C6**, at **Tempo (BPM)** 120. For a steady sound, choose **Single tone** instead; its **Frequency (Hz)** control is at the bottom of **Scene**, initially 110 Hz.
+3. Click **Input**. Set **Monitor input** to **Generated scene / MIDI** and **Source** to **Scale**. The initial scale is **Major**, from **C3** to **C6**, at **Tempo (BPM)** 120. For a steady sound, choose **Frequency** instead; its **Frequency (Hz)** control is at the bottom of **Scene**, initially 110 Hz.
 4. Lower your computer's listening volume, then click **Play**. The button becomes **Stop**. You should hear the drawing and see its trace.
-5. Open **Scene › Transform** with the Cube selected. Click **Add › Rotate** to change its orientation, or **Add › Spin** to turn it continuously. See [Transforms](07-transforms.md) for the axes and units.
+5. Open **Scene › Object transform** with the Cube selected. Click **Add › Rotate** to change its orientation, or **Add › Spin** to turn it continuously. See [Transforms](07-transforms.md) for the axes and units.
 6. Click **Appearance** and try its **Display**, **Beam**, **Phosphor** and **Decay** tabs. These change the preview. **Monitor** contains the X–Y/time-view controls.
 7. Click **Stop**, then **File › Save scene** to keep your scene as a `.scene.json` file.
 

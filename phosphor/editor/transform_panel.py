@@ -30,8 +30,9 @@ from phosphor.engine.transforms import (KINDS, TRANSFORM_GROUPS, DEFORM_NEEDS_SU
                                         MAP, MAP_PRESETS, with_map_preset, is_identity, Variable, MAX_OBJECT_VARIABLES,
                                         TRANSFORM_RESERVED, VARIABLE_EXPRESSION_HELP, check_variable_name,
                                         validate_object_variables, new_variable_name, variable_names, renamed_variable,
-                                        validate_path)
+                                        validate_path, AXES_KINDS, OBJECT_AXES, VIEW_AXES)
 from phosphor.engine.matrix_rain import validate_matrix
+from phosphor.engine.signal_engine import object_model
 from phosphor.engine.transform_presets import STEP, STACK, APPEND, REPLACE, BUILTIN_RECIPES, make_preset, inserted
 from phosphor.editor.noise_editor import SpectrumPlot
 from phosphor.storage.noise_presets import read_noise_presets, save_noise_preset, delete_noise_preset
@@ -221,14 +222,16 @@ class TransformPanel(QWidget):
     bypass_changed = Signal(bool)
     solo_changed = Signal(int)
     animation_changed = Signal(object)
+    animation_clip_changed = Signal(object)
     automate = Signal(int, str, bool)  # Step index, field name, on.
     automate_switch = Signal(int, bool)  # Step index, on: the step's On/Off lane.
     variables_changed = Signal(object)  # {Shape field: value}.
     automate_variable = Signal(str, bool)  # Object variable name, on.
     preset_inserted = Signal(object, str)  # {transforms, transform_variables}, Undo label (T6).
 
-    def __init__(self, slider_class):
+    def __init__(self, slider_class, scene=False):
         super().__init__()
+        self.scene = scene
         self.stack, self.current = (), -1
         self.solo_index = None
         self._target_solid = ''
@@ -246,18 +249,29 @@ class TransformPanel(QWidget):
         self.add_variable_button.setToolTip('Add a variable to this object: ' + VARIABLES_HELP)
         self.add_variable_button.clicked.connect(lambda checked=False: self.add_variable())
         row.addWidget(self.add_variable_button)
+        if scene: heading.hide(); self.add_variable_button.hide()
         self.variable_box = QWidget(); self.variable_layout = QVBoxLayout(self.variable_box)
         self.variable_layout.setContentsMargins(0, 0, 0, 0); self.variable_layout.setSpacing(4)
         layout.addWidget(self.variable_box)
+        if scene: self.variable_box.hide()
         self.variable_error = _Message(); self.variable_error.setObjectName('transform_variable_error')
         self.variable_error.setWordWrap(True); self.variable_error.hide(); layout.addWidget(self.variable_error)
         self.bypass_button = QPushButton('Bypass all'); self.bypass_button.setCheckable(True)
         self.bypass_button.setToolTip('A/B the whole stack without changing individual power switches')
         self.bypass_button.toggled.connect(self.bypass_changed)
         layout.addWidget(self.bypass_button)
+        if scene: self.bypass_button.hide()
         self.animation_box = QWidget()
         animation_layout = QVBoxLayout(self.animation_box); animation_layout.setContentsMargins(0, 0, 0, 0)
         animation_layout.addWidget(QLabel('Animation'))
+        self.animation_clip = QComboBox(); self.animation_clip.setObjectName('animation_clip')
+        self.animation_clip.setMinimumWidth(0)
+        self.animation_clip.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.animation_clip.currentIndexChanged.connect(lambda i: self.animation_clip_changed.emit(self.animation_clip.itemData(i)))
+        animation_layout.addWidget(self.animation_clip)
+        self.playback_box = QWidget(); playback_layout = QVBoxLayout(self.playback_box)
+        playback_layout.setContentsMargins(0, 0, 0, 0)
+        animation_layout.addWidget(self.playback_box)
         self.animation_fields = {}
         for key, label in (('speed', 'Speed'), ('beats', 'Loop (beats)'), ('mode', 'Mode'),
                            ('trim_in', 'Trim in (s)'), ('trim_out', 'Trim out (s)')):
@@ -269,7 +283,7 @@ class TransformPanel(QWidget):
                 widget = QDoubleSpinBox(); widget.setDecimals(3); widget.setRange(0., 3600.)
                 widget.setKeyboardTracking(False); widget.valueChanged.connect(self.edit_animation)
             widget.setObjectName(f'animation_{key}')
-            row.addWidget(widget, 1); animation_layout.addLayout(row); self.animation_fields[key] = widget
+            row.addWidget(widget, 1); playback_layout.addLayout(row); self.animation_fields[key] = widget
         self.animation_fields['beats'].setToolTip('One loop takes this many project beats; 0 uses Speed.')
         layout.addWidget(self.animation_box); self.animation_box.hide()
         self.list = QListWidget(); self.list.setObjectName('transform_list'); self.list.setProperty('customRows', True)
@@ -295,6 +309,9 @@ class TransformPanel(QWidget):
             sub.addAction('Replace stack', lambda n=rname: self.insert_recipe(n, REPLACE))
         self.saved_menu = menu.addMenu('Saved'); self.saved_menu.setObjectName('saved_transforms_menu')
         self.saved_menu.aboutToShow.connect(lambda: self.build_saved_menu(self.saved_menu))
+        if scene:
+            self.recipes_menu.menuAction().setVisible(False)
+            self.saved_menu.menuAction().setVisible(False)
         self.add_button.setMenu(menu); self.add_button.setProperty('menuButton', True)
         row.addWidget(self.add_button, 1)
         # Saved transforms (T6). presets_path stays None until main() enables user files.
@@ -328,8 +345,15 @@ class TransformPanel(QWidget):
         self.map_presets.setToolTip('Replace the three formulas with an example (manual §7.7). Undo brings yours back.')
         layout.addWidget(self.map_presets)
         self.editors = {}
+        self.axes_boxes = {}
         for kind in KINDS:
             box = QWidget(); rows = QVBoxLayout(box); rows.setContentsMargins(0, 0, 0, 0); rows.setSpacing(3)
+            if kind in AXES_KINDS:
+                axes = QComboBox(); axes.setObjectName('transform_axes'); axes.addItems(('Object', 'View'))
+                axes.setToolTip("Object: turn about the object's own axes and centre (they move with earlier steps). View: fixed viewport axes about the object's origin (scenes before 0.93.27).")
+                row = QHBoxLayout(); row.addWidget(QLabel('Axes')); row.addWidget(axes, 1); rows.addLayout(row)
+                axes.activated.connect(lambda index: self.axes_edited(OBJECT_AXES if index == 0 else VIEW_AXES))
+                self.axes_boxes[kind] = axes
             if kind == NOISE:
                 self.noise_colour = QComboBox(); self.noise_colour.setObjectName('noise_colour')
                 self.noise_rate = QComboBox(); self.noise_rate.setObjectName('noise_rate'); self.noise_rate.addItems(RATES)
@@ -350,7 +374,7 @@ class TransformPanel(QWidget):
         self.error = QLabel(); self.error.setObjectName('transform_error'); self.error.setWordWrap(True); layout.addWidget(self.error)
         self.noise_presets = {}; self.noise_preset_error = ''
         self.reload_noise_presets()
-        self.empty = QLabel('No transforms: the object is drawn as built. Add › Rotate, Spin, Shear…')
+        self.empty = QLabel('No scene transforms: every object is drawn as placed. Add › Rotate, Perspective…' if scene else 'No transforms: the object is drawn as built. Add › Rotate, Spin, Shear…')
         self.empty.setWordWrap(True); layout.addWidget(self.empty)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         self.refresh()
@@ -402,10 +426,21 @@ class TransformPanel(QWidget):
             self.refresh(); self.error.setText(str(error))
 
     def set_animation(self, shape):
-        animated = shape is not None and shape.model is not None and shape.model.animation is not None
-        self.animation_box.setVisible(animated)
+        from phosphor.engine.model_object import MODEL_OBJECT
+        model = object_model(shape) if shape is not None else None
+        animated = model is not None and model.animation is not None
+        is_model = shape is not None and shape.solid == MODEL_OBJECT
+        clips = model.all_clips() if is_model and model is not None else ()
+        self.animation_box.setVisible(animated or bool(clips))
+        self.animation_clip.setVisible(is_model)
+        with QSignalBlocker(self.animation_clip):
+            self.animation_clip.clear(); self.animation_clip.addItem('None (static)', None)
+            for i, clip in enumerate(clips): self.animation_clip.addItem(clip.name or f'Animation {i+1}', i)
+            self.animation_clip.setCurrentIndex(0 if not clips or model.active_index() is None else model.active_index()+1)
+        self.playback_box.setVisible(animated)
+        self.updateGeometry()  # As refresh(): rows can change while this panel's tab is hidden.
         if not animated: return
-        self.animation_duration = shape.model.animation.duration
+        self.animation_duration = model.animation.duration
         for key, widget in self.animation_fields.items():
             value = getattr(shape.animation, key)
             blocker = QSignalBlocker(widget)
@@ -454,7 +489,7 @@ class TransformPanel(QWidget):
                 item.setForeground(QColor('transparent'))
                 row = QWidget(); layout = QHBoxLayout(row); layout.setContentsMargins(0, 0, 0, 0)
                 button = QPushButton('⏻'); button.setCheckable(True); button.setFixedSize(28, 24)
-                button.setToolTip('Power on/off; Alt+click: solo this step (click again to clear)')
+                button.setToolTip('Power on/off' if self.scene else 'Power on/off; Alt+click: solo this step (click again to clear)')
                 button.clicked.connect(lambda checked=False, i=i: self.power_clicked(i))
                 layout.addWidget(button); layout.addWidget(QLabel(labels[i]), 1); row.power = button
                 row.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
@@ -468,6 +503,9 @@ class TransformPanel(QWidget):
             box.setVisible(selected is not None and selected.kind == kind)
             if selected is not None and selected.kind == kind:
                 for widget, param in zip(fields, selected.params): widget.set_param(param)
+                if kind in AXES_KINDS:
+                    blocker_axes = QSignalBlocker(self.axes_boxes[kind])
+                    self.axes_boxes[kind].setCurrentIndex(0 if selected.axes == OBJECT_AXES else 1)
                 if kind == NOISE:
                     options = selected.noise
                     colour = options.preset if options.preset in self.noise_presets else options.colour
@@ -492,17 +530,25 @@ class TransformPanel(QWidget):
             and len(self.stack) < MAX_TRANSFORMS
             and not any(t.enabled and t.kind == SUBDIVIDE for t in self.stack[:self.current])
         )
-        self.subdivide_bar.setVisible(needs_sub)
+        self.subdivide_bar.setVisible(needs_sub and not self.scene)
         self.empty.setVisible(not self.stack)
         for key in ('duplicate', 'remove'): self.buttons[key].setEnabled(selected is not None)
         self.buttons['up'].setEnabled(self.current > 0); self.buttons['down'].setEnabled(0 <= self.current < len(self.stack)-1)
         # Add stays open at the limit so Saved › Replace stack, Rename and Delete stay reachable.
-        for action in self.kind_actions: action.setEnabled(len(self.stack) < MAX_TRANSFORMS)
+        from phosphor.engine.transforms import SCENE_EXCLUDED
+        for action in self.kind_actions:
+            excluded = self.scene and action.text() in SCENE_EXCLUDED
+            action.setEnabled(len(self.stack) < MAX_TRANSFORMS and not excluded)
+            if excluded: action.setToolTip('Object transforms only')
         self.buttons['duplicate'].setEnabled(selected is not None and len(self.stack) < MAX_TRANSFORMS)
+        # Rows shown or hidden while this panel's tab is hidden never activate its layout, so the tab page would
+        # keep the old (wider) size and the side panel would scroll sideways (HF6 item 6): refresh it here.
+        self.updateGeometry()
 
     def build_step_menu(self, index):
         """A transform row's right-click menu (built separately so smokes can inspect it)."""
         menu = QMenu(self)
+        if self.scene: return menu
         automated = 0 <= index < len(self.stack) and bool(self.stack[index].on.points)
         action = switch_action(menu, automated, self.automation_allowed)
         action.triggered.connect(lambda checked=False: self.automate_switch.emit(index, not automated))
@@ -677,6 +723,7 @@ class TransformPanel(QWidget):
             for variable, row in zip(variables, self.variable_rows):
                 row['value'].set_param(Param(variable.value, variable.expression, variable.points))
         self.add_variable_button.setEnabled(len(variables) < MAX_OBJECT_VARIABLES)
+        self.updateGeometry()  # As refresh(): rows can change while this panel's tab is hidden.
 
     def build_variables(self):
         while self.variable_layout.count():
@@ -784,14 +831,19 @@ class TransformPanel(QWidget):
 
     # Edits ---------------------------------------------------------------------
     def power_clicked(self, row):
-        if QApplication.keyboardModifiers() & Qt.KeyboardModifier.AltModifier:
+        if not self.scene and QApplication.keyboardModifiers() & Qt.KeyboardModifier.AltModifier:
             self.solo_changed.emit(row); self.refresh(); return
         stack = list(self.stack); stack[row] = replace(stack[row], enabled=not stack[row].enabled)
         self.propose(stack, row)
 
     def propose(self, stack, current):
         """Publish stack if it validates; otherwise show why and keep the last good stack."""
-        try: validate_stack(tuple(stack), self.variables)
+        try:
+            validate_stack(tuple(stack), () if self.scene else self.variables)
+            if self.scene:
+                from phosphor.engine.transforms import SCENE_EXCLUDED
+                if len(stack) > MAX_TRANSFORMS or any(t.kind in SCENE_EXCLUDED or t.on.points for t in stack):
+                    raise ValueError('Scene transforms cannot use topology steps or On/Off lanes.')
         except ValueError as error:
             self.error.setText(str(error)); self.refresh(); return False
         self.stack, self.current = tuple(stack), current
@@ -821,8 +873,15 @@ class TransformPanel(QWidget):
         return self.propose(stack, self.current + 1)
 
     def add(self, kind):
+        from phosphor.engine.transforms import SCENE_EXCLUDED
+        if self.scene and kind in SCENE_EXCLUDED: return False
         index = self.current + 1 if self.stack else 0
-        stack = list(self.stack); stack.insert(index, new_transform(kind)); self.propose(stack, index)
+        stack = list(self.stack); stack.insert(index, new_transform(kind, axes=OBJECT_AXES if kind in AXES_KINDS else VIEW_AXES)); self.propose(stack, index)
+
+    def axes_edited(self, axes):
+        i = self.current
+        if not 0 <= i < len(self.stack) or self.stack[i].kind not in AXES_KINDS: return
+        stack = list(self.stack); stack[i] = replace(stack[i], axes=axes); self.propose(stack, i)
 
     def _rows_moved(self, start, row):
         if not 0 <= start < len(self.stack): return

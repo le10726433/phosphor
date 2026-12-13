@@ -19,7 +19,7 @@ class ShortcutsTests(unittest.TestCase):
     def test_platform_formatting(self):
         self.assertEqual(format_keys(BY_ACTION['save_as'], 'darwin'), '⇧⌘S')
         self.assertEqual(format_keys(BY_ACTION['fullscreen'], 'darwin'), '⌃⌘F')
-        self.assertEqual(format_keys(BY_ACTION['node_time'], 'darwin'), '⌥drag node')
+        self.assertEqual(format_keys(BY_ACTION['node_bend'], 'darwin'), '⌥drag line')
         self.assertEqual(format_keys(BY_ACTION['builder_snap'], 'darwin'), '⌥')
         self.assertEqual(format_keys(BY_ACTION['save_as'], 'win32'), 'Ctrl+Shift+S')
         self.assertEqual(format_keys(BY_ACTION['row_height'], 'win32'), 'Alt+wheel')

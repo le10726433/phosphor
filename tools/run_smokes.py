@@ -100,6 +100,16 @@ def run_one(path, scale, timeout, headless, extra):
     return code, seconds, output.decode('utf-8', errors='replace')
 
 
+def skipped_checks(output):
+    """'id: reason' for each 'HANDCHECK <id> SKIP <reason>' line (_handcheck.EnvironmentSkip, HF5)."""
+    found = []
+    for line in output.splitlines():
+        parts = line.rstrip().split(' ', 3)
+        if len(parts) >= 3 and parts[0] == 'HANDCHECK' and parts[2] == 'SKIP':
+            found.append(f"{parts[1]}: {parts[3] if len(parts) > 3 else 'no reason given'}")
+    return found
+
+
 def tail(text, lines=TAIL):
     return text.rstrip().splitlines()[-lines:]
 
@@ -114,7 +124,7 @@ def summary_table(results, scales):
     def cell(runs):
         if not runs: return '-'
         finals = [run for run in runs if run['final']]
-        passed = sum(run['status'] == 'PASS' for run in finals)
+        passed = sum(run['status'] in ('PASS', 'SKIP') for run in finals)
         flaky = sum(run['status'] == 'FLAKY' for run in finals)
         seconds = max(run['seconds'] for run in runs)
         if len(finals) > 1:  # --repeat: count the repetitions.
@@ -173,9 +183,12 @@ def main(argv=None):
                     final = passed or attempt == attempts
                     status = 'PASS' if passed else 'TIMEOUT' if code is None else 'FAIL'
                     if passed and attempt > 1: status = 'FLAKY'
+                    # A hand check without a tool it needs (ffmpeg, say) reports SKIP and its reason (HF5).
+                    skipped = skipped_checks(output)
+                    if passed and skipped and status == 'PASS': status = 'SKIP'
                     results.append(dict(name=path.stem, scale=scale_text(scale), repetition=repetition+1,
                                         attempt=attempt, final=final, status=status, exit_code=code,
-                                        seconds=round(seconds, 2), tail=tail(output)))
+                                        seconds=round(seconds, 2), tail=tail(output), skipped=skipped))
                     label = f'[{index:>{len(str(total))}}/{total}] {path.stem} @{scale_text(scale)}'
                     if arguments.repeat > 1: label += f' #{repetition+1}'
                     if attempt > 1: label += ' (retry)'
@@ -186,12 +199,15 @@ def main(argv=None):
                         print('    ' + '\n    '.join(tail(output)), flush=True)
                     if passed: break
     finals = [result for result in results if result['final']]
-    failed = [result for result in finals if result['status'] != 'PASS']
+    failed = [result for result in finals if result['status'] not in ('PASS', 'SKIP')]
     print('\n' + summary_table(results, scales))
     passed = len(finals)-len(failed)
     print(f'\n{passed}/{len(finals)} passed by exit code'
           + (f'; {len(failed)} not passed: ' + ', '.join(f"{r['name']}@{r['scale']} {r['status']}" for r in failed)
              if failed else '') + f' ({(datetime.now()-started).total_seconds()/60:.1f} min)')
+    for result in finals:
+        if result['status'] == 'SKIP':
+            print(f"  skipped checks in {result['name']}@{result['scale']}: " + '; '.join(result['skipped']))
     destination = arguments.json or APP/'.user'/'smoke-runs'/f'{started:%Y%m%d-%H%M%S}.json'
     destination.parent.mkdir(parents=True, exist_ok=True)
     destination.write_text(json.dumps(dict(

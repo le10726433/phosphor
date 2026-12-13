@@ -1,3 +1,4 @@
+from tests.unit.scene_versions import downgrade
 import copy
 import json
 import unittest
@@ -79,7 +80,7 @@ class GainTests(unittest.TestCase):
         from phosphor.storage.app_files import POSE_FIELDS
         from phosphor.engine.transforms import resting_tilt_step
         for version in (11, 12, 13, 14):
-            old = copy.deepcopy(dict(plain, version=version))
+            old = copy.deepcopy(downgrade(plain, version))
             if version == 11:
                 old['shapes'][0].update({name: 0. for name in POSE_FIELDS})
             self.assertEqual(scene_from_document(old)[0].shapes, (Shape(transforms=(resting_tilt_step(),)),))
@@ -222,7 +223,7 @@ class EvaluationTests(unittest.TestCase):
                       path_trace=Param(1., points=lane))
         plain = replace(shape, transforms=(rotate(Param(45.)),), path_start=Param(.2), path_trace=Param(.5))
         times = .5 + np.arange(3000)/48000.
-        settings = Settings(source='Single tone', shapes=(shape,))
+        settings = Settings(drive='frequency', shapes=(shape,))
         for actual, expected in zip(render(times, settings), render(times, replace(settings, shapes=(plain,)))):
             np.testing.assert_allclose(actual, expected, atol=1e-12)
 
@@ -246,12 +247,12 @@ class FileTests(unittest.TestCase):
     def test_old_versions_gate_every_lane_including_empty_points(self):
         plain = scene_document(Settings(shapes=(Shape(),)), 'drawing', '')
         from phosphor.engine.transforms import resting_tilt_step
-        self.assertEqual(scene_from_document(dict(plain, version=12))[0].shapes, (Shape(transforms=(resting_tilt_step(),)),))
+        self.assertEqual(scene_from_document(downgrade(plain, 12))[0].shapes, (Shape(transforms=(resting_tilt_step(),)),))
         rich = scene_document(self.rich_settings(), 'drawing', '')
         for version in (11, 12):
             for field in ('transform', 'path_start', 'path_trace', 'variable'):
                 old = copy.deepcopy(plain)
-                old['version'] = version
+                old = downgrade(old, version)
                 if field == 'transform':
                     old['shapes'][0]['transforms'] = [rotate(Param(90., points=RAMP)).document()]
                 elif field == 'variable': old['shapes'] = [rich['shapes'][1]]
@@ -279,7 +280,7 @@ class FileTests(unittest.TestCase):
         old['version'] = 1
         del old['chords']
         del old['velocity']
-        old['clips'][0]['scene']['version'] = 12
+        old['clips'][0]['scene'] = downgrade(old['clips'][0]['scene'], 12)
         from phosphor.engine.transforms import resting_tilt_step
         expected = replace(old_project, clips=(replace(old_project.clips[0],
             settings=Settings(shapes=(Shape(transforms=(resting_tilt_step(),)),))),))
@@ -292,7 +293,7 @@ class ShapeLaneTests(unittest.TestCase):
         lane = ((0., .5, 'hold'), (4., 1., 'hold'))
         shape = Shape(position_x=.4, lanes=(('position_x', lane),))
         times = .8 + np.arange(500)/48000.
-        settings = Settings(source='Single tone', shapes=(shape,))
+        settings = Settings(drive='frequency', shapes=(shape,))
         expected = replace(settings, shapes=(Shape(position_x=.2),))
         for a, b in zip(render(times, settings), render(times, expected)):
             np.testing.assert_array_equal(a, b)
@@ -301,7 +302,7 @@ class ShapeLaneTests(unittest.TestCase):
         shape = Shape(lanes=(('shape_size', ramp),))
         self.assertEqual(posed_shapes((replace(shape, lane_clock=CLOCK),), .5)[0].shape_size, .625)
         for local, offset in ((True, 0.), (False, 3.)):
-            baked = clip_settings(Clip(6., 8., replace(settings, shapes=(shape,)), local_time=local), Settings(), 120.)
+            baked = clip_settings(Clip(6., 8., replace(settings, drive='notes', shapes=(shape,)), local_time=local), Settings(), 120.)
             self.assertEqual(baked.shapes[0].lane_clock, (.5, offset))
             block = offset + 1.1 + np.arange(500)/48000.
             for a, b in zip(render(block, baked), render(block, replace(baked, shapes=(Shape(shape_size=.75),)))):
@@ -377,7 +378,7 @@ class LaneFileTests(unittest.TestCase):
         self.assertEqual(scene_document(baked, 'drawing', ''), document)
         self.assertNotIn('lane_clock', json.dumps(document))
         for version in (11, 12):
-            with self.assertRaises(ValueError): scene_from_document(dict(document, version=version))
+            with self.assertRaises(ValueError): scene_from_document(downgrade(document, version))
         project = Project(clips=(Clip(0., 8., settings, lanes=(('drawing_gain', RAMP),)),))
         doc = project_document(project)
         self.assertEqual(doc['version'], PROJECT_VERSION)

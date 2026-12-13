@@ -33,6 +33,18 @@ def tone(t):
 
 
 class EffectTests(unittest.TestCase):
+    def test_curve_handles_bound_delay_storage_and_tail(self):
+        field = next(f for f in fx.EFFECTS['delay'].fields if f.name == 'time')
+        lane = ((0., fx.to_lane(field, 125), 'curve', fx.to_lane(field, 1000), fx.to_lane(field, 500)),
+                (1., fx.to_lane(field, 125), 'linear'))
+        e = fx.with_lane(effect('delay', time=125, feedback=0), 'time', lane)
+        self.assertAlmostEqual(fx.effect_tail_seconds(e), 1.)
+        self.assertEqual(fx.effect_processor(e).delay_bucket, 1000)
+        field = next(f for f in fx.EFFECTS['filter'].fields if f.name == 'cutoff')
+        lane = ((0., 1., 'curve', 0., .5), (1., 1., 'hold'))
+        e = fx.with_lane(effect('filter', resonance=12), 'cutoff', lane)
+        self.assertAlmostEqual(fx.effect_tail_seconds(e), 6.9 * 12 / (np.pi * fx.from_lane(field, 0.)))
+
     def test_fast_cutoff_automation_stays_bounded(self):
         rate = 192000
         field = fx.EFFECTS['filter'].fields[1]

@@ -6,7 +6,7 @@ from phosphor.engine.automation import MAX_BEATS, gain_at, validate_points
 from phosphor.engine.lane_edit import (
     SNAP_EPSILON, reference_gain, on_reference, snap, move_node,
     drag_segment, snap_delta, tidy, set_reference, shift_lane, split_segment,
-    bend_segment, straighten, set_gains,
+    bend_segment, straighten, set_gains, move_nodes,
 )
 
 
@@ -142,6 +142,38 @@ class LaneEditTests(unittest.TestCase):
         narrow = ((0., 0., 'linear'), (.0001, 1., 'linear'), (.0002, 0., 'hold'))
         self.assertEqual(self.valid(move_node(narrow, 1, 3, .5, 4))[1][0], .0001)
 
+    def test_move_nodes_keeps_spacing_and_clamps_as_a_group(self):
+        result = self.valid(move_nodes(POINTS, {0, 1}, .5, .2, 16.))
+        self.assertEqual(tuple(p[0] for p in result), (.5, 1.5, 3., 4.))
+        self.assertEqual(tuple(p[1] for p in result), (.2, .7, 1., 0.))
+        crossed = self.valid(move_nodes(POINTS, {0, 1}, 5., 0., 16.))
+        self.assertEqual(tuple(p[0] for p in crossed), (1.999, 2.999, 3., 4.))
+        self.assertEqual(crossed[1][0] - crossed[0][0], POINTS[1][0] - POINTS[0][0])  # Spacing kept.
+        gained = self.valid(move_nodes(POINTS, {0, 1}, 0., 9., 16.))
+        self.assertEqual(tuple(p[1] for p in gained), (.5, 1., 1., 0.))
+        self.assertEqual(gained[1][1] - gained[0][1], POINTS[1][1] - POINTS[0][1])
+        capped = self.valid(move_nodes(POINTS, {1, 2}, .5, .2, 16.))
+        self.assertEqual(tuple(p[0] for p in capped), (0., 1.5, 3.5, 4.))
+        self.assertEqual(tuple(p[1] for p in capped), (0., .5, 1., 0.))  # Node 2 is already at the cap.
+
+    def test_move_nodes_noncontiguous_jump_curve_and_tiny_spacing(self):
+        result = self.valid(move_nodes(POINTS, {0, 2}, 5., 0., 16.))
+        self.assertEqual(tuple(p[0] for p in result), (.999, 1., 3.999, 4.))
+        self.assertEqual(result[1], POINTS[1])  # The unselected node stays.
+        pair = ((0., 0., 'linear'), (1., .5, 'linear'), (1., 1., 'hold'), (4., 0., 'linear'))
+        self.assertEqual(move_nodes(pair, {1, 3}, 2., 0., 16.), pair)  # Jump pair keeps its beats.
+        curve = ((0., 0., 'linear'), (1., .5, 'curve', .2, -.1),
+                 (2., .8, 'curve', .1, .2), (4., 0., 'hold'))
+        shifted = self.valid(move_nodes(curve, {1, 2}, .5, 0., 16.))
+        self.assertEqual(tuple(p[0] for p in shifted), (0., 1.5, 2.5, 4.))
+        for i in (1, 2): self.assertEqual(shifted[i][2:], curve[i][2:])  # Bend handles stay.
+        with self.assertRaises(ValueError): move_nodes(POINTS, {1, 4}, 0., 0., 16.)
+        tiny = ((0., 0., 'linear'), (1e-16, .5, 'linear'), (2e-16, .6, 'linear'), (3e-16, 0., 'linear'))
+        self.assertIs(move_nodes(tiny, {1, 2}, 1., 0., 16.), tiny)  # No room: unchanged.
+        self.assertEqual(self.valid(move_nodes(POINTS, {2}, .5, .2, 16.)),
+                         self.valid(move_node(POINTS, 2, 3.5, 1.2, 16.)))
+        self.assertIs(move_nodes(POINTS, (), 1., 1., 16.), POINTS)
+
     def test_middle_drag_preserves_outside_and_structure(self):
         for delta in (-.1, -.3):  # Downward: the segment's right end is already at +1.
             result, index = drag_segment(POINTS, 1, delta)
@@ -208,6 +240,19 @@ class LaneEditTests(unittest.TestCase):
         self.assertEqual(self.valid(set_reference(POINTS, 9))[0][1], 1.)
         self.assertEqual(self.valid(set_reference(POINTS, -9))[0][1], -1.)
         self.assertEqual(self.valid(set_reference((), .5)), ())
+
+
+class HandleTests(unittest.TestCase):
+    def test_set_handle(self):
+        from phosphor.engine.lane_edit import set_handle
+        from phosphor.engine.automation import GAIN_RANGE
+        points = ((0., .2, 'curve', .3, .4), (4., .8, 'hold'))
+        self.assertEqual(set_handle(points, 0, 1, .7), ((0., .2, 'curve', .7, .4), points[1]))
+        self.assertEqual(set_handle(points, 0, 2, -.7), ((0., .2, 'curve', .3, -.7), points[1]))
+        self.assertEqual(set_handle(points, 0, 1, 10)[0][3], GAIN_RANGE[1])
+        self.assertEqual(set_handle(points, 0, 2, -10)[0][4], GAIN_RANGE[0])
+        with self.assertRaises(ValueError): set_handle(((0., 0., 'linear'), points[1]), 0, 1, .5)
+        with self.assertRaises(ValueError): set_handle(points, 0, 3, .5)
 
 
 if __name__ == '__main__':

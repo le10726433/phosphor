@@ -245,7 +245,7 @@ class RecoveryWriterTests(unittest.TestCase):
                 gap, last = max(gap, now - last), now
             gaps.append(gap); writes.append(time.perf_counter() - start)
         self.assertEqual(self.written, [100., 101., 102.])
-        self.assertGreater(self.path.stat().st_size, 1_000_000)
+        self.assertEqual(len(json.loads(self.path.read_text(encoding='utf-8'))['notes']), 20_000)
         self.assertLess(statistics.median(costs), .003)
         # GIL hand-offs, never the whole write: a slow machine (a shared CI runner) gets longer
         # hand-offs but also longer writes, so the bound follows the write's own length.

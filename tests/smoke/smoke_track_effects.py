@@ -105,7 +105,7 @@ with tempfile.TemporaryDirectory() as folder:
             badge = view.track_fx_rect(view.track_row(0))
             assert badge is not None and not badge.intersects(view.name_rect(view.track_row(0)))
             assert view.header_tooltip(view.track_row(0), badge.center().x(), badge.center().y()).startswith('Effects: Filter, Delay')
-            w.left_panel.buttons['browser'].click(); w.toggle_browser(False)
+            w.show_left_page('browser'); w.toggle_browser(False)
             QTest.mouseClick(view, Qt.MouseButton.LeftButton, pos=badge.center().toPoint())
             app.processEvents()
             assert w.left_panel.isVisible() and w.left_panel.stack.currentWidget() is fx and fx.track == 0

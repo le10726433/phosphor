@@ -55,6 +55,28 @@ class ChainState:
         self._primed = OrderedDict()
         self.prime_limit = 8
 
+    def array_bytes(self):
+        """Bytes of NumPy memory in the live slots (what copy() duplicates)."""
+        def size(value):
+            if isinstance(value, np.ndarray): return value.nbytes
+            if isinstance(value, (list, tuple)): return sum(size(v) for v in value)
+            if isinstance(value, dict): return sum(size(v) for v in value.values())
+            return 0
+        return sum(size(slot.states) + size(slot.last_output) for slot in self._slots.values())
+
+    def copy(self, limit=None):
+        """Independent processor memory for an old-state playback fade, or None when the live
+        slots hold more than `limit` bytes of arrays."""
+        if limit is not None and self.array_bytes() > limit: return None
+        result = ChainState()
+        result._slots = deepcopy(self._slots)  # Live states are advanced in place: never shared.
+        # Primed histories are only read through deepcopy and replaced whole, so the copy can share
+        # them (copying them cost about 5 ms per switch on an 8-track, 20-effect project).
+        result._primed = OrderedDict(self._primed)
+        result._context = self._context
+        result.prime_limit = self.prime_limit
+        return result
+
     def reset(self):
         self._slots.clear()
         self._primed.clear()

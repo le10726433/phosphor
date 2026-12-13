@@ -109,22 +109,22 @@ class RollTestCase(unittest.TestCase):
 class NoteIndexTests(RollTestCase):
     def test_queries_equal_the_full_scans(self):
         from PySide6.QtCore import QRectF
-        from phosphor.editor.composer_view import GUTTER
         rng = random.Random(7)
         project = song(1500, chords=True)
         # Long notes that start left of the view, zero-ish widths and duplicates.
         notes = project.notes + (Note(0., 150., 60), Note(30., .001, 61), Note(30., .001, 61))
         view = self.view(replace(project, notes=notes))
         for _ in range(60):
+            gutter = view.gutter
             view.scroll = rng.uniform(0, 200); view.scale = rng.choice((1.5, 7., 28., 140.))
             view.top_pitch = rng.randint(60, 108); view.row = rng.choice((5, 9, 24))
-            room = QRectF(GUTTER, view.roll_top, view.width() - GUTTER, view.note_bottom() - view.roll_top)
+            room = QRectF(gutter, view.roll_top, view.width() - gutter, view.note_bottom() - view.roll_top)
             self.assertEqual(view.visible_notes(),
                              [(i, n) for i, n in enumerate(notes) if view.note_rect(n).intersects(room)])
             self.assertEqual([i for i, _ in view.velocity_items()],
-                             [i for i, n in enumerate(notes) if GUTTER <= view.x_of(n.start) <= view.width()])
+                             [i for i, n in enumerate(notes) if gutter <= view.x_of(n.start) <= view.width()])
             for _ in range(20):
-                x, y = rng.uniform(GUTTER, view.width()), rng.uniform(view.roll_top, view.note_bottom() - 1)
+                x, y = rng.uniform(gutter, view.width()), rng.uniform(view.roll_top, view.note_bottom() - 1)
                 beats, pitch = view.beats_at(x), view.pitch_at(y)
                 expected = next(((i, view.x_of(n.end) - x <= 6) for i in range(len(notes) - 1, -1, -1)
                                  for n in (notes[i],) if n.pitch == pitch and n.start <= beats < n.end), (None, False))
@@ -145,6 +145,43 @@ class NoteIndexTests(RollTestCase):
             expected = tuple(sorted(int(p) for s, e, p, st in zip(voices.start, voices.end, voices.pitch, voices.steal)
                                     if s <= beat < e and beat < st))
             self.assertEqual(sounding_pitches(project.notes, beat, voices), expected)
+
+
+class RollGutterTests(RollTestCase):
+    def test_gutter_drag_resizes_and_saves_once(self):
+        from PySide6.QtCore import QPoint, Qt
+        from PySide6.QtTest import QTest
+        from phosphor.editor.layout_metrics import GUTTER_DEFAULT, GUTTER_RANGE
+        view = self.view(song(100))
+        view.resize(1000, 500); view.show(); self.addCleanup(view.close); self.app.processEvents()
+        saved = []
+        view.roll_preferences_changed.connect(lambda: saved.append(True))
+        QTest.mousePress(view, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, QPoint(view.gutter - 1, 200))
+        QTest.mouseMove(view, QPoint(view.gutter + 49, 200))
+        QTest.mouseRelease(view, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, QPoint(view.gutter + 49, 200))
+        self.assertEqual(view.gutter, GUTTER_DEFAULT + 50)
+        self.assertEqual(len(saved), 1)
+        self.assertEqual(view.x_of(view.scroll), view.gutter)
+        self.assertFalse(view.on_gutter_edge(view.gutter))  # A node at beat 0 sits on the edge itself.
+        QTest.mousePress(view, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, QPoint(view.gutter - 2, 200))
+        QTest.mouseMove(view, QPoint(0, 200))
+        QTest.mouseRelease(view, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, QPoint(0, 200))
+        self.assertEqual(view.gutter, GUTTER_RANGE[0])
+        QTest.mouseDClick(view, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, QPoint(view.gutter - 1, 200))
+        # QTest.mouseDClick leaves the button reported as held (Qt 6.10); later tests' history needs it up.
+        QTest.mouseRelease(view, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, QPoint(view.gutter - 1, 200))
+        self.assertEqual(view.gutter, GUTTER_DEFAULT)
+        # A right click during a gutter drag neither ends it nor opens a menu; only the left release does.
+        QTest.mousePress(view, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, QPoint(view.gutter - 1, 200))
+        QTest.mouseMove(view, QPoint(view.gutter + 19, 200))
+        QTest.mousePress(view, Qt.MouseButton.RightButton, Qt.KeyboardModifier.NoModifier, QPoint(view.gutter + 19, 200))
+        QTest.mouseRelease(view, Qt.MouseButton.RightButton, Qt.KeyboardModifier.NoModifier, QPoint(view.gutter + 19, 200))
+        self.assertEqual(view.drag[0], 'gutter')
+        QTest.mouseRelease(view, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, QPoint(view.gutter, 200))
+        self.assertIsNone(view.drag)
+        self.assertEqual(view.gutter, GUTTER_DEFAULT + 20)
+        # The size and pixel ratio stay first in the static key: paintEvent compares key[:3].
+        self.assertEqual(view.static_key()[:3], (view.width(), view.height(), view.devicePixelRatioF()))
 
 
 # Roll paint cache (P1) ----------------------------------------------------------------------
@@ -218,7 +255,7 @@ class RollPaintTests(RollTestCase):
         with patch.object(view, 'node_points', wraps=view.node_points) as convert:
             self.image(view, cached=False)
             convert.assert_called_once()
-            rect, lane = convert.call_args.args
+            rect, lane = convert.call_args.args[0], convert.call_args.args[1]
             self.assertEqual(lane, points)
             convert.reset_mock()
             view.segment_at(rect, points, -100., -100.)
@@ -302,7 +339,8 @@ class StoppedSignalTests(unittest.TestCase):
             changes = (('seek', lambda: setattr(w, 'playhead', 2.)),
                        ('edit', lambda: setattr(w, 'project', replace(project, bpm=100.))),
                        ('undo', lambda: setattr(w, 'project', project)),
-                       ('solo', lambda: setattr(w, 'output_project', lambda copy=replace(project): copy)),
+                       ('solo', lambda: setattr(w, 'output_project', lambda copy=replace(project,
+                           clips=(replace(project.clips[0], muted=True), *project.clips[1:])): copy)),
                        ('media', a.clear_decoded))
             for label, change in changes:
                 with self.subTest(label):

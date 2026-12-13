@@ -109,3 +109,15 @@ def flip(points, beat, length):
 
 def all_on(points):
     return all(p[1] >= .5 for p in points)
+
+
+def move_run(points, start, end, delta, length):
+    """Move a run within the clip, filling its old span with its neighbour's state."""
+    validate_switch(points, 'On/Off lane')
+    if not 0 <= start < end <= length: raise ValueError('Invalid On/Off run.')
+    delta = max(-start, min(float(delta), length - end))
+    if not delta: return tuple(points)
+    on = state_at(points, start)
+    neighbour = state_at(points, start - 1e-9 if start > 0 else end)
+    cleared = paint(points, start, end, neighbour)
+    return paint(cleared, start + delta, end + delta, on)

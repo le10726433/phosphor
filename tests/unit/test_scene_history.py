@@ -4,7 +4,7 @@ import sys
 import tracemalloc
 import unittest
 
-from phosphor.editor.history import (History, SceneState, describe_scene, saved_value, with_live,
+from phosphor.editor.history import (History, SceneState, describe, describe_scene, saved_value, with_live,
                                      heavy_payloads, LIVE_FIELDS, STRUCTURAL, SCENE_HISTORY_BUDGET)
 from phosphor.engine.signal_engine import Settings, Shape
 from phosphor.engine.transforms import new_transform, NoiseOptions, MAP, NOISE, ROTATE, SPIN
@@ -12,6 +12,7 @@ from phosphor.engine.function_plot import FunctionPlot, PARAMETRIC_OBJECT
 from phosphor.engine.custom_shape import Drawing, CUSTOM_OBJECT
 from phosphor.engine.model_object import MODEL_OBJECT
 from phosphor.engine.signal_engine import Param
+from phosphor.engine.composition import new_project
 from tests.unit.golden_scenes import dense_model
 
 
@@ -64,15 +65,28 @@ class SceneLabelTests(unittest.TestCase):
 
     def test_scene_settings_and_mode(self):
         s = self.base.settings
-        for values, label in ((dict(bpm=90.), 'Change tempo'), (dict(source='Single tone'), 'Change source'),
+        for values, label in ((dict(bpm=90.), 'Change tempo'), (dict(drive='frequency'), 'Change drive'),
                               (dict(drawing_gain=.3), 'Change level'), (dict(scale_root=50), 'Change scale'),
-                              (dict(tone_frequency=220.), 'Edit scene settings')):
+                              (dict(frequency=Param(220.)), 'Edit frequency')):
             with self.subTest(label=label):
                 self.assertEqual(self.label(replace(self.base, settings=replace(s, **values))), label)
         self.assertEqual(self.label(replace(self.base, mode='music')), 'Change listening mode')
 
     def test_structural_labels_never_merge(self):
         self.assertTrue({'Add object', 'Delete object', 'Reorder objects', 'Add transform', 'Remove transform'} <= STRUCTURAL)
+
+    def test_composer_drive_and_frequency_labels(self):
+        before = new_project()
+        clip = before.clips[0]
+        for settings, label in (
+                (replace(clip.settings, drive='frequency'), 'Change drive'),
+                (replace(clip.settings, frequency=replace(clip.settings.frequency, value=220.)), 'Edit frequency'),
+                (replace(clip.settings, frequency=replace(clip.settings.frequency, expression='110*2**t')), 'Edit frequency'),
+                (replace(clip.settings, frequency=replace(clip.settings.frequency, points=((0., .5, 'linear'),))), 'Edit frequency')):
+            with self.subTest(settings=settings, label=label):
+                after = replace(before, clips=(replace(clip, settings=settings), *before.clips[1:]))
+                self.assertEqual(describe(before, after), label)
+                self.assertEqual(describe(after, before), label)
 
 
 class SceneSnapshotTests(unittest.TestCase):
@@ -122,7 +136,8 @@ class SceneSnapshotTests(unittest.TestCase):
         self.assertEqual(len(shared), 51)
 
     def test_weight_estimate_is_close_to_cpython_size(self):
-        model = dense_model(); estimate = heavy_payloads(scene(Shape(solid=MODEL_OBJECT, model=model)))[id(model)]
+        model = replace(dense_model(), occluder_vertices=b'', occluder_triangles=b'')  # The wireframe estimate.
+        estimate = heavy_payloads(scene(Shape(solid=MODEL_OBJECT, model=model)))[id(model)]
         actual = sys.getsizeof(model.vertices) + sys.getsizeof(model.edges)
         actual += sum(sys.getsizeof(v) + sum(map(sys.getsizeof, v)) for v in model.vertices)
         actual += sum(sys.getsizeof(e) for e in model.edges)  # Small edge ints are cached by CPython.

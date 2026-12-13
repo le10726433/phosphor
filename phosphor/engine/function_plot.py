@@ -299,6 +299,23 @@ def _parse_expression(text, variables, label):
 _HELPERS = dict(_where=np.where, _and=np.logical_and, _or=np.logical_or, _not=np.logical_not)
 
 
+def beam_function(text, names, label='Beam function'):
+    code = parse_expression(text, names, label)
+    if set(code.co_names) & {'s', 'x', 'y', 'z'}:
+        raise ValueError(f'{label}: s, x, y and z are not available; use t (seconds) or p (beats).')
+    return code
+
+
+def evaluate_beam(code, **values):
+    """Evaluate only code produced by beam_function, in the shared maths namespace."""
+    with np.errstate(all='ignore'):
+        try:
+            return np.asarray(eval(code, {'__builtins__': {}, **FUNCTIONS, **CONSTANTS,
+                                         **_HELPERS, 's': 0., **values}), dtype=float)
+        except (ArithmeticError, ValueError, TypeError):
+            return np.asarray(np.nan)
+
+
 class CompiledPlot:
     """Evaluate a validated FunctionPlot at sample times and curve positions s; returns raw (N, 3) X/Y/Z."""
     def __init__(self, plot):

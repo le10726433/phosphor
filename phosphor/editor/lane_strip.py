@@ -1,5 +1,5 @@
 """Shared painter and hit tests for continuous bars, on/off blocks and gain lines."""
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from phosphor.display import theme as themes
 from PySide6.QtCore import Qt, QRectF, QPointF
 from PySide6.QtGui import QColor, QPen
@@ -16,6 +16,18 @@ class LaneItem:
     end: float | None = None
     selected: bool = False
     hold: bool = False  # LINE: hold this value to the next item (a step) instead of a ramp.
+    c1: float | None = None
+    c2: float | None = None
+    curve: bool = False
+
+
+def segment_samples(a, b, steps=24):
+    """Sample in the item's time domain; callers can map seconds through a tempo map."""
+    if not a.curve: return ((a.beat, a.value), (b.beat, b.value))
+    c1 = a.c1 if a.c1 is not None else a.value + (b.value-a.value)/3
+    c2 = a.c2 if a.c2 is not None else a.value + 2*(b.value-a.value)/3
+    return tuple((a.beat+(b.beat-a.beat)*u, (1-u)**3*a.value + 3*(1-u)**2*u*c1 + 3*(1-u)*u*u*c2 + u**3*b.value)
+                 for u in (i/steps for i in range(steps+1)))
 
 
 class LaneStrip:
@@ -46,7 +58,7 @@ class LaneStrip:
     def value_at(self, y):
         return min(1., max(0., (self.rect.bottom() - self.pad - y) / max(1., self.rect.height() - 2 * self.pad)))
 
-    def paint(self, p, colors, x_of, items, enabled=True, span=None, background=True, default=1.):
+    def paint(self, p, colors, x_of, items, enabled=True, span=None, background=True, default=1., clock=None):
         """Draw items. LINE joins them, extended flat across span (first, last beat), or draws a
         dashed line at `default` across span without items; background=False overlays another set."""
         m = themes.for_widget(self).metrics
@@ -60,7 +72,7 @@ class LaneStrip:
             for v in ((.25, .5, .75) if self.style != BLOCKS else ()):  # Blocks have two values only.
                 p.drawLine(QPointF(self.rect.left(), self.y_of(v)), QPointF(self.rect.right(), self.y_of(v)))
         if self.style == LINE:
-            self._paint_line(p, colors, x_of, items, span, default); p.restore(); return
+            self._paint_line(p, colors, x_of, items, span, default, clock); p.restore(); return
         for item in items:
             color = colors['text' if item.selected else 'trace']
             p.setPen(QPen(color, m.lane_selected_stroke if item.selected else m.lane_stroke))
@@ -74,7 +86,7 @@ class LaneStrip:
                 else: p.drawRect(rect)
         p.restore()
 
-    def _paint_line(self, p, colors, x_of, items, span, default):
+    def _paint_line(self, p, colors, x_of, items, span, default, clock=None):
         m = themes.for_widget(self).metrics
         color = colors['trace']
         if not items:
@@ -87,9 +99,16 @@ class LaneStrip:
         if span is not None:
             p.drawLine(QPointF(x_of(span[0]), nodes[0].y()), nodes[0])
             p.drawLine(nodes[-1], QPointF(x_of(span[1]), nodes[-1].y()))
-        for item, a, b in zip(items, nodes, nodes[1:]):
+        for item, following, a, b in zip(items, items[1:], nodes, nodes[1:]):
             if item.hold:
                 corner = QPointF(b.x(), a.y()); p.drawLine(a, corner); p.drawLine(corner, b)
+            elif item.curve:
+                a_item, b_item = item, following
+                if clock:
+                    seconds, beats = clock
+                    a_item, b_item = replace(item, beat=float(seconds(item.beat))), replace(following, beat=float(seconds(following.beat)))
+                sampled = [QPointF(x_of(float(beats(t)) if clock else t), self.y_of(v)) for t, v in segment_samples(a_item, b_item)]
+                for left, right in zip(sampled, sampled[1:]): p.drawLine(left, right)
             else: p.drawLine(a, b)
         for item, node in zip(items, nodes):
             square = QRectF(node.x() - 3, node.y() - 3, 6, 6)

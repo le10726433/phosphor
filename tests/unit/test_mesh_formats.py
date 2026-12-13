@@ -27,12 +27,19 @@ class MeshFormatTests(unittest.TestCase):
         for text, expected in cases:
             with self.subTest(expected=expected):
                 model, r = model_from_obj(text, 'Oracle')
-                value = json.dumps([model.document(), [r.source_edges, r.kept_edges, r.limited, r.smooth]])
+                # The wireframe oracle: surfaces (scene version 36) are checked in test_hidden_lines_surfaces.
+                document = {k: v for k, v in model.document().items() if not k.startswith('occluder_')}
+                value = json.dumps([document, [r.source_edges, r.kept_edges, r.limited, r.smooth]])
                 self.assertEqual(hashlib.sha256(value.encode()).hexdigest()[:16], expected)
 
     def assert_cube(self, path, text=TRIANGLES):
         model, _ = load_model(path)
-        self.assertEqual(replace(model, name='Model'), model_from_obj(text)[0])
+        expected = model_from_obj(text)[0]
+        # Surfaces keep each file's triangulation (the STL splits squares along other diagonals).
+        np.testing.assert_array_equal(model.occluder_points, expected.occluder_points)
+        self.assertEqual(len(model.occluder_faces), len(expected.occluder_faces))
+        bare = dict(occluder_vertices=b'', occluder_triangles=b'')
+        self.assertEqual(replace(model, name='Model', **bare), replace(expected, **bare))
 
     def test_stl_cube_and_limits(self):
         with tempfile.TemporaryDirectory() as folder:

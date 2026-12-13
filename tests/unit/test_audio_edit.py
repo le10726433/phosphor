@@ -141,7 +141,7 @@ class AudioEditTests(unittest.TestCase):
         np.testing.assert_array_equal(self.render(project), expected)
         flat, _ = e.set_gain_points(self.project, 0, ((0., 1., 'linear'), (.4, 1., 'linear')))
         np.testing.assert_array_equal(self.render(flat), self.render(self.project))
-        for bad in (((0., 1.5, 'linear'),), ((0., .5, 'curve', .1, .2),), ((.2, .5, 'linear'), (.1, .5, 'linear'))):
+        for bad in (((0., 1.5, 'linear'),), ((0., .5, 'curve', -.1, .2),), ((.2, .5, 'linear'), (.1, .5, 'linear'))):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 validate_project(replace(self.project, audio_clips=(replace(self.clip, gain_points=bad),)))
 
@@ -154,10 +154,48 @@ class AudioEditTests(unittest.TestCase):
         self.assertEqual(e.move_gain_node(points, 1, -1., 2.)[1], (0., 1., 'linear'))
         self.assertEqual(e.set_gain_shape(points, 0, 'hold')[0], (0., 1., 'hold'))
         self.assertEqual(e.delete_gain_node(points, 1), ((0., 1., 'linear'), (SECONDS, 1., 'linear')))
-        self.assertEqual(e.delete_gain_node(((0., 1., 'linear'), (1., .5, 'linear')), 0), ())
+        self.assertEqual(e.delete_gain_node(((0., 1., 'linear'), (1., .5, 'linear')), 0), ((1., .5, 'linear'),))
+        self.assertEqual(e.delete_gain_node(((1., .5, 'linear'),), 0), ())
         shifted = e.shift_points(((0., 0., 'linear'), (.4, 1., 'linear')), -.1)
         self.assertEqual(shifted[0][0], 0.); self.assertAlmostEqual(shifted[0][1], .25); self.assertAlmostEqual(shifted[1][0], .3)
         self.assertEqual(e.lane_value((), 3.), 1.)
+
+    def test_move_gain_nodes(self):
+        points = ((1., .2, 'hold'), (2., .8, 'linear'), (4., .5, 'linear'))
+        moved = e.move_gain_nodes(points, {0, 1}, .5, .1, 6.)
+        self.assertEqual([p[0] for p in moved], [1.5, 2.5, 4.])
+        self.assertEqual([p[2] for p in moved], ['hold', 'linear', 'linear'])
+        self.assertAlmostEqual(moved[0][1], .3); self.assertAlmostEqual(moved[1][1], .9)
+        self.assertEqual([p[0] for p in e.move_gain_nodes(points, {0, 1}, 9., 0., 6.)], [3., 4., 4.])
+        self.assertEqual([p[0] for p in e.move_gain_nodes(points, {0, 1}, -9., 0., 6.)], [0., 1., 4.])
+        self.assertEqual([p[0] for p in e.move_gain_nodes(points, {1, 2}, 9., 0., 6.)], [1., 4., 6.])
+        self.assertEqual([p[0] for p in e.move_gain_nodes(points, {1, 2}, -9., 0., 6.)], [1., 1., 3.])
+        self.assertEqual([p[1] for p in e.move_gain_nodes(points, {0, 1}, 0., .5, 6.)], [.7, 1., .5])
+        self.assertEqual([p[1] for p in e.move_gain_nodes(points, {0, 1}, 0., -2., 6.)], [0., 0., .5])
+
+    def test_curve_helpers(self):
+        points = ((0., .2, 'curve', .9, .1), (4., .8, 'linear'))
+        self.assertEqual(e.move_gain_node(points, 0, 0., .4)[0][3:], (.9, .1))
+        self.assertEqual(e.move_gain_nodes(points, {0}, 0., .1, 4.)[0][3:], (.9, .1))
+        self.assertEqual(e.add_gain_node(points, 4., 0., .4)[0][0][3:], (.9, .1))
+        self.assertEqual(e.set_gain_shape(points, 0, 'curve'), points)
+        self.assertEqual(e.delete_gain_node(points, 1), points[:1])
+        self.assertEqual(e.shift_points(points, 2.)[0], (2., *points[0][1:]))
+        for low, high in ((0., 3.), (1., 4.), (1., 3.)):
+            cut = e.cut_points(points, low, high)
+            ts = np.linspace(low, high, 101)
+            np.testing.assert_allclose(a.gain_at(cut, a.LANE_CLOCK, ts), a.gain_at(points, a.LANE_CLOCK, ts), atol=1e-14)
+        shifted = e.shift_points(points, -1.)
+        ts = np.linspace(0., 3., 101)
+        np.testing.assert_allclose(a.gain_at(shifted, a.LANE_CLOCK, ts), a.gain_at(points, a.LANE_CLOCK, ts+1.), atol=1e-14)
+        inserted, index = e.add_gain_node(points, 4., 2., e.lane_value(points, 2.))
+        self.assertEqual(index, 1)
+        np.testing.assert_allclose(a.gain_at(inserted, a.LANE_CLOCK, ts), a.gain_at(points, a.LANE_CLOCK, ts), atol=1e-14)
+        bent = e.bend_gain_segment(((0., .5, 'linear'), (4., .5, 'linear')), 0, .15)
+        self.assertAlmostEqual(e.lane_value(bent, 2.), .65)
+        self.assertEqual(e.set_gain_handle(bent, 0, 1, 2.)[0][3], 1.)
+        for nodes in (bent, e.set_gain_shape(points, 0, 'hold'), e.set_gain_shape(points, 1, 'curve')):
+            a._validate_lane(nodes, 'Test')
 
     def test_trim_shifts_the_gain_lane(self):
         lane = ((0., 0., 'linear'), (.4, 1., 'linear'))
@@ -233,6 +271,24 @@ class AudioEditTests(unittest.TestCase):
         a.decoded(str(self.path), self.clip.fingerprint, 44100); a._peaks.clear()
         self.assertEqual(a.waveform(str(self.path), self.clip.fingerprint).block_seconds, a.PEAK_BLOCK / 44100)
         self.assertIsNone(a.waveform(str(self.root / 'absent.wav'), ''))
+
+
+class TrackNodeCurveTests(unittest.TestCase):
+    def test_add_and_overwrite_track_nodes_preserve_curve_handles(self):
+        import ast
+        path = Path(__file__).resolve().parents[2] / 'phosphor/editor/composer_view.py'
+        tree = ast.parse(path.read_text(encoding='utf-8'))
+        function = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == 'add_track_node')
+        namespace = dict(audio_edit=e)
+        exec(compile(ast.Module(body=[function], type_ignores=[]), str(path), 'exec'), namespace)
+        add = namespace['add_track_node']
+        points = ((0., .2, 'curve', .9, .1), (4., .8, 'linear'))
+        inserted, index = add(points, 2., e.lane_value(points, 2.))
+        self.assertEqual(index, 1)
+        for t in np.linspace(0., 4., 51): self.assertAlmostEqual(e.lane_value(inserted, t), e.lane_value(points, t))
+        overwritten, index = add(points, 0., .3)
+        self.assertEqual(index, 0)
+        self.assertEqual(overwritten[0], (0., .3, *points[0][2:]))
 
 
 if __name__ == '__main__':

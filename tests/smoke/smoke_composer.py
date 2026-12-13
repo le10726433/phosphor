@@ -174,7 +174,7 @@ with patch.object(project_files, 'WORKSPACE_PATH', root / 'workspace.json'), \
     assert controls.values() == dict(wm.validated_mapping(changed), metronome_level=changed['metronome_level'],
                                      wheel_sensitivity=changed['wheel_sensitivity'], trackpad_sensitivity=changed['trackpad_sensitivity'])
     w.apply_preferences(changed)
-    pos = QPoint(cv.GUTTER + 100, view.roll_top + 40)
+    pos = QPoint(view.gutter + 100, view.roll_top + 40)
     scale, scroll, row = view.scale, view.scroll, view.row
     app.sendEvent(view, QWheelEvent(QPointF(pos), QPointF(view.mapToGlobal(pos)), QPoint(), QPoint(0, 120),
                                    Qt.MouseButton.NoButton, Qt.KeyboardModifier.ShiftModifier,
@@ -252,7 +252,7 @@ with patch.object(project_files, 'WORKSPACE_PATH', root / 'workspace.json'), \
         for roll, attribute in ((cv.NOTE_ROLL, 'row'), (cv.TRANSFORM_ROLL, 'block')):
             view.set_roll(roll); view.setFocus()
             before = getattr(view, attribute)
-            pos = QPoint(cv.GUTTER + 100, view.roll_top + cv.LANES_TOP + 40)
+            pos = QPoint(view.gutter + 100, view.roll_top + cv.LANES_TOP + 40)
             QTest.keyPress(w, Qt.Key.Key_Alt)
             # Windows maps Alt + vertical wheel to angleDelta().x().
             for delta in (QPoint(120, 0), QPoint(0, 120)):
@@ -277,7 +277,7 @@ with patch.object(project_files, 'WORKSPACE_PATH', root / 'workspace.json'), \
                 ('scroll', dict(baseline_preferences, wheel_scroll='alt', wheel_height='shift'))):
             w.apply_preferences(mapping)
             view.scroll = 10.; before_scale, before_scroll = view.scale, view.scroll
-            pos = QPoint(cv.GUTTER + 100, 8)
+            pos = QPoint(view.gutter + 100, 8)
             QTest.keyPress(w, Qt.Key.Key_Alt)
             app.sendEvent(view, QWheelEvent(QPointF(pos), QPointF(view.mapToGlobal(pos)), QPoint(), QPoint(120, 0),
                                            Qt.MouseButton.NoButton, Qt.KeyboardModifier.AltModifier,
@@ -318,25 +318,25 @@ with patch.object(project_files, 'WORKSPACE_PATH', root / 'workspace.json'), \
     view.scroll, view.scale = 50., 400.
     w.activateWindow(); view.setFocus(); app.processEvents()
     QTest.keyClick(view, Qt.Key.Key_0, Qt.KeyboardModifier.ControlModifier)
-    assert view.scroll == 0. and cv.GUTTER <= view.x_of(0.)
+    assert view.scroll == 0. and view.gutter <= view.x_of(0.)
     assert view.width() - 60 <= view.x_of(w.project.end_beats) <= view.width() - 20
     song_scale = view.scale
     view.note_selection = {0, 1}
     w.zoom_selection_action.trigger()
     assert view.scale > song_scale and view.scroll > 0.
-    assert cv.GUTTER + 20 <= view.x_of(6.) <= cv.GUTTER + 28
+    assert view.gutter + 20 <= view.x_of(6.) <= view.gutter + 28
     assert view.width() - 28 <= view.x_of(11.) <= view.width() - 20
     assert view.x_of(80.) > view.width()  # Unselected notes do not expand the fit.
     view.note_selection = set()
     w.zoom_selection_action.trigger()
-    assert cv.GUTTER <= view.x_of(view.clip.start) <= cv.GUTTER + 28
+    assert view.gutter <= view.x_of(view.clip.start) <= view.gutter + 28
     assert view.x_of(view.clip.end) <= view.width() - 20
     assert w.project is before and w.playhead_beats == playhead
     w.set_project(original); view.scroll, view.scale = 0., 40.
 
     # Playback blocks come from the song: the audio engine renders the note under each clip.
     w.set_project(replace(w.project, notes=(Note(0., 8., 57), Note(16., 8., 45))))
-    settings = replace(w.output_settings(), source='Single tone')
+    settings = replace(w.output_settings(), drive='notes', source=q.SCALE_NAME)
     w.audio.parameters = (settings, 'drawing'); w.audio.composer = (w.project, 0.); w.audio.frames = 0
     block = w.audio._next_block(4800)
     expected = np.clip(render_song(np.arange(4800) / settings.sample_rate, w.project, settings), -1, 1)
@@ -410,11 +410,12 @@ with patch.object(project_files, 'WORKSPACE_PATH', root / 'workspace.json'), \
     # Transport and panels fit at supported native window sizes.
     # One transport row needs about 1610 px since R12's metronome controls and about
     # 1680 px since 0.53.0's Cycle toggle (panel 36 px narrower than the window) and about
-    # 1785 px since 0.62.0's Notes menu button; 1800 checks it.
-    for width, height in ((1000, 700), (1220, 840), (1800, 1000)):
+    # 1785 px since 0.62.0's Notes menu button, and about 1840 px since HF1 gave Classic's menu buttons
+    # (Notes, Record, Add clip) room for their ▾; 1880 checks it.
+    for width, height in ((1000, 700), (1220, 840), (1880, 1000)):
         w.resize(width, height); QTest.qWait(100); app.processEvents()
         panel = w.composer_panel
-        if width in (1000, 1800):
+        if width in (1000, 1880):
             assert panel.clip_row_wrapped == (width == 1000), (width, panel.width())
         for widget in panel.findChildren(QWidget):
             if not widget.isVisible() or widget is panel.timeline or panel.timeline.isAncestorOf(widget):

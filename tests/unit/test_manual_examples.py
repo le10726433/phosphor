@@ -18,6 +18,7 @@ from phosphor.engine.function_plot import FunctionPlot, Variable, PARAMETRIC_OBJ
 from phosphor.engine.lane_access import automatable, set_points
 from phosphor.engine.scene_path import INSTANT_TRAVEL
 from phosphor.engine.signal_engine import Settings, Shape, render, validate
+from phosphor.engine.script_object import SCRIPT_OBJECT, ScriptCode, synced_variables, evaluate
 from phosphor.engine.transforms import FIELDS, KINDS, Param, NoiseOptions, new_transform
 
 MANUAL = Path(__file__).resolve().parents[2]/'docs'/'manual'
@@ -48,7 +49,7 @@ def plot(spec):
 
 
 def base(shapes, travel=INSTANT_TRAVEL):
-    return Settings(source='Single tone', tone_frequency=110., travel_speed=travel, shapes=tuple(shapes))
+    return Settings(drive='frequency', frequency=Param(110.), travel_speed=travel, shapes=tuple(shapes))
 
 
 def shape_for(spec):
@@ -57,13 +58,16 @@ def shape_for(spec):
     variables = tuple(Variable(v['name'], float(v['value']), float(v['low']), float(v['high']), v.get('expression', ''))
                       for v in spec.get('object_variables', ()))
     if name == PARAMETRIC_OBJECT: return Shape(solid=PARAMETRIC_OBJECT, plot=plot(spec), transform_variables=variables)
-    return Shape(solid=name, transform_variables=variables)
+    # Hidden lines (HL1a): "hidden_lines": true on an object with surfaces.
+    return Shape(solid=name, transform_variables=variables, hidden_lines=spec.get('hidden_lines', False) is True,
+                 hidden_change=spec.get('hidden_change', 'Instant'))
 
 
 def stack(steps):
     result = []
     for step in steps:
         transform = new_transform(step['transform'])
+        if 'axes' in step: transform = replace(transform, axes=step['axes'])
         if 'noise' in step:
             options = dict(step['noise'])
             if 'curve' in options: options['curve'] = tuple(tuple(node) for node in options['curve'])
@@ -109,6 +113,14 @@ class ManualExampleTests(unittest.TestCase):
                     self.assertTrue(np.isfinite(xy).all())
                     self.assertLessEqual(float(np.abs(xy).max()), 2.5, 'far outside the screen')
                     self.assert_draws(base([shape_for(spec)]), spec['id'])
+                elif kind == 'script':
+                    source = spec['source']
+                    code = ScriptCode(source, spec.get('detail', 256), synced_variables(source, ()))
+                    shape = Shape(solid=SCRIPT_OBJECT, script=code)
+                    xyz = evaluate(code, np.linspace(0., 1., 64), float(TIMES[0]), 120.)
+                    self.assertTrue(np.isfinite(xyz).all())
+                    self.assertLessEqual(float(np.abs(xyz).max()), 2.5, 'far outside the screen')
+                    self.assert_draws(base([shape]), spec['id'])
                 elif kind == 'transform':
                     for step in spec['steps']: self.assertIn(step['transform'], KINDS)
                     shape = replace(shape_for(spec), transforms=stack(spec['steps']))
@@ -119,7 +131,7 @@ class ManualExampleTests(unittest.TestCase):
                 elif kind == 'lane':
                     # A lane spec carries its context: "object", "steps", or "x"/"y"/"variables".
                     shape = replace(shape_for(spec), transforms=stack(spec.get('steps', ())))
-                    clip = Clip(0., 16., base([shape]))
+                    clip = Clip(0., 16., replace(base([shape]), drive='notes'))
                     key = lane_key(spec['key'], clip)
                     self.assertIn(key, automatable(clip), f'{spec["key"]} is not automatable on this clip')
                     points = tuple((float(b), float(g), s) for b, g, s in spec['points'])
@@ -127,6 +139,14 @@ class ManualExampleTests(unittest.TestCase):
                     project = validate_project(Project(clips=(clip,), notes=(Note(0., 16., 57),)))
                     song = render_song(project.seconds(np.linspace(.5, 15.5, 4096)), project, Settings())
                     self.assertTrue(np.isfinite(song).all())
+                elif kind == 'frequency':
+                    # A Frequency drive expression (FQ1): it validates, stays in range over 16 s, and draws.
+                    from phosphor.engine.frequency_drive import FrequencySource, TONE_RANGE
+                    settings = replace(base([shape_for(spec)]), frequency=Param(110., str(spec['expression'])))
+                    self.assertTrue(settings.frequency.expression, 'a frequency example is an expression')
+                    hz = FrequencySource(settings).frequency_at(np.linspace(0., 16., 961))
+                    self.assertTrue(np.isfinite(hz).all() and (hz >= TONE_RANGE[0]).all() and (hz <= TONE_RANGE[1]).all())
+                    self.assert_draws(settings, spec['id'])
                 else:
                     self.fail(f'unknown example kind {kind!r}')
 

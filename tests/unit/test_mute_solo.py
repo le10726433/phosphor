@@ -1,4 +1,5 @@
 """M1 hard switches: exact audio, persisted flags and window-only audition."""
+from tests.unit.scene_versions import downgrade
 import json
 import os
 import unittest
@@ -17,7 +18,7 @@ class SwitchAudioTests(unittest.TestCase):
     def setUp(self):
         self.a = Shape(uid='a', position_x=-.3, shape_size=.4)
         self.b = Shape(uid='b', solid='Tetrahedron', position_x=.4, shape_size=.3)
-        self.settings = Settings(source='Single tone', shapes=(self.a, self.b))
+        self.settings = Settings(drive='frequency', shapes=(self.a, self.b))
         self.times = np.arange(4800)/48000
 
     def audio(self, shapes):
@@ -69,7 +70,7 @@ class SwitchAudioTests(unittest.TestCase):
         self.assertNotIn('solo', json.dumps(doc))
 
     def test_version_18_defaults_and_rejects_new_flags(self):
-        doc = scene_document(self.settings, 'drawing', ''); doc['version'] = 18
+        doc = scene_document(self.settings, 'drawing', ''); doc = downgrade(doc, 18)
         self.assertEqual(scene_from_document(doc)[0], self.settings)
         doc['shapes'][0]['muted'] = True
         with self.assertRaises(ValueError): scene_from_document(doc)
@@ -175,9 +176,11 @@ class WindowSwitchTests(unittest.TestCase):
         w.toggle_objects('mute', 0)
         w.overlay(.25)
         layers = w.host.scope.overlays
-        self.assertEqual(len(layers), 6)  # Guides, outline, three axes, handles (UI1).
+        # Guides, outline, the scene frame's three axes and its S, the object frame's three axes
+        # (on screen, so no O label; RX1), handles (UI1).
+        self.assertEqual(len(layers), 10)
         self.assertLess(layers[1][1].alphaF(), .25)
-        self.assertTrue(all(len(points) for points, _ in layers[1:5]))  # Outline and axes (guides and hidden handles may be empty).
+        self.assertTrue(all(len(points) for points, _ in layers[1:9]))  # Outline, frames (guides and hidden handles may be empty).
 
 
 if __name__ == '__main__': unittest.main()

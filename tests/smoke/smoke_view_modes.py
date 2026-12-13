@@ -7,7 +7,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 import numpy as np
 from PySide6.QtWidgets import QApplication,QDialogButtonBox
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt,QPoint
 from PySide6.QtGui import QImage
 from PySide6.QtTest import QTest
 from phosphor.editor import qt_app as q
@@ -23,7 +23,29 @@ w.apply_signal_preferences(dict(corner_dwell_us=0.))
 before=w.scene.document()
 w.set_fullscreen(True);settle_view_mode()
 assert w.isFullScreen() and w.sidebar.isVisible()
+idle_clock=[0.];w.cursor_hider.clock=lambda:idle_clock[0]
+w.cursor_hider.position=lambda:QPoint(5,5)  # Only the view's own events count as movement here.
+w.cursor_hider.holds.clear()  # The EF3 bar's hover hold follows the real pointer; smoke_fullscreen_bar covers holds.
 w.set_immersive(True);settle_view_mode();w.tick()
+assert w.host.view.cursor().shape()==Qt.CursorShape.ArrowCursor and not w.cursor_hider.hidden
+w.cursor_hider.check();idle_clock[0]+=3.1;w.cursor_hider.check()
+assert w.cursor_hider.hidden and w.host.view.cursor().shape()==Qt.CursorShape.BlankCursor
+assert w.centralWidget().cursor().shape()==Qt.CursorShape.BlankCursor
+QTest.mouseMove(w.host.view,QPoint(110,120));app.processEvents()
+QTest.mouseMove(w.host.view,QPoint(137,149));app.processEvents()
+assert not w.cursor_hider.hidden and w.host.view.cursor().shape()==Qt.CursorShape.ArrowCursor
+assert w.centralWidget().cursor().shape()==Qt.CursorShape.ArrowCursor
+idle_clock[0]+=3.1;w.cursor_hider.check()
+QTest.mouseMove(w.host.view,QPoint(137,149));app.processEvents()
+assert w.cursor_hider.hidden, 'repeated hover at rest must not reveal the cursor'
+idle_clock[0]+=1.;w.cursor_hider.retarget()
+assert w.cursor_hider.timer.isActive() and not w.cursor_hider.hidden
+assert w.host.view.cursor().shape()==Qt.CursorShape.ArrowCursor
+assert w.centralWidget().cursor().shape()==Qt.CursorShape.ArrowCursor
+w.cursor_hider.check();idle_clock[0]+=2.9;w.cursor_hider.check()
+assert not w.cursor_hider.hidden, 'retarget must restart the idle clock'
+idle_clock[0]+=.2;w.cursor_hider.check()
+assert w.cursor_hider.hidden, 'retarget must keep auto-hide active'
 assert w.isFullScreen() and w.immersive and not w.sidebar.isVisible() and not w.app_bar.isVisible()
 assert not w.status.isVisible() and not w.viewer_heading.isVisible()
 assert not w.host.scope.overlays and not w.handles
@@ -51,6 +73,9 @@ if '--headless' not in sys.argv:
     w.apply_preferences(baseline);w.timer.start()
 QTest.keyClick(w.host.view,Qt.Key.Key_Escape);settle_view_mode()
 assert not w.immersive and w.isFullScreen() and w.sidebar.isVisible() and w.app_bar.isVisible()
+assert not w.cursor_hider.hidden and not w.cursor_hider.timer.isActive()
+assert w.host.view.cursor().shape()==Qt.CursorShape.ArrowCursor
+assert w.centralWidget().cursor().shape()==Qt.CursorShape.ArrowCursor
 assert not w.stage.fill_screen and w.host.width()==w.host.height()
 QTest.keyClick(w.host.view,Qt.Key.Key_Escape);settle_view_mode()
 assert not w.isFullScreen()

@@ -8,13 +8,13 @@ edited(profile); the preferences dialog then switches the display to Custom.
 """
 import math
 import numpy as np
-from PySide6.QtCore import QPointF, QRectF, Qt, Signal
+from PySide6.QtCore import QPointF, QRectF, Qt, Signal, QSignalBlocker
 from PySide6.QtGui import QColor, QPainter, QPainterPath, QPen, QPixmap, QIcon
 from PySide6.QtWidgets import (QColorDialog, QDoubleSpinBox, QGridLayout, QLabel, QPushButton,
                                QSizePolicy, QVBoxLayout, QWidget)
 from phosphor.display import theme as themes
 from phosphor.editor.layout_metrics import SPIN_MIN
-from phosphor.editor.panel_widgets import FlowRow
+from phosphor.editor.panel_widgets import FlowRow, WrappedCaption
 from phosphor.display.phosphor import (DEFAULT_GRAPHICS_QUALITY, PHOSPHOR_CUSTOM, PROFILE_RANGES,
                                       afterglow_level_at, decay_preview)
 from phosphor.editor.paint_guard import guarded_paint
@@ -138,7 +138,10 @@ class DecayPlot(QWidget):
     def handle_at(self, position):
         if self.profile is None or not self.isEnabled():
             return None
-        found = [(math.dist((point.x(), point.y()), (position.x(), position.y())), name) for name, point in self.handles().items()]
+        found = [(math.dist((point.x(), point.y()), (position.x(), position.y())), name)
+                 for name, point in self.handles().items()
+                 if f'{name}_time' not in getattr(self, 'driven', {})]
+        if not found: return None
         distance, name = min(found)
         return name if distance <= GRAB_RADIUS else None
 
@@ -188,13 +191,14 @@ class PhosphorEditor(QWidget):
         super().__init__()
         self.profile = None
         self.syncing = False
+        self.driven = {}
         layout = QVBoxLayout(self); layout.setContentsMargins(0, 0, 0, 0)
         self.plot = DecayPlot(theme); self.plot.setObjectName('decay_plot')
         if compact: self.plot.setMinimumSize(200, 140)  # UI2: fits the narrowest side panel.
         self.plot.edited.connect(self.plot_edited)
         layout.addWidget(self.plot, 1)
         grid = QGridLayout(); layout.addLayout(grid)
-        self.fields = {}
+        self.fields = {}; self.field_labels = {}
         for row, (key, label, scale, decimals) in enumerate(self.FIELDS):
             low, high = PROFILE_RANGES[key]
             field = QDoubleSpinBox(); field.setObjectName(key)
@@ -202,7 +206,8 @@ class PhosphorEditor(QWidget):
             field.setSingleStep(.01 if scale == 1 else 1.); field.setKeyboardTracking(False)
             field.valueChanged.connect(lambda value, key=key, scale=scale: self.typed(key, value/scale))
             if compact: field.setMinimumWidth(SPIN_MIN)  # UI2: a minimum; the field widens with the panel.
-            grid.addWidget(QLabel(label), row, 0); grid.addWidget(field, row, 1)
+            caption = WrappedCaption(label); self.field_labels[key] = caption
+            grid.addWidget(caption, row, 0); grid.addWidget(field, row, 1)
             self.fields[key] = (field, scale)
         self.colors = {}
         if compact: colors = FlowRow(); layout.addLayout(colors)  # Wraps in a narrow side panel (UI2).
@@ -220,6 +225,7 @@ class PhosphorEditor(QWidget):
 
     def set_profile(self, profile, intensity, enabled=True, quality=DEFAULT_GRAPHICS_QUALITY, name=PHOSPHOR_CUSTOM):
         self.profile = dict(profile)
+        self.intensity, self.quality, self.name = intensity, quality, name
         self.syncing = True
         try:
             for key, (field, scale) in self.fields.items():
@@ -231,13 +237,31 @@ class PhosphorEditor(QWidget):
         self.plot.set_profile(profile, intensity, quality, name)
         self.setEnabled(enabled)
 
+    def set_driven(self, driven):
+        self.driven = {key: value for key, value in driven.items() if key in self.profile}
+        profile = dict(self.profile, **{key: value[0] for key, value in self.driven.items()})
+        for key, label, scale, decimals in self.FIELDS:
+            field = self.fields[key][0]
+            blocker = QSignalBlocker(field); field.setValue(profile[key]*scale); del blocker
+            field.setEnabled(key not in self.driven)
+            self.field_labels[key].setText(f'{label} · {self.driven[key][1]}' if key in self.driven else label)
+        for key, button in self.colors.items():
+            blocker = QSignalBlocker(button)
+            caption = 'Flash colour' if key == 'flash_color' else 'Afterglow colour'
+            button.setText(f'{caption} ·\n{self.driven[key][1]}' if key in self.driven else caption)
+            button.setIcon(swatch(profile[key])); button.setEnabled(key not in self.driven); del blocker
+        self.plot.driven = self.driven
+        if self.plot.drag and f'{self.plot.drag}_time' in self.driven: self.plot.drag = None
+        self.plot.set_profile(profile, self.intensity, self.quality, self.name)
+
     def change(self, **values):
         if self.profile is None or self.syncing:
             return
-        self.edited.emit(dict(self.profile, **values))
+        self.edited.emit(dict(self.profile, **{k: v for k, v in values.items() if k not in self.driven}))
 
     def plot_edited(self, profile):
-        self.edited.emit(dict(profile))
+        # The graph displays resolved values too; keep them out of preference edits.
+        self.change(**profile)
 
     def typed(self, key, value):
         low, high = PROFILE_RANGES[key]

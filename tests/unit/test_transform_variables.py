@@ -1,4 +1,5 @@
 """Transforms T5 (0.81.0): object variables shared by the stack and by Path Start and Trace."""
+from tests.unit.scene_versions import downgrade
 from dataclasses import replace
 import json
 import tempfile
@@ -297,7 +298,7 @@ class LaneTests(unittest.TestCase):
         parked = r.replaced(equation, 'Cube')
         self.assertEqual(parked_lanes(parked.lanes), {'w': LANE})
         document = scene_document(Settings(shapes=(equation, parked)), 'drawing', '')
-        document = json.loads(json.dumps(dict(document, version=23)))
+        document = json.loads(json.dumps(downgrade(document, 23)))
         settings, _, _ = scene_from_document(document)
         keys = automatable(Clip(0., 4., settings))
         self.assertIn(('variable', 0, 'w'), keys)
@@ -331,7 +332,7 @@ class FileTests(unittest.TestCase):
     def test_version_gate_and_invalid_documents(self):
         document = json.loads(json.dumps(scene_document(Settings(shapes=(self.shape(),)), 'drawing', '')))
         with self.assertRaisesRegex(ValueError, 'scene version 24'):
-            scene_from_document(dict(document, version=23))
+            scene_from_document(downgrade(document, 23))
         item = document['shapes'][0]
         for bad in ([], 'a', [dict(name='a')], [dict(name='a', value=1., low=0., high=2., colour=1)],
                     [dict(name='x', value=1., low=0., high=2.)]):
@@ -344,10 +345,10 @@ class FileTests(unittest.TestCase):
         document = json.loads(json.dumps(scene_document(older, 'drawing', '')))
         for version in (21, 22, 23):
             with self.subTest(version=version):
-                settings = scene_from_document(dict(document, version=version))[0]
+                settings = scene_from_document(downgrade(document, version))[0]
                 self.assertEqual(settings.shapes, older.shapes)
                 self.assertTrue(all(s.transform_variables == () for s in settings.shapes))
-                self.assertEqual(scene_document(settings, 'drawing', ''), dict(document, version=SCENE_VERSION))
+                self.assertEqual(scene_document(settings, 'drawing', ''), downgrade(document, SCENE_VERSION))
 
 
 if __name__ == '__main__':

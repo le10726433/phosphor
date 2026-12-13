@@ -4,7 +4,7 @@ Use transforms to turn, stretch, move, project, reshape or disturb individual ob
 
 ## 7.1 The transform stack
 
-Open **Scene › Transform** and choose the target in **Object**. Above the stack, **Variables** holds the object's own numbers, which every step can read by name (see [Variables](#78-variables)). Click **Add** and choose a transform kind. The new step is inserted after the selected step. The power icon beside a step enables or disables it without deleting it. **Duplicate** copies the selected step immediately after it; **Remove** deletes it. **↑** runs it earlier and **↓** runs it later. Each object can have at most 16 steps (`MAX_TRANSFORMS`), including disabled ones. **Add › Saved** inserts a step or stack you saved earlier (see [Saved transforms](#79-saved-transforms)).
+Open **Scene › Object transform** and choose the target in **Object**. Above the stack, **Variables** holds the object's own numbers, which every step can read by name (see [Variables](#78-variables)). Click **Add** and choose a transform kind from its group: **Spatial**, **Motion & Camera**, **Deform**, **Multiply & Topology** or **Stylize & Custom** (the last three are described in [Deform, copies and stylize](#710-deform-copies-and-stylize)). The new step is inserted after the selected step. The power icon beside a step enables or disables it without deleting it. **Duplicate** copies the selected step immediately after it; **Remove** deletes it. **↑** runs it earlier and **↓** runs it later. Each object can have at most 16 steps (`MAX_TRANSFORMS`), including disabled ones. **Add › Saved** inserts a step or stack you saved earlier (see [Saved transforms](#79-saved-transforms)).
 
 **Alt/Option-click the power icon** to solo that step; repeat to clear. Only that step
 is active, even if its saved power flag was off. Transform solo is temporary, never saved,
@@ -20,11 +20,11 @@ lane. See [On/Off lanes](08-composer.md#onoff-lanes).
 ![Transform stack](images/panel-scene-transform.png)
 *The selected object's ordered steps and fields.*
 
-Order matters: translating before rotating swings the translated object around the origin; translating afterwards moves the already-rotated object. The examples below specify complete stacks in top-to-bottom order. Unlisted fields keep their defaults.
+Order matters. A Rotate or Spin step with **Axes › Object** (the default for new steps) turns the object about its own axes and centre, wherever earlier steps moved and turned them, so Translate then Rotate spins in place. With **Axes › View**, translating before rotating swings the translated object around the origin, and translating afterwards moves the already-rotated object. The examples below specify complete stacks in top-to-bottom order. Unlisted fields keep their defaults.
 
 ## 7.2 Pose order and clocks
 
-The pose pipeline is the transform stack, the retained rotation/spin pose fields (also used by motion-follow code), then **Size** and **Position**. Motion-path following also contributes to the object's final placement. Stack coordinates are therefore in object units, before final Size/Position. New objects rest untilted; older scenes preserve their tilt with a first Rotate X step.
+The pose pipeline is the transform stack, the retained rotation/spin pose fields (also used by motion-follow code; new objects turn them about the object's own axes and centre, older scenes about the viewport axes), then **Size** and **Position**. Motion-path following also contributes to the object's final placement. Stack coordinates are therefore in object units, before final Size/Position. New objects rest untilted; older scenes preserve their tilt with a first Rotate X step.
 
 Transforms update once per pose frame, at **Mix › Rotation updates (Hz)** (1…240 Hz, 60 by default). In an expression, `t` is that pose's time in seconds and `p=t*tempo/60` is its beat clock. Composer uses the clip-local scene clock, preserved across left-edge trims; Sandbox uses the Composer tempo too. Increasing Rotation updates gives finer motion steps. **Noise / Sample** displaces every output sample, although its intensity expression is evaluated on the pose clock; **Wobble** moves the pose. Equation X/Y and equation variables have their own per-sample evaluation; see [Parametric equations](06-parametric-equations.md).
 
@@ -34,7 +34,7 @@ The following labels, internal names, static ranges and defaults come from `tran
 
 | Kind | UI field → internal name | Unit | Static range | Default | Effect |
 |---|---|---|---|---|---|
-| Rotate | **X (°)** → `x`; **Y (°)** → `y`; **Z (°)** → `z` | degrees | −180…180 | 0 each | Rotate about X, then Y, then Z, using fixed viewport axes. |
+| Rotate | **X (°)** → `x`; **Y (°)** → `y`; **Z (°)** → `z` | degrees | −180…180 | 0 each | Rotate about X, then Y, then Z: the object's own axes (Axes › Object) or fixed viewport axes (Axes › View). |
 | Spin | **X (rev/s)** → `x`; **Y (rev/s)** → `y`; **Z (rev/s)** → `z` | revolutions/second | −10…10 | 0 each | Apply angle `360*rate*t`, X then Y then Z. |
 | Translate | **X** → `x`; **Y** → `y`; **Z** → `z` | object units | −10…10 | 0 each | Add an offset to each coordinate; final Size scales this offset too. |
 | Scale | **X (×)** → `x`; **Y (×)** → `y`; **Z (×)** → `z` | multiplier | −10…10 | 1 each | Multiply each coordinate; zero flattens an axis, negative values flip it. |
@@ -50,6 +50,13 @@ The following labels, internal names, static ranges and defaults come from `tran
 ### Rotate
 
 Turn a Cube 30° about Z. The rotation is applied to its untilted geometry.
+
+**Axes** chooses what the step turns about:
+- **Object** (new steps): the object's own axes and centre. Earlier Rotate and Spin steps turn the axes, and earlier Translate, Motion path, Scale, Shear and Mirror steps move the centre; Scale, Shear and Mirror leave the axes square. Within one step X, Y and Z follow each other: Y turns about the axis X has already turned. Steps that bend the shape (Map, Perspective, Twist, Bend, Wave, Spherize, Noise and the like) and fields with a per-point expression leave the axes where they were.
+- **View**: fixed viewport axes through the object's origin, X then Y then Z. Every Rotate and Spin step in a scene saved before 0.93.27 is View, so old scenes look and sound exactly as before.
+
+Two turns about the object's own axes: X 35°, then Y 50° about the tilted Y.
+<!-- example: {"id":"rotate-intrinsic","kind":"transform","object":"Cube","steps":[{"transform":"Rotate","axes":"object","fields":{"x":35,"y":50}}]} -->
 <!-- example: {"id":"rotate-fixed","kind":"transform","object":"Cube","steps":[{"transform":"Rotate","fields":{"z":30}}]} -->
 
 ### Spin
@@ -134,8 +141,11 @@ For an animated slant, set **Shear › X by Y** = `0.3*sin(tau*t/4)`.
 For a route-dependent ripple, set **Translate › Y** = `0.1*sin(4*tau*s+tau*t)`.
 <!-- example: {"id":"route-ripple","kind":"transform","object":"Cube","steps":[{"transform":"Translate","fields":{"y":"0.1*sin(4*tau*s+tau*t)"}}]} -->
 
-Rotate a translated Cube to make the offset orbit the origin: Translate X 0.3, then Rotate Z `90*t`.
-<!-- example: {"id":"ordered-orbit","kind":"transform","object":"Cube","steps":[{"transform":"Translate","fields":{"x":0.3}},{"transform":"Rotate","fields":{"z":"90*t"}}]} -->
+Rotate a translated Cube with **Axes › View** to make the offset orbit the origin: Translate X 0.3, then Rotate Z `90*t`.
+<!-- example: {"id":"ordered-orbit","kind":"transform","object":"Cube","steps":[{"transform":"Translate","fields":{"x":0.3}},{"transform":"Rotate","axes":"view","fields":{"z":"90*t"}}]} -->
+
+With **Axes › Object** the same stack spins the Cube in place at its new centre.
+<!-- example: {"id":"ordered-spin-in-place","kind":"transform","object":"Cube","steps":[{"transform":"Translate","fields":{"x":0.3}},{"transform":"Rotate","axes":"object","fields":{"z":"90*t"}}]} -->
 
 Translate after rotation instead to keep the offset fixed on screen: Rotate Z `90*t`, then Translate X 0.3.
 <!-- example: {"id":"ordered-fixed-offset","kind":"transform","object":"Cube","steps":[{"transform":"Rotate","fields":{"z":"90*t"}},{"transform":"Translate","fields":{"x":0.3}}]} -->
@@ -208,7 +218,7 @@ Scene version 22 adds Map; earlier builds cannot open a scene saved by this one.
 
 ## 7.8 Variables
 
-**Variables**, at the top of **Scene › Transform**, are the object's own numbers. Click
+**Variables**, at the top of **Scene › Object transform**, are the object's own numbers. Click
 **+ Variable** to add one (named `a`, then `b`, …; at most eight per object). Each has a
 name, **min** and **max**, a remove button **✕** and a **value** slider. Every step's
 expressions, Map's formulas included, and the object's **Path › Start** and **Trace** can
@@ -280,3 +290,125 @@ Save a step or a whole stack to reuse it on other objects and in other scenes.
   ([Files](12-reference.md#125-files)). If the file is damaged, or was written by a newer
   phosphor, **Add › Saved** says so and saving is refused, so the file is never overwritten;
   the rest of the app works as usual.
+
+## 7.10 Deform, copies and stylize
+
+These steps reshape an object, multiply it or change how the beam draws it. Like every step
+they run in stack order, and their numeric fields accept expressions and automation lanes
+unless the table says otherwise.
+
+**Deform** bends the drawn points. A straight edge stays straight, because only its end points
+move: on a Cube or another low-poly object, put **Subdivide** above the deformer so each edge
+has points in between to curve. When the selected deformer has no Subdivide above it, the
+panel offers to add one.
+
+**Multiply & Topology** changes how many points and copies the route has. The copies join
+into one continuous beam route, with a jump from each copy to the next. Gridify and Radial
+array number their copies: later steps can read `gx`, `gy` and `gz` (Gridify) or `gx` (Radial
+array) in expressions, for example a Spin rate of `0.2*(gx+1)` so each copy turns at its own
+speed. A stack may hold at most 65,536 points and 131,072 route entries after these steps;
+a step that would go past that is refused with a message, and the object keeps its last
+valid shape. More copies also mean more to draw in each cycle, so each copy gets dimmer and
+coarser; fewer, larger copies read best on a scope.
+
+| Kind | UI field → internal name | Static range | Default | Effect |
+|---|---|---|---|---|
+| Twist | **X (°/unit)**, **Y (°/unit)**, **Z (°/unit)** → `x`, `y`, `z` | −720…720 | 0, 90, 0 | Rotates each point about the axis by an angle that grows with its distance along that axis. |
+| Bend | **X (°)**, **Y (°)**, **Z (°)** → `x`, `y`, `z` | −360…360 | 45, 0, 0 | Curves the object into an arc of the given angle. |
+| Wave | **Amplitude** → `amplitude`; **Frequency** → `frequency`; **Speed (Hz)** → `speed`; **Radial ripple** → `radial` | 0…2; 0…16; −20…20; checkbox | 0.15; 2; 1; off | A travelling sine wave across the object, or rings spreading from the centre with Radial ripple on. |
+| Spherize | **Amount** → `amount`; **Radius** → `radius` | −1…2; 0.1…5 | 0.5; 1 | Pulls points toward a sphere of that radius; negative amounts push away from it. |
+| Attractor | **Strength** → `strength`; **Falloff** → `falloff`; **Focus X/Y/Z** → `x`, `y`, `z` | −2…2; 0.1…10; −5…5 | 0.5; 1.5; 0 | Pulls points toward the focus (positive) or repels them (negative), less with distance. |
+| Subdivide | **Pieces / edge** → `pieces` | 1…16, whole numbers | 2 | Splits every drawn edge into equal pieces. It changes nothing you see until a later step bends the points. |
+| Gridify | **Count X/Y/Z** → `count_x`, `count_y`, `count_z`; **Spacing X/Y/Z** → `spacing_x`, `spacing_y`, `spacing_z` | 1…8 whole; 0…10 | 2, 2, 1; 1.2 | Repeats the object in a centred grid, drawn in a serpentine order. |
+| Radial array | **Copies** → `count`; **Radius** → `radius`; **Twist (°)** → `twist`; **Spread (°)** → `spread` | 1…24 whole; 0…10; −360…360; 0…360 | 6; 1; 0; 360 | Places copies around a circle in X–Y; Twist turns each copy, Spread limits the arc. |
+| Kaleidoscope | **Folds** → `folds`; **Angle (°)** → `angle` | 1…12 whole; −180…180 | 6; 0 | Mirrors and rotates the object around the centre for mandala symmetry. |
+| Fourier | **Harmonics** → `harmonics`; **Whole route** → `whole` | 1…64 (fractions blend); checkbox (static only) | 8; off | Replaces the beam path with its lowest harmonics: few give round blobs, more bring back corners. See [Fourier](#fourier) below. |
+| Echo | **Copies** → `copies`; **Scale step** → `scale`; **Rotate Z (°)** → `rotate_z`; **Offset X/Y/Z** → `offset_x`, `offset_y`, `offset_z` | 1…8 whole; 0.1…1.5; −180…180; −2…2 | 3; 0.8; 15; 0, 0, −0.15 | Adds ghost copies, each scaled, turned and shifted a step further than the last. |
+| Quantize | **X/Y/Z step** → `x`, `y`, `z` | 0…2 | 0.1 each | Snaps coordinates to a coarse grid for a stepped, bit-crushed look; 0 leaves that axis alone. |
+| Glitch | **Shift** → `amount`; **Bands** → `bands`; **Rate (Hz)** → `rate` | 0…2; 1…32; 0…60 | 0.15; 6; 8 | Cuts the object into horizontal bands and jolts them sideways, changing the pattern Rate times a second. The pattern repeats exactly for the same scene time. |
+| Pointify | **Points** → `points`; **Glide** → `glide` | 2…4096; 0…0.5 (static only) | 16; 0 | Holds the beam still at evenly spaced points along the route, so lines become bright dots. Glide blends each dot into the next. |
+
+For a ring of spinning cubes, stack **Radial array** (Copies 6, Radius 0.7) and **Spin** with
+Y rate `0.25`; put Spin first instead and the whole ring turns as one. For a dotted outline,
+add **Pointify** last with Points `24`.
+
+### Fourier
+
+**Fourier** (Add › Multiply & Topology) redraws the object's beam path from its lowest
+harmonics. At Harmonics 1 a stroke becomes an ellipse; around 8 a letter is a soft blob;
+toward 64 its corners and points come back. Between whole numbers the shape blends smoothly,
+so an automation lane or an expression can sweep it.
+
+- **Whole route off** (the default) fits each drawn stroke between two travel jumps on its own:
+  the letters of a text stay separate and an *i* keeps its dot. An open stroke stays open, with
+  no closing chord.
+- **Whole route on** fits the whole trip, travel included, as one closed curve: at low
+  Harmonics separate strokes merge into one loop.
+- **Stack position:** Fourier fits X, Y and Z as they are at its place in the stack. Later
+  steps, such as Perspective or Noise, see the fitted points.
+- **Points:** each stroke is rebuilt from a share of about 32 × Harmonics + 2 × the object's
+  points (at most 8,192), shared by length, so a short stroke shows fewer harmonics than a
+  long one. While Harmonics is automated, the point count stays fixed for its highest value,
+  so a sweep never adds or drops points. A Pointify step after Fourier makes exactly its
+  **Points** count of dots (since 0.93.19).
+- **Speed:** a static object is fitted once and reused. Put Spin and other moving steps
+  *after* Fourier where you can: before it, they change its input, so it refits every pose
+  frame.
+
+Known limits:
+- The cutoff shapes the path, not the audio. Corner dwell, clipping and later steps still add
+  higher frequencies to what you hear.
+- A Harmonics expression reads `x`, `y`, `z` and `s` as 0, as in every Multiply & Topology field.
+- Like the other Multiply & Topology steps, it has no effect on objects that use builder
+  motion (guides, attachments, or a multi-part drawing with shape redraw above 1).
+- Scenes with a Fourier step are saved as scene version 26; older builds cannot open them.
+
+## 7.11 Scene transforms
+
+**Scene › Scene transform** holds one stack that applies to every object in the scene. It runs after
+each object's own transforms and placement, on the object's position in the scene, with its depth, about
+the scene's centre, before the objects are joined into one path. Use it to turn, tilt or put a camera on the
+whole scene at once: for example **Add › Rotate** (Y 30) followed by **Add › Perspective**.
+
+- Works with or without a selected object. **Add**, the power icon, **Duplicate**, **Remove**, **↑** and **↓**
+  work as in **Object transform**, and every change can be undone.
+- Allowed steps: everything except the Multiply & Topology group and Pointify (Subdivide, Gridify, Radial
+  array, Kaleidoscope, Echo, Fourier). Those multiply each object's points, so they stay object steps.
+- Fields have Static and Time varying modes like object steps. An expression reads `t`, `p`, the point's
+  `x`, `y` and `z` in scene units, and `s`, which runs 0–1 along each object's own path; `gx`, `gy` and `gz`
+  are 0, and object variables aren't available.
+- In Composer each clip's scene has its own scene stack, and its numbers can be automated: their lanes
+  appear in the transform roll in a **Scene** block above the objects' blocks.
+- Note envelopes still shrink each object toward its own centre, which the scene stack moves with it.
+- The dashed **S** frame at the bottom left of the scope turns with the scene stack's rotations.
+- Object handles stay at each object's placement, so dragging still edits Position and Size.
+- **Quick Add** lists scene steps as, for example, *Rotate (scene)*.
+- Scenes with a scene stack are saved as scene version 33; older builds can't open them. A scene without one
+  saves and sounds exactly as before.
+
+## 7.12 Scene colour
+
+**Scene › Colour** gives a scene its own look: **Intensity**, **Decay time**, **Flash colour** and **Decay colour**.
+They change only the picture, never the sound. Like the other Scene tabs, it edits the open scene in the Sandbox and
+the selected clip's scene in Composer.
+
+- **Each row has a power switch.** Off (the default) means the Appearance setting applies. Switching a row on starts
+  it from the value the display shows at that moment (the phosphor preset's, if one is chosen); switching it off keeps
+  its numbers in the scene. **+ ◆** offers new lanes only for rows that are on; existing lanes on an off row stay
+  in the roll and move with the clip and Insert/Delete bars.
+- **Intensity** (×0.1–64) and **Decay time** (0.001–5 s) are one number each. **A colour is three numbers:** **Hue**
+  (0–360°, it wraps), **Chroma** (0–0.4) and **Lightness** (0–1), in the OKLCh colour space, with a swatch that shows
+  the colour now. Click the swatch to choose a colour: it sets all three numbers in one Undo step; a grey keeps the
+  row's Hue, and a Time varying number keeps its expression.
+- **Every number automates like any field:** Static (a slider); **Time varying…** (right-click or **ƒ**), an expression
+  of `t` (scene seconds) and `p` (scene beats), so a Hue of `200 + 45*p` turns 45° a beat; and in Composer
+  **Automate**, a gain lane in the transform roll's **Scene › Colour** block. `s`, `x`, `y`, `z` and object variables
+  are refused in these expressions. A gain lane scales a number toward zero (−1…+1), as every Automate lane does; use
+  Time varying to turn a hue. In the Sandbox, `p` follows the Composer tempo, including swatches and video export.
+- **While a row is on,** the matching Appearance control and the full-screen bar's control show the scene's value,
+  disabled, with its name followed by **· Set by scene**. With the phosphor effect off, Intensity scales the line's glow and Decay time
+  sets its decay.
+- **In Composer** a project **Beam** lane wins over the scene's colour (see
+  [Beam automation](08-composer.md#beam-automation)); otherwise the playing clip's scene colour applies, otherwise the
+  Appearance setting. At a clip boundary the colour changes at once.
+- Scenes with scene colour are saved as scene version 34; older builds can't open them.

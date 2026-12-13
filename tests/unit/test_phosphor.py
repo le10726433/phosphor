@@ -225,6 +225,31 @@ class ContinuousDecayTests(unittest.TestCase):
                     self.assertAlmostEqual(extinction.mean(), reference, delta=.05)
                     self.assertLess(extinction.max(), reference+.5)
 
+    def test_presets_reach_black_at_120_hz_as_at_60_hz(self):
+        # HF3 (b12-02): P7 at 120 Hz looked black six times sooner on the Mac. The cause was
+        # the measurement; this keeps the packed decay itself honest at a ProMotion rate.
+        profiles = (('P31 green', preset_profile('P31 green', '#00ff00'), 0.),
+                    (P7, preset_profile(P7, '#00ff00'), P7_CASCADE),
+                    ('default', DEFAULT_CUSTOM_PROFILE, 0.))
+        for name, profile, cascade in profiles:
+            for tier, power_law, tier_cascade in self.TIERS:
+                for start in (63., 4., 40*UNIT):
+                    with self.subTest(name=name, tier=tier, start=start):
+                        black = {}
+                        for rate in (60, 120):
+                            u = phosphor_uniforms(profile, 1/rate, 1.)
+                            fast = slow = start
+                            extinction = np.zeros(PIXELS.shape)
+                            for frame in range(1, 30*rate):
+                                fast, slow = accumulate_step(fast, slow, u, frame, power_law=power_law,
+                                                             cascade=cascade and tier_cascade)
+                                extinction[(extinction == 0) & (fast == 0) & (slow == 0)] = frame/rate
+                                if not np.any(fast) and not np.any(slow):
+                                    break
+                            self.assertTrue(np.all(extinction > 0))
+                            black[rate] = extinction.mean()
+                        self.assertLessEqual(abs(black[120]/black[60]-1), .1, black)
+
     def test_mean_packed_energy_tracks_the_60_hz_curve(self):
         for tier, power_law, cascade in self.TIERS:
             for rate, intervals in self.RATES.items():

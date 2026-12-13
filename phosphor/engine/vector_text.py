@@ -52,27 +52,39 @@ def validate_text(text):
     return text
 
 
-@lru_cache(maxsize=128)
 def text_geometry(text):
     return text_route(text)[:3]
 
 
 def text_route(text):
-    """Vertices, edges, closed route, and the (a, b) edges that only join separate strokes."""
+    """Vertices, edges, closed route, and the (a, b) edges that only join separate strokes.
+
+    Memoized by the upper-cased text (every pose frame of a plan miss asks again): the arrays
+    are read-only and the edges a tuple, shared by every caller."""
     validate_text(text)
+    return _text_route(text.upper())
+
+
+def _frozen(points, edges, route, connectors):
+    for array in (points, route, connectors): array.setflags(write=False)
+    return points, tuple(edges), route, connectors
+
+
+@lru_cache(maxsize=128)
+def _text_route(text):
     vertices,edges,lookup = [],[],{}
     def vertex(point):
         if point not in lookup:
             lookup[point]=len(vertices);vertices.append(point)
         return lookup[point]
-    for index,char in enumerate(text.upper()):
+    for index,char in enumerate(text):
         if char == ' ': continue
         for stroke in GLYPHS[char].split('|'):
             indices=[vertex((int(pair[0])+index*6,int(pair[1]),0)) for pair in stroke.split()]
             edges.extend((a,b) for a,b in zip(indices,indices[1:]) if a!=b)
     if not vertices:
         # Blank text is a zero-length trajectory, not a substituted word.
-        return np.zeros((1,3)),[(0,0)],np.array([0,0]),np.empty((0,2),dtype=int)
+        return _frozen(np.zeros((1,3)),[(0,0)],np.array([0,0]),np.empty((0,2),dtype=int))
     points=np.asarray(vertices,dtype=float)
     # Join disconnected strokes by shortest visible travel, then retrace edges.
     drawn=len(edges)
@@ -102,4 +114,4 @@ def text_route(text):
         if adjacency[a]:
             b,eid=adjacency[a].pop();used.add(eid);stack.append(b)
         else:route.append(stack.pop())
-    return points,edges,np.array(route[::-1]),np.array(edges[drawn:],dtype=int).reshape(-1,2)
+    return _frozen(points,edges,np.array(route[::-1]),np.array(edges[drawn:],dtype=int).reshape(-1,2))

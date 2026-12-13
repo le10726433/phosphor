@@ -36,7 +36,7 @@ def main():
 
         # 1. Precomputed viewport handle & axis glyph geometry is valid.
         assert len(_HANDLE_RING) > 0 and len(_CORNER_BOX) > 0
-        assert len(_AXIS_GLYPHS) == 3 and all(len(g) > 0 for g in _AXIS_GLYPHS)
+        assert len(_AXIS_GLYPHS) == 5 and all(len(g) > 0 for g in _AXIS_GLYPHS)  # X, Y, Z and the S and O frame labels (RX1).
 
         # 2. TrackEffectsPanel.refresh() skips redundant chain rebuilds when effects are unchanged,
         # and still rebuilds when effects change.

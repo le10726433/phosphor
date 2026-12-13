@@ -8,6 +8,7 @@ import numpy as np
 
 from phosphor.storage.function_presets import read_function_presets
 from phosphor.storage.app_files import SCENE_VERSION
+from phosphor.engine.transforms import Param
 
 from phosphor.engine.function_plot import (CompiledPlot, FunctionPlot, PRESETS, Variable, parse_expression,
                                            compiled_plot, validate_plot, PARAMETRIC_OBJECT)
@@ -138,7 +139,7 @@ class FunctionPlotTests(unittest.TestCase):
         from phosphor.engine.scene_path import INSTANT_TRAVEL
         times = np.arange(9600)/48000
         for name, plot in PRESETS.items():
-            settings = Settings(source='Single tone', tone_frequency=90., travel_mode='Faster travel', travel_speed=INSTANT_TRAVEL,
+            settings = Settings(drive='frequency', frequency=Param(90.), travel_mode='Faster travel', travel_speed=INSTANT_TRAVEL,
                                 shapes=(Shape(solid=PARAMETRIC_OBJECT, plot=plot),))
             drawing = render(times, settings)[0]
             np.testing.assert_allclose(drawing, CompiledPlot(plot)(times, (times*90.) % 1)[:, :2], atol=1e-12, err_msg=name)
@@ -150,8 +151,8 @@ class FunctionPlotTests(unittest.TestCase):
         times = np.arange(4800)/48000
         circle = Shape(solid=PARAMETRIC_OBJECT, plot=PRESETS['Circle'])
         moved = Shape(solid=PARAMETRIC_OBJECT, plot=PRESETS['Circle'], position_x=.3, shape_size=.5, rotation_z=90)
-        base = render(times, Settings(source='Single tone', shapes=(circle,)))[0]
-        shifted = render(times, Settings(source='Single tone', shapes=(moved,)))[0]
+        base = render(times, Settings(drive='frequency', shapes=(circle,)))[0]
+        shifted = render(times, Settings(drive='frequency', shapes=(moved,)))[0]
         np.testing.assert_allclose(shifted, base @ np.array([[0, 1], [-1, 0]]) * .5 + [.3, 0], atol=1e-12)
         scene = render(times, Settings(shapes=(circle, Shape(position_x=.5))))[0]
         self.assertTrue(np.isfinite(scene).all())
@@ -235,7 +236,7 @@ class FunctionPlotTests(unittest.TestCase):
         times = np.arange(4800)/48000
         # A Y rotation brings a depth-only line into the output X channel.
         shape = Shape(solid=PARAMETRIC_OBJECT, plot=FunctionPlot('0', '0', z='s'), rotation_y=90)
-        settings = Settings(source='Single tone', tone_frequency=90., travel_mode='Faster travel',
+        settings = Settings(drive='frequency', frequency=Param(90.), travel_mode='Faster travel',
                             travel_speed=INSTANT_TRAVEL, shapes=(shape,))
         signal = render(times, settings)[0]
         self.assertGreater(np.ptp(signal[:, 0]), .8)

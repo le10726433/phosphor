@@ -23,6 +23,11 @@ DEFAULT_SIGNAL_PREFERENCES = dict(corner_dwell_us=0.,shape_redraw=False,shape_re
 
 
 def validated_signal_preferences(value):
+    extras={}
+    if isinstance(value,dict) and 'corner_dwell_us' in value:
+        extras={key:value[key] for key in value if isinstance(key,str) and key not in DEFAULT_SIGNAL_PREFERENCES}
+        extras=dict(list(extras.items())[:256])
+        value={key:item for key,item in value.items() if key in DEFAULT_SIGNAL_PREFERENCES}
     if isinstance(value,dict) and set(value)=={'corner_dwell_us'}:value=dict(DEFAULT_SIGNAL_PREFERENCES,**value)
     # Files saved before route minimizing get its default (on).
     if isinstance(value,dict) and set(value)=={'corner_dwell_us','shape_redraw','shape_redraw_count'}:value=dict(value,route_mode=SHORTEST_PATH)
@@ -50,9 +55,9 @@ def validated_signal_preferences(value):
     if type(device) is not str or len(device)>MAX_DEVICE_NAME:
         raise ValueError('Select System default or an output device.')
     return dict(corner_dwell_us=float(dwell),shape_redraw=value['shape_redraw'],shape_redraw_count=value['shape_redraw_count'],route_mode=value['route_mode'],
-                switch_sweep_ms=float(sweep),output_rate=rate,output_device=device)
+                switch_sweep_ms=float(sweep),output_rate=rate,output_device=device,**extras)
 
 
 def read_signal_preferences(path=SIGNAL_PREFERENCES_PATH):
     path=Path(path)
-    return validated_signal_preferences(json.loads(path.read_text())) if path.exists() else dict(DEFAULT_SIGNAL_PREFERENCES)
+    return validated_signal_preferences(json.loads(path.read_text(encoding='utf-8'))) if path.exists() else dict(DEFAULT_SIGNAL_PREFERENCES)

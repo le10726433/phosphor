@@ -21,7 +21,8 @@ PITCH_RANGE = (5., 20000.)  # Hz: at 192 kHz the lowest pitch is 38,400 samples 
 MAX_CYCLE_SAMPLES = 65536
 
 ObjectShare = namedtuple('ObjectShare', 'shape share samples')  # Scene index, phase fraction, sample count.
-REASONS = {'muted': 'muted', 'off': 'switched Off at this pose', 'trace': 'Trace is 0 at this pose'}
+REASONS = {'muted': 'muted', 'off': 'switched Off at this pose', 'trace': 'Trace is 0 at this pose',
+           'hidden': 'every line is hidden at this pose', 'error': 'script error at this pose'}
 
 
 @dataclass(frozen=True, eq=False)
@@ -34,6 +35,7 @@ class CycleInspection:
     points: np.ndarray  # (P, 2) path points in scene units (local + centre).
     timing: np.ndarray  # (P,) route phase of each point before corner dwell, 0 … 1.
     travel: np.ndarray  # (P-1,) travel segments: between objects, strokes or letters.
+    hidden: np.ndarray  # (P-1,) self-occluded segments, taking no cycle time.
     point_shape: np.ndarray  # (P,) scene index of each point's object; -1 when nothing is drawn.
     point_part: np.ndarray  # (P,) the plan part (an object, or a builder component) of each point.
     point_vertex: np.ndarray  # (P,) that part's vertex index.
@@ -51,6 +53,7 @@ class CycleInspection:
     dwell_share: float
     dwell_samples: int
     absent: tuple  # (scene index, reason) for objects not drawn at this pose.
+    scene_steps: tuple  # Active scene transform kinds, in execution order.
 
     @property
     def count(self):
@@ -92,12 +95,13 @@ def inspect_cycle(settings, seconds, frequency):
     frame = int(np.floor(np.float64(seconds) * hz))  # As _shape_audio picks a sample's frame.
     plan, provenance = se.inspect_plan(frame, hz, se.scene_shapes(settings), settings.travel_mode,
                                        settings.travel_speed, settings.motion_time_offset,
-                                       settings.shape_redraw_count, settings.route_mode, settings.tempo)
+                                       settings.shape_redraw_count, settings.route_mode, settings.tempo, scene_stack=settings.scene_stack)
     local, centers, cumulative = plan[:3]
     points = local + centers
     total = float(cumulative[-1])
     timing = cumulative / total if total > 0 else np.zeros(len(cumulative))
     travel = np.asarray(provenance.travel, dtype=bool)
+    hidden = provenance.hidden
     part = np.asarray(provenance.part_of); vertex = np.asarray(provenance.vertex_of)
     drawn = len(provenance.part_shape) > 0
     point_shape = provenance.part_shape[part] if drawn else np.full(len(points), -1, dtype=np.int64)
@@ -114,7 +118,7 @@ def inspect_cycle(settings, seconds, frequency):
     corners, hold = np.empty(0), 0.
     held = np.zeros(count, dtype=bool)
     if settings.corner_dwell_us > 0:
-        corners = corner_positions(local, centers, cumulative)
+        corners = corner_positions(local, centers, cumulative, plan[6])
         position = dwell_phase(position, pitch, corners, settings.corner_dwell_us)
         if len(corners):
             hold = min(max(frequency, 0.) * settings.corner_dwell_us * 1e-6, MAX_CYCLE_FRACTION / len(corners))
@@ -129,12 +133,12 @@ def inspect_cycle(settings, seconds, frequency):
     shares = []
     if drawn:
         for shape in sorted(set(int(s) for s in provenance.part_shape)):
-            mine = (segment_shape == shape) & ~travel
+            mine = (segment_shape == shape) & ~travel & ~hidden
             shares.append(ObjectShare(shape, float(moving * weights[mine].sum()),
-                                      int(np.count_nonzero((sample_shape == shape) & ~travel[segment] & ~held))))
+                                      int(np.count_nonzero((sample_shape == shape) & ~travel[segment] & ~hidden[segment] & ~held))))
     absent = tuple((index, 'off' if reason == 'muted' and not settings.shapes[index].muted else reason)
                    for index, reason in provenance.absent)
-    arrays = dict(points=points, timing=timing, travel=travel, point_shape=np.asarray(point_shape),
+    arrays = dict(points=points, timing=timing, travel=travel, hidden=hidden, point_shape=np.asarray(point_shape),
                   point_part=part, point_vertex=vertex, edge=edge, visit=visit, corners=np.asarray(corners),
                   samples=samples, sample_phase=phase, sample_segment=segment, sample_held=held)
     for array in arrays.values():
@@ -144,7 +148,7 @@ def inspect_cycle(settings, seconds, frequency):
         shares=tuple(shares), travel_share=float(moving * weights[travel].sum()) if drawn else 0.,
         travel_samples=int(np.count_nonzero(travel[segment] & ~held)) if drawn else 0,
         dwell_share=float(len(corners) * hold), dwell_samples=int(np.count_nonzero(held)),
-        absent=absent, **arrays)
+        absent=absent, scene_steps=provenance.scene_steps, **arrays)
 
 
 SampleInfo = namedtuple('SampleInfo', 'index seconds phase segment shape target travel held visit visits')

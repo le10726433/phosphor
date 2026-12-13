@@ -66,7 +66,7 @@ row, the monitoring and clip controls move to a second row.
 2. **Scenes track** — the clips.
 3. **Audio tracks** — rows of audio clips (sound files mixed into the output), each with a
    header in the left margin (name, **M**, **S**, gain and a meter), then the **+ Add audio
-   track** row with the **Gain** button. The summed output's meter is in the ruler's left
+   track** row with the lane button (**Gain ▾**). The summed output's meter is in the ruler's left
    corner (**Out**). See *Audio tracks* below.
 4. **Roll** — either the **note roll** (♪) or the **transform roll** (◆). The two small
    buttons at the roll's top left switch between them.
@@ -79,6 +79,7 @@ the Sandbox alike; they never scroll sideways.
 
 1. **Start a project.** Switch to **Composer** (top right of the application bar), then
    **File › New project**. You get one empty clip, *Scene 1*, four bars long.
+   To start from a small example song instead, choose **File › Open example**.
 2. **Give the clip a picture.** With *Scene 1* selected (its name follows **Editing:**),
    open **Scene** in the application bar, then **Add object** › *Cube*.
 3. **Write a melody.** In the note roll (♪), click to draw notes; drag while drawing to
@@ -88,7 +89,7 @@ the Sandbox alike; they never scroll sideways.
 5. **Add a second scene.** Double-click the Scenes track after *Scene 1* (or press
    **Add clip**). Select the new clip and give it different objects: the panels now edit
    *that* clip.
-6. **Make something move.** In **Scene › Transform**, add a *Rotate* step, then
+6. **Make something move.** In **Scene › Object transform**, add a *Rotate* step, then
    right-click its *Z* field › **Automate**. The timeline switches to the transform roll
    with a flat line for that number. Click the line to add nodes and drag them: the
    rotation now follows the line through the clip.
@@ -126,6 +127,7 @@ cycle is the one nearest the playhead within the note's steady part, after its 4
 attack and before its 8 ms release, so a playhead at a note's very edge loops a cycle
 just inside the note.
 A rest or a gap between clips gives silence and the notice **No note at the playhead**.
+A Frequency-driven clip loops a cycle of its own frequency (see [Frequency drive](#frequency-drive)).
 
 With **Chords** on, cycle audition looks for a short common period of the sounding
 voices: up to eight cycles of the lowest note, with each voice within 0.05 cycle of a
@@ -310,6 +312,10 @@ Projects from before version 0.85 open with all their clips on one track named *
   header's right edge shows where you are. Drag the timeline's top edge for more room.
 - **The header** (the track's left margin) shows its name, **M** (mute), **S** (solo), its
   gain (×0 to ×2), its **pan** and **phase**, and a meter with a lamp.
+  - **Width:** drag the headers' right edge (the pointer becomes ↔) to make the whole left
+    margin wider or narrower, 64 to 240 pixels; the Scenes label, the note roll's pitch names
+    and the transform roll's block names use the same margin. Double-click the edge for the
+    default, 104 pixels. phosphor remembers the width.
   - **Select:** click a header. Shift-click selects every track from the last one clicked;
     Command-click (macOS) or Ctrl-click (Windows) adds or removes one. Selected headers are
     tinted, with the name in bold.
@@ -342,12 +348,18 @@ Projects from before version 0.85 open with all their clips on one track named *
     below; never saved).
   - **Meter:** the bar shows the track's peak while the song plays; the lamp turns red when
     the track alone passes full scale, until you click it.
-- **Lanes under the tracks:** **Gain** (left of **+ Add audio track**) shows a lane under
-  every expanded track. Right-click a header, a track's empty space or the lane › **Lane** to
-  choose what it shows: **Gain** (the clips' gain lanes), **Pan** or **Phase** (the track's
-  own automation, over the whole song). In a pan or phase lane, click to add a node, drag nodes
-  (Shift: value only, Option/Alt: time only) and right-click one for **Delete node**,
-  **Linear to next** or **Hold to next**; **Remove … automation** clears the lane. While a
+- **Lanes under the tracks:** the lane button left of **+ Add audio track** shows the current
+  view, for example **Gain ▾**. Click or right-click it and choose **Gain**, **Pan** or **Phase**
+  to show that lane under every expanded track; choose the ticked view again to hide the lanes.
+  Right-click a header, a track's empty space or the lane › **Lane** also chooses what it shows: **Gain** (the clips' gain lanes), **Pan** or **Phase** (the track's
+  own automation, over the whole song). Pan, phase and effect lanes edit like the transform
+  roll's lanes (see [Editing nodes](#editing-nodes)): click to add a node (on the line when
+  you click near it), drag nodes (Shift: one direction, Command/Ctrl: fine), select several,
+  nudge with the arrow keys, double-click to type a value in the lane's units (pan −1…1,
+  degrees, ms, the effect's units), and right-click one for Copy/Cut/Paste, **Delete node**,
+  **Linear to next**, **Hold to next** or **Curve to next** (Alt-drag the line to bend it; a selected curve shows two
+  handles); **Remove … automation** clears the lane. Dragging
+  near the header's value snaps to it, and pan snaps to centre (Command/Ctrl: no snapping). While a
   lane has nodes, they set the value and the header shows **~**; without nodes the header's
   value plays. The phase lane follows the track's mode (an angle, or a delay).
 - **Effects:** right-click a header › **Effects…**, or click the header's **fx** (shown once a track
@@ -421,13 +433,16 @@ Projects from before version 0.85 open with all their clips on one track named *
   lane**, **Mute clip**, **Solo clip** and **Delete audio clip**. A missing clip also has
   **Locate file…** at the top. With an audio clip selected, the Split shortcut and Delete
   act on it.
-- **Gain lane:** the **Gain** button left of **+ Add audio track** shows a lane under every
+- **Gain lane:** **Gain ▾** › **Gain** (left of **+ Add audio track**) shows a lane under every
   expanded track. In each lane, the selected clip's line can be edited; the other clips of
   that track are drawn dim. Click to add a
-  node; the first node also adds level nodes at the clip's ends. Drag a node to move it:
-  Shift changes the gain only, Option/Alt the time only. Right-click a node for **Delete
-  node**, **Linear to next**, **Hold to next** and **Remove gain automation**. The lane
-  multiplies the clip's gain by 0 to 1.
+  node; the first node also adds level nodes at the clip's ends. Nodes edit like the
+  transform roll's (see [Editing nodes](#editing-nodes)): drag (Shift: one direction,
+  Command/Ctrl: fine; ×1 snaps), select several, nudge, Copy/Paste, Duplicate, double-click to
+  type a gain. **Delete removes the selected nodes, never the clip**; the last node can stay
+  and then sets the whole clip. Right-click a node for Copy/Cut/Paste, **Delete node**,
+  **Linear to next**, **Hold to next** and **Remove gain automation**. The lane multiplies
+  the clip's gain by 0 to 1.
 - **Timing:** a clip starts at a beat but plays in seconds at its own speed. Tempo changes
   move where it starts, not how fast it plays. Trims, fades and gain nodes are in seconds,
   so they stay on the same sound when the tempo changes. Audio clips play in every
@@ -512,13 +527,14 @@ Select a clip and the usual panels edit **that clip's scene**:
 - **Scene › Objects** — add and remove objects (solids, 2D shapes, curves, Text,
   Parametric equation, Custom shape, 3D model and SVG imports), Position, Size, and each
   object's path window (**Start**, **Trace**).
-- **Scene › Transform** — the selected object's transform stack (Rotate, Spin,
+- **Scene › Object transform** — the selected object's transform stack (Rotate, Spin,
   Translate, Scale, Shear, Mirror, Motion path, Perspective, Noise). Fields can be
   numbers or expressions of `t`, `p` and `s`.
 - **Mix** — *Output level*, *Original blend*, the **Listening mode** (*Fully shaped
   audio*, *Processed output* or *Original audio*) and *Rotation updates (Hz)* (how often
   transforms are re-posed, 60 by default). Each clip keeps its own mix and mode.
-- **Input** is unavailable in Composer: the note roll supplies the pitch. (Input's view
+- **Input** is unavailable in Composer: the note roll supplies the pitch, unless the clip's
+  **Drive** is Frequency (see [Frequency drive](#frequency-drive)). (Input's view
   controls moved to Appearance › Monitor; see [section 11](10-display-and-monitor.md).)
 
 What "Original audio" is in Composer: a plain sine at the note's pitch, with 4 ms and 8 ms
@@ -527,6 +543,45 @@ shaped drawing signal.
 
 **Time inside a clip.** A clip's `t` starts at 0 at the clip's start (adjusted by left-end
 trims, see above). `p` counts beats on the same clock.
+
+### Frequency drive
+
+A clip normally plays the notes under it. **Drive** at the foot of the Scene panel (shown
+while a clip is selected) chooses what sets its pitch:
+
+- **Notes** (the default): the Notes track, as before.
+- **Frequency**: the clip plays at its own **Frequency (Hz)**, the field directly below Drive,
+  and ignores the notes under it for its own sound. It plays wherever the clip is on the
+  Scenes track, at full level (Velocity and Chords have no effect on it), shaped only by the
+  clip's Output level lane and the switch sweeps at muted clips.
+
+The Frequency is a number like any other: **Static**, **Time varying…** (`t` and `p` are the
+clip's scene seconds and beats; see [Frequency](03-sources-and-input.md#35-frequency)) or
+**Automate**. Automate adds a **Scene › Frequency** lane to the transform roll. As every
+automation lane, it is a gain from −1 to +1 that multiplies the set value (or the
+expression): it can't rise above the set frequency, and its lower half holds the lowest
+frequency (0.01 Hz). For sweeps in octaves, write a Time varying expression such as
+`110*2**(p/4)`. A Frequency lane moves with its clip, with Insert and Delete bars and with
+a split, and a split doesn't change what plays, even inside a lane-driven glide: the second clip
+remembers the phase at the cut. That memory is a snapshot: if you later change the tempo, drag
+the second clip's left edge earlier, or edit the first clip's Frequency lane, the old cut can step
+in phase (and may click), as between any two separate clips. The second clip always follows its
+own lane and expression.
+
+Choosing a drive is one Undo step. Notes under a Frequency clip stay saved and editable;
+the part of a note inside a Frequency clip is drawn dimmed, clicking it still sounds the
+note, **Export notes WAV…** still includes it, and recording works as usual. Dropped-voice
+marks and the chord name aren't shown inside a Frequency clip.
+
+**Send scene to Composer** and a scene file dropped on the Scenes track always make a Notes
+clip. They keep the scene's Frequency value and expression, so choosing **Frequency** on the
+Drive row gives the pitch the scene had; the status line says when a Frequency-driven scene
+was set to Notes drive. Clips in projects saved before this version play their notes, as
+they did.
+
+With **Cycle** on, a Frequency clip loops one whole cycle of its own frequency at the
+playhead. Below 5 Hz, or where no whole cycle fits inside the clip, there is no cycle and
+the status line says why.
 
 
 ## 8.7 The note roll
@@ -586,13 +641,28 @@ lengths and velocities stay unchanged. Copy, cut, paste and Delete act on the se
 Each edit, including a whole drag, is one Undo step; selecting notes does not edit the song.
 
 
+### Lane layout
+
+Every lane area can shrink or grow, like the velocity lane:
+
+- **Collapse a lane:** right-click a transform-roll block's name in the gutter, or an audio track's lane label,
+  › **Collapse lane**. It becomes a thin labelled strip; click the strip (or right-click › **Expand lane**) to bring
+  it back. Each block and each track's lane collapses on its own. Collapsing changes nothing in the project, so it
+  is not an Undo step; it lasts until you close the window (the blocks name objects by position, so it isn't
+  saved), and adding, removing or reordering audio tracks expands their lanes again.
+- **Change the height:** Command-wheel (macOS) / Alt-wheel (Windows), or Option/Alt-pinch on a trackpad, over a lane
+  area: over the transform roll it sets the block height (40–240 px), over an audio lane the height of every audio
+  lane (32–160 px), over the velocity lane its height (40–200 px). The three heights are saved with the other roll
+  settings.
+
 ### Velocity
 
 The lane below the notes shows each note's velocity as a bar, with MIDI values
 0–127. Hide or show it with **Notes ▾ › Velocity lane**. To make room for notes without hiding it,
 right-click the lane › **Collapse velocity lane**: it shrinks to a thin labelled strip;
 right-click the strip › **Expand velocity lane** brings it back. Whether it is collapsed is
-saved with the other note roll settings. Drag a bar up or down to
+saved with the other note roll settings. Command-wheel (Alt-wheel on Windows) over the lane sets its height
+(40–200 px, saved). Drag a bar up or down to
 change its velocity (a click alone changes nothing); dragging a selected bar shifts all selected notes by the same amount,
 clamped at the ends. Drag empty lane space to paint crossed bars. **Shift-drag**
 draws a straight ramp between its ends. Painting and ramps affect selected notes
@@ -704,6 +774,7 @@ Every automatable number of a clip:
   **Variables** (Transform › Variables).
 - **Position X**, **Position Y** and **Size** of each object.
 - **Output level** and **Original blend** of the clip (MIX).
+- **Frequency** of a Frequency-driven clip (see [Frequency drive](#frequency-drive)).
 - **On/Off** of each object and each transform step (see [On/Off lanes](#onoff-lanes)).
 
 Motion guides cannot be automated.
@@ -749,13 +820,17 @@ the gain) and the beat in the clip.
 |---|---|
 | Add a node exactly on the line | Click on or near the line (within 10 px) without moving the mouse |
 | Add a node at a chosen height | Click away from the line (at the snapped beat and the click's gain) |
-| Move a node | Drag it (beat snaps to the grid) |
-| Change only the gain | Shift-drag the node |
+| Move a node | Drag it (beat snaps to the grid; the tooltip shows the value) |
+| Move in one direction | Shift-drag the node: it keeps to the direction you move first (time or gain) |
+| Move finely | Command-drag / Ctrl-drag: a quarter of the speed, with no grid or reference snapping |
 | Type a gain | Double-click a node › **Node gain** |
-| Change only the time | Option-drag / Alt-drag the node |
+| Nudge | ← / → one Snap step (Shift: a bar); ↑ / ↓ 1 % of the range (Shift: 10 %). One Undo step each |
+| Select all, duplicate | Command+A / Ctrl+A selects every node in the lane; Command+D / Ctrl+D copies the selection right after itself |
 | Bend a segment | Option-drag / Alt-drag its middle up or down |
+| Shape a curve | Select the curve's left node: two handles appear; drag either up or down on its own |
 | Straighten a curve | Right-click the curved segment › **Straighten** |
-| Select several nodes | Shift-click them |
+| Select several nodes | Shift-click them, or Shift-drag a box around them on empty space in the block (the box adds to the selection; a Shift-click there without moving still adds a node) |
+| Move several nodes together | Select them, then drag one of them: all keep their spacing and shape, and stop together at the clip's ends, at the next unselected node and at ±1 (Shift: one direction; Command/Ctrl: fine). One Undo step |
 | Delete, or change the segment shape | Right-click the node › **Delete node**, **Linear to next** or **Hold to next** |
 | Remove the whole lane | Right-click a node › **Remove automation of …** |
 
@@ -768,8 +843,9 @@ dragging, the change is limited if a handle reaches the gain range boundary.
 
 **Segment shapes.** Each node sets the shape of the segment after it: *Linear* ramps to
 the next node; *Hold* stays flat until the next node, then jumps. *Curve* is a smooth
-cubic Bézier in gain over time. Option-drag / Alt-drag the segment's middle to bend it;
-the endpoints stay in place. The two handle gains stay within the gain range. Moving
+cubic Bézier in gain over time. Option-drag / Alt-drag the segment's middle to bend it
+evenly, or select its left node and drag one of its two handles (at a third and two thirds
+of the segment) to shape each half on its own; the endpoints stay in place. The two handle gains stay within the gain range. Moving
 an endpoint or dragging a whole segment preserves the bend offsets where the range
 allows. Right-click the curve › **Straighten** restores a linear segment. These edits
 support Undo and Redo; adding a node on a curve or trimming a clip preserves its curve.
@@ -795,7 +871,9 @@ object or step is on, an outline where it is off.
 | Action | How |
 |---|---|
 | Turn a range off or on | Drag across beats. The range takes the opposite of the state where you pressed, snapped outward to the grid (Snap › Off paints exact beats) |
-| Flip a run | Click it without moving: the whole run turns on or off and merges with its neighbours |
+| Flip a run | Click it without moving: the whole run turns on or off and merges with its neighbours. The run stays picked (outlined) |
+| Move a run | After clicking it, ← / → move it one Snap step (Shift: a bar) |
+| Copy a pattern | Command+C / Ctrl+C copies the picked run (or the whole lane); paste it into an On/Off lane at the playhead. It never pastes into a gain lane |
 | Flip at a beat, turn everything on, remove | Right-click › **Turn off here** / **Turn on here**, **Turn all on**, **Remove On/Off automation** |
 
 **Off removes it from the beam path.** An object that is off is dropped from the drawing
@@ -815,6 +893,35 @@ The lane is stored like the gain lanes (0 or 1 with Hold steps, beats from the c
 start), so it moves with its clip, splits with it and undoes as *Edit On/Off*. In the
 Sandbox the lane holds its first value. Scenes from before version 21 have no On/Off
 lanes, so everything in them stays on.
+
+### Beam automation
+
+Four lanes set the **look of the beam** over the song: **Intensity**, **Decay time**, **Flash colour** and
+**Decay colour**. They change only the picture, never the sound.
+
+- **Start a lane:** **+ ◆** › **Beam** (the whole song, on song beats). The lane starts with one node at the current
+  Appearance value, and its block appears above the scene's objects. A scene's own colour is on its **Scene ›
+  Colour** tab ([7.12](07-transforms.md#712-scene-colour)).
+- **Intensity and Decay time** are absolute values (×0.1–64, 0.001–5 s), edited like any lane: drag, curves and
+  handles, nudge, Copy/Paste, double-click to type the value. The dashed line is the Appearance value.
+- **Flash colour and Decay colour** are colour stops, drawn as the colour gradient. Click to add a stop with the
+  colour at that point; drag stops in time; double-click a stop for the colour picker; right-click for Linear, Hold
+  or Curve to next. Colours blend in OKLab, so red to green passes through yellow, not grey-brown. Exactly
+  opposite colours, such as green and magenta, pass near grey halfway: add a stop between them, or turn the hue
+  with a function (below), to go round the hues instead.
+- **Functions:** right-click a beam lane's name › **Function…**. Intensity and Decay time take one expression of
+  `t` (seconds), `p` (beats) and `v` (the lane's node value), for example `v*(0.8 + 0.2*sin(tau*p))`. The colours
+  take three, in OKLCh: **L** (lightness 0–1), **C** (chroma 0–0.4) and **h** (hue in degrees), reading the stops'
+  `l`, `c` and `h`; an empty field keeps the stops' value, so `h + 45*p` turns the hue 45° per beat. **Nodes only**
+  removes the function. A value that isn't a number falls back to the nodes, then to the Appearance value.
+- **Which value plays:** for each of the four, a project lane wins; otherwise the playing clip's scene colour (its
+  rows that are on); otherwise the Appearance setting. A beam lane overrides preset phosphors too. With the phosphor off (line trace),
+  Intensity scales the glow and Decay time sets the glow decay; the colours don't apply.
+- Clip boundaries switch the scene colour at once; draw a project lane across the boundary for a smooth change.
+  Video exports follow the lanes frame by frame. Appearance and the full-screen bar show a lane-driven control as
+  **Automated** (or **Set by scene** for a scene's colour) and disable it.
+
+Beam lanes need project version 13; older builds can't open files that use them.
 
 ### Automation examples
 
@@ -921,6 +1028,8 @@ Right-click empty space for **Paste … at the playhead**.
 | **Notes** | The selected notes (Shift-click to select several) | At the playhead, keeping their spacing |
 | **A clip** | The selected clip, with its whole scene and its mix lanes | At the playhead. If a clip already plays there, it goes after that clip, shortened to fit before the next |
 | **Automation nodes** | The selected nodes (Shift-click to select several) | Into the lane clicked last, at the playhead; replaces that lane's nodes inside the pasted span |
+| **Gain, pan, phase and effect lane nodes** | The selected nodes of a clip gain lane or a track lane | Into a lane of the same kind clicked last (gain into gain, pan into pan, one effect parameter into the same parameter), at the playhead; any other lane refuses them with a message |
+| **On/Off runs** | The picked run (click it), or the whole On/Off lane | Into the On/Off lane clicked last, at the playhead |
 | **Audio tracks** | The selected tracks (click a header; Shift- or Command/Ctrl-click for several), with their clips and gain lanes | Below the selected tracks, or at the end; the clips keep their beats |
 
 The clipboard is shared between phosphor windows. Its contents are checked strictly when
@@ -935,7 +1044,7 @@ line.
 | | Composer | Sandbox |
 |---|---|---|
 | Document | a **project** (`.project.json`) | a **scene** (`.scene.json`) |
-| File menu | New project, Open project…, Save project, Save project as…, **Collect media and save**, **Find missing audio files…** | Open scene…, Save scene, Save scene as…, **Send scene to Composer** |
+| File menu | New project, Open project…, Open example, Save project, Save project as…, **Collect media and save**, **Find missing audio files…** | Open scene…, Save scene, Save scene as…, **Send scene to Composer** |
 | Export | **Export song WAV…** (the whole song) and **Export notes WAV…** (only the note tones) | Export processed WAV… and Export source WAV… |
 | Input panel | unavailable (notes drive the pitch) | available |
 
@@ -1007,12 +1116,12 @@ and shape-builder shortcuts. It can stay open while you edit.
 | Track header | Drag pan or phase up or down (Shift: finer) / double-click it | Track pan or phase / its dialog |
 | Track header | Right-click the phase | True phase / Time delay |
 | Track header | Click fx | Open Library › Effects for the track |
-| Pan, phase or effect lane | Click / drag node / right-click node | Add a node / move it (Shift: value, Option/Alt: time) / node menu |
+| Pan, phase or effect lane | Click / drag node / right-click node | Add a node / move it (Shift: one direction, Command/Ctrl: fine) / node menu |
 | Track header | Click the lamp / right-click | Reset the track lamp / track menu (Collapse, Copy, Duplicate, Move, Delete…) |
 | + Add audio track | Click / drop files | Add a track / add the files on a new track |
-| + Add audio track, left | Gain | Show the lanes under the tracks (clip gain, or track pan or phase: right-click › Lane) |
+| + Add audio track, left | Gain ▾ (click or right-click) | Choose the lanes under the tracks: Gain, Pan or Phase; the ticked one again hides them |
 | Ruler corner (Out) | Click the red lamp | Reset the output lamp |
-| Gain lane | Click / drag node / right-click node | Add a node / move it (Shift: gain, Option/Alt: time) / node menu |
+| Gain lane | Click / drag node / right-click node | Add a node / move it (Shift: one direction, Command/Ctrl: fine) / node menu |
 | Note roll | Click empty / drag | Draw a note / set its length |
 | Note roll | Click note | Select only that note |
 | Note roll | Drag note / right edge | Move selected notes / resize that note |
@@ -1023,11 +1132,15 @@ and shape-builder shortcuts. It can stay open while you edit.
 | Velocity lane | Shift-drag | Ramp velocity between the ends |
 | Velocity lane | Double-click bar / right-click | Set velocity dialog / note menu, with **Collapse velocity lane** |
 | Velocity lane, collapsed | Right-click | **Expand velocity lane** |
+| Transform block or audio lane | Right-click its name in the gutter / click a collapsed strip | **Collapse lane** / expand it |
 | Note roll | Right-click note / empty | Note menu (Glide, Copy, Cut, Paste, Delete notes) / Paste at the playhead |
 | Transform roll | Click legend name | Edit that line (dim name: start automating it) |
 | Transform roll | Click on line / elsewhere | Node on the line / node at that height |
 | Transform roll | Drag node / segment | Move node / move the segment up or down |
-| Transform roll | Shift-drag / Option- or Alt-drag node | Gain only / time only |
+| Transform roll | Shift-drag / Command- or Ctrl-drag node | One direction (the first moved) / fine (¼ speed, no snapping) |
+| Transform roll | Option- or Alt-drag a line | Bend the segment |
+| Any node lane | ← → ↑ ↓, Command/Ctrl+A, Command/Ctrl+D | Nudge / select all / duplicate the selected nodes |
+| Velocity lane | ↑ / ↓ after clicking a bar (Shift: 10) | Change the selected notes' velocity by one MIDI step |
 | Transform roll | Shift-click node | Add to or remove from the selection |
 | Transform roll | Double-click node | Type gain for this node, or selected nodes if it is selected |
 | Transform roll | Right-click node / reference line | Node menu / Reference gain dialog |
@@ -1046,10 +1159,10 @@ zoom has its own mapping. To swap two assignments, choose an unused modifier fir
 | Pitch (note roll) / blocks (transform roll) | wheel | wheel |
 | Time | Shift + wheel | Shift + wheel |
 | Zoom time | Control + wheel | Ctrl + wheel |
-| Row or block height (over the roll) | Command + wheel | Alt + wheel |
+| Row, block or lane height (over the roll or a lane) | Command + wheel | Alt + wheel |
 | Move time and pitch together (trackpad) | two-finger drag | two-finger drag |
 | Zoom time around the pointer (trackpad) | pinch | pinch |
-| Row or block height (trackpad) | Option + pinch | Alt + pinch |
+| Row, block or lane height (trackpad) | Option + pinch | Alt + pinch |
 
 ### Keys
 
@@ -1059,12 +1172,13 @@ zoom has its own mapping. To swap two assignments, choose an unused modifier fir
 | Zoom to selection (selected notes, else selected clip) | View › Zoom to selection | View › Zoom to selection |
 | Split clip under playhead (timeline focused) | S | S |
 | Add section marker at playhead (timeline focused) | M | M |
+| Insert bars… (Composer, Edit menu) | ⇧⌘I | Ctrl+Shift+I |
 | Copy / Cut / Paste (timeline) | ⌘C / ⌘X / ⌘V | Ctrl+C / Ctrl+X / Ctrl+V |
 | Delete selection | Delete or Backspace | Delete or Backspace |
 | Select all notes (note roll focused) | ⌘A | Ctrl+A |
 | Transpose selected notes | ↑ / ↓ semitone; Shift+↑ / ↓ octave | ↑ / ↓ semitone; Shift+↑ / ↓ octave |
 | Shift selected notes in time | ← / → one Snap step (Off: quarter beat), also with Shift | ← / → one Snap step (Off: quarter beat), also with Shift |
-| Place freely (no reference snap) | hold ⌘ while dragging | hold Ctrl while dragging |
+| Fine drag, no snapping (automation lanes) | hold ⌘ while dragging | hold Ctrl while dragging |
 | Full screen (window) | Control-Command-F | F11 |
 | Trace only | Shift-Command-F | Ctrl+Shift+F |
 | Leave full screen / Trace only | Escape | Escape |
@@ -1082,7 +1196,8 @@ zoom has its own mapping. To swap two assignments, choose an unused modifier fir
 | Default note | one Snap step long (a quarter beat with Snap Off) |
 | Automation gain | −1 to 1 (provisional); multiplies the number; no nodes = gain 1 |
 | Nodes at one beat | at most two (an instant jump) |
-| Reference snapping | 6 px; Command / Ctrl to override |
+| Reference snapping | 6 px (the audio lanes: their static value; pan: centre); Command / Ctrl to override |
+| Fine drag | Command / Ctrl: ¼ of the pointer's movement |
 | Click-on-line margin | 10 px; moving more than 3 px makes it a drag |
 | Note edges | 4 ms attack and 8 ms release ramps |
 | Transform posing | Mix › Rotation updates (Hz) per clip, 60 by default (equation variables: every sample) |
@@ -1199,3 +1314,61 @@ Each project holds at most 256 tempo changes and 256 meter changes. MIDI import 
 **Set the project tempo from the file** replaces both maps for the whole song, even
 when inserting notes at the playhead; export includes both maps. Older projects open
 with their original constant tempo and 4/4 meter.
+
+
+## 8.18 Inserting and deleting bars
+
+**Edit › Insert bars…** (**⇧⌘I / Ctrl+Shift+I**) makes room in the song: it adds empty bars
+at a bar line and moves everything after it later. **Edit › Delete bars…** removes whole bars
+and closes the gap. Both are also on the ruler's right-click menu, where they start at the bar
+line you clicked. While the song plays or records they only show a message: stop first.
+
+The dialog reads **Insert [N] bars before bar [K]** or **Delete [N] bars starting at bar
+[K]**, with 1–64 bars. **K** starts at the bar line nearest the playhead, or bar 1 when the
+playhead is at the start. The line below shows what will happen, for example *Adds 8 beats
+(4.000 s) before bar 9.* Bar 1 inserts at the very start of the song, so the whole song moves
+later.
+
+### What Insert bars does
+
+- **The new bars copy the bar before them:** its tempo and time signature (bar 1's at the
+  start of the song). A tempo or time-signature change exactly at the insert point moves to the
+  end of the new bars, so the music after the gap keeps its tempo and meter.
+- **The new bars are empty:** no clips, notes, audio, markers or automation points.
+- **Everything at or after the point moves later:** scene clips, notes, audio clips, markers,
+  tempo and meter changes, and the loop. A loop that contains the point grows; a loop that ends
+  exactly at the point stays where it is.
+- **Items that cross the point are split there.** A scene clip splits as **Split at playhead**
+  does: the right half continues its scene and its lanes exactly where they stopped. An audio
+  clip splits with its file position and gain lane; as with Split at playhead, the cut itself
+  has no fades, so a fade-in or fade-out that crosses the point is shortened to its own half.
+  A note splits into two notes; the second starts after the gap, plays again and has no glide.
+- **Audio-track pan, phase and effect lanes** hold their value across the gap: the curve is the
+  same before and after it and flat inside it.
+- A clip set to follow the song clock (**Local time** off) stays on the song clock, so its
+  animation continues from a later time after the move.
+- A clip in **Local time** whose scene started before the insert point keeps its time running
+  across the gap. If a tempo change lies between where its scene started and the point, its
+  beat-based motion (tempo-synced transforms, `p` in equations) shifts after the gap, while
+  time-based motion continues exactly.
+
+The song plays exactly as before up to the insert point, then silence for the new bars, then
+the rest of the song unchanged. The playhead moves to the start of the new bars.
+
+### What Delete bars does
+
+- Clips, notes, audio clips, markers, tempo and meter changes and lane points wholly inside
+  the bars are deleted. Items that cross either edge are split there and only the part inside is
+  removed; the part after the range keeps its scene clock or file position.
+- Everything after the range moves earlier. The tempo in effect at the end of the range
+  continues from its start, and a time-signature change inside the range moves to its start if it
+  still governs the bars after it.
+- The loop shrinks to the part outside the range. A loop wholly inside the range is cleared.
+- Composer always keeps one scene clip, so deleting every bar that holds a clip is refused.
+
+### Undo and limits
+
+Each insert or delete is one Undo step, named **Insert N bars** or **Delete N bars**. An
+insert that would push the song past the limits in [8.13](#813-limits-and-exact-behaviour)
+(100,000 beats, 512 clips, 20,000 notes, 256 audio clips, 256 lane points) is refused with a
+message, and the project is left unchanged. The project file format is unchanged.

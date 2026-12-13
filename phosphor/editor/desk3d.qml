@@ -1,4 +1,5 @@
 import QtQuick
+import QtQuick.Window
 import QtQuick3D
 import QtQuick3D.Helpers
 
@@ -59,14 +60,41 @@ Item {
         }
     }
 
+    // BS1 profiling (PHOSPHOR_BENCH_PROFILE=1): BenchProfiler reads View3D renderStats through this,
+    // since PySide has no converter for QQuick3DRenderStats*.
+    // The post-processing effects the environment runs now, by objectName (unit tests).
+    function benchEffects() {
+        var names = []
+        var list = view3d.environment.effects
+        for (var i = 0; i < list.length; ++i) names.push(list[i].objectName)
+        return names
+    }
+
+    function benchRenderStats() {
+        var s = view3d.renderStats
+        return { fps: s.fps, frameTime: s.frameTime, syncTime: s.syncTime,
+                 renderPrepareTime: s.renderPrepareTime, renderTime: s.renderTime,
+                 maxFrameTime: s.maxFrameTime, drawCallCount: s.drawCallCount,
+                 renderPassCount: s.renderPassCount,
+                 renderScale: view3d.renderScale }
+    }
+
+    // The 3D view renders at renderScale and is upscaled; the CRT screen is its own 512x512 texture and stays sharp.
     View3D {
         id: view3d
         anchors.fill: parent
+        objectName: "benchView3d"
+        property real nativeScale: Screen.devicePixelRatio > 0 ? Screen.devicePixelRatio : 1.0
+        property real renderScale: deskCtrl.renderScaleCap > 0 ? Math.min(nativeScale, deskCtrl.renderScaleCap) : nativeScale
+        Component.onCompleted: if (deskCtrl.benchProfiling) renderStats.extendedDataCollectionEnabled = true
+        explicitTextureWidth: renderScale < nativeScale - 0.001 ? Math.max(1, Math.round(width * renderScale)) : 0
+        explicitTextureHeight: renderScale < nativeScale - 0.001 ? Math.max(1, Math.round(height * renderScale)) : 0
 
         property real bezelBounceGain: deskCtrl.lightingMode === 2 ? 0.85
                                      : (deskCtrl.lightingMode === 1 ? 0.50 : 0.16)
 
         environment: ExtendedSceneEnvironment {
+            objectName: "benchEnvironment"
             backgroundMode: SceneEnvironment.Color
             clearColor: deskCtrl.fluorescentOn ? "#cbd3db"
                       : (deskCtrl.deskLampOn ? "#070b12" : "#010203")
@@ -77,23 +105,24 @@ Item {
             probeExposure: deskCtrl.fluorescentOn ? 0.36
                          : (deskCtrl.deskLampOn ? 0.045 : 0.0)
             Behavior on probeExposure { NumberAnimation { duration: 380 } }
-            antialiasingMode: SceneEnvironment.MSAA
+            antialiasingMode: (deskCtrl.benchEnabled("msaa") && deskCtrl.benchEnabled("msaa_fxaa")) ? SceneEnvironment.MSAA : SceneEnvironment.NoAA
+            fxaaEnabled: !deskCtrl.benchEnabled("msaa_fxaa")
             antialiasingQuality: SceneEnvironment.High
-            specularAAEnabled: true
+            specularAAEnabled: deskCtrl.benchEnabled("specular_aa")
             tonemapMode: SceneEnvironment.TonemapModeFilmic
             ditheringEnabled: true
 
             // Screen-Space Ambient Occlusion (SSAO) tuned for crisp mechanical crevice grounding
-            aoEnabled: deskCtrl.raytracingEnabled
+            aoEnabled: deskCtrl.aoOn
             aoStrength: 68
             aoDistance: 11
             aoSoftness: 24
             aoBias: 0.04
-            aoSampleRate: deskCtrl.textureTier === "2k" ? 3 : 2
+            aoSampleRate: deskCtrl.aoSampleRate
             aoDither: true
 
             // Subtle optical HDR bloom restricted strictly to emissive phosphor, LEDs, and warm bulb
-            glowEnabled: true
+            glowEnabled: deskCtrl.glowOn
             glowQualityHigh: deskCtrl.textureTier === "2k"
             glowUseBicubicUpscale: deskCtrl.textureTier === "2k"
             glowStrength: 0.30
@@ -108,18 +137,87 @@ Item {
             vignetteRadius: deskCtrl.fluorescentOn ? 0.10 : 0.18
             vignetteColor: "#040507"
 
-            // Macro depth-of-field when zoomed into Scope or Controls presets
-            depthOfFieldEnabled: deskCtrl.cameraPreset !== 0 && !deskCtrl.notepadOpen
-            depthOfFieldFocusDistance: deskCtrl.cameraPreset === 1 ? 210 : 220
-            depthOfFieldFocusRange: 115
-            depthOfFieldBlurAmount: 2.2
+            // Macro depth-of-field when zoomed into Scope or Controls presets. With SSR on, the
+            // depth of field runs inside ssrDofEffect instead (see there): the environment's own
+            // DoF after a user effect crashes Direct3D 11 once glow is on.
+            depthOfFieldEnabled: view3d.dofActive && !view3d.ssrDofMerged
+            depthOfFieldFocusDistance: view3d.dofFocusDistance
+            depthOfFieldFocusRange: view3d.dofFocusRange
+            depthOfFieldBlurAmount: view3d.dofBlurAmount
 
             // Screen-Space Reflections (SSR) post-processing pass on the bench & cutting mat
-            effects: [ ssrEffect ]
+            effects: deskCtrl.ssrOn ? (view3d.ssrDofMerged ? [ ssrDofEffect ] : [ ssrEffect ]) : []
+        }
+
+        property bool dofActive: deskCtrl.cameraPreset !== 0 && !deskCtrl.notepadOpen && deskCtrl.dofOn
+        property real dofFocusDistance: deskCtrl.cameraPreset === 1 ? 210 : 220
+        property real dofFocusRange: 115
+        property real dofBlurAmount: 2.2
+        // SSR and DoF together run as one effect (Qt's DoF shaders are present: deskCtrl.ssrDofMerged).
+        property bool ssrDofMerged: deskCtrl.ssrOn && dofActive && deskCtrl.ssrDofMerged
+
+        // SSR followed by Qt's own depth-of-field passes, in one effect (Scope and Controls cameras
+        // with SSR on). ExtendedSceneEnvironment would run them as two effects, SSR then its
+        // DepthOfFieldBlur, then glow. Qt 6.10's effect system frees the SSR output to its texture
+        // pool when DoF finishes and glow's first half-size buffer takes that entry and rebuilds it
+        // at the new size in the same frame, while DoF's queued draw still reads the old texture:
+        // a use-after-free that crashes Direct3D 11 (Metal defers releases, which hides it). Here
+        // the SSR result is a named buffer that lives until the whole chain has run, so no texture
+        // is freed and resized mid-frame. The passes and shaders are Qt's, so the image is the same.
+        Effect {
+            id: ssrDofEffect
+            objectName: "ssrDofEffect"
+            property real ssrStrength: ssrEffect.ssrStrength
+            property real camFov: ssrEffect.camFov
+            property real highQuality: ssrEffect.highQuality
+            property real focusDistance: view3d.dofFocusDistance
+            property real focusRange: view3d.dofFocusRange
+            property real blurAmount: view3d.dofBlurAmount
+            readonly property TextureInput sourceSampler: TextureInput { texture: Texture {} }
+            Buffer {
+                id: ssrDofSceneBuffer
+                name: "ssrDofSceneBuffer"
+                format: Buffer.RGBA16F
+                textureFilterOperation: Buffer.Linear
+                textureCoordOperation: Buffer.ClampToEdge
+            }
+            Buffer {
+                id: ssrDofDownsampleBuffer
+                name: "ssrDofDownsampleBuffer"
+                format: Buffer.RGBA16F
+                textureFilterOperation: Buffer.Linear
+                textureCoordOperation: Buffer.ClampToEdge
+                sizeMultiplier: 0.5
+            }
+            passes: [
+                Pass {
+                    shaders: Shader { stage: Shader.Fragment; shader: deskCtrl.shaderBaseUrl + "bench_ssr.frag" }
+                    output: ssrDofSceneBuffer
+                },
+                Pass {
+                    shaders: [
+                        Shader { stage: Shader.Vertex; shader: "qrc:/qtquick3d_helpers/shaders/downsample.vert" },
+                        Shader { stage: Shader.Fragment; shader: "qrc:/qtquick3d_helpers/shaders/downsample.frag" }
+                    ]
+                    commands: BufferInput { buffer: ssrDofSceneBuffer }
+                    output: ssrDofDownsampleBuffer
+                },
+                Pass {
+                    shaders: [
+                        Shader { stage: Shader.Vertex; shader: "qrc:/qtquick3d_helpers/shaders/depthoffieldblur.vert" },
+                        Shader { stage: Shader.Fragment; shader: "qrc:/qtquick3d_helpers/shaders/depthoffieldblur.frag" }
+                    ]
+                    commands: [
+                        BufferInput { buffer: ssrDofDownsampleBuffer },
+                        BufferInput { buffer: ssrDofSceneBuffer; sampler: "sourceSampler" }
+                    ]
+                }
+            ]
         }
 
         Effect {
             id: ssrEffect
+            objectName: "ssrEffect"
             property real ssrStrength: deskCtrl.raytracingEnabled
                 ? (deskCtrl.cameraPreset === 0 ? 1.0 : 0.35) : 0.0
             property real camFov: root.camFov
@@ -136,6 +234,7 @@ Item {
         // avoiding per-frame cubemap stalls and frameSwapped pacing conflicts with PhosphorLayer's decay loop)
         ReflectionProbe {
             id: benchReflectionProbe
+            visible: deskCtrl.benchEnabled("probe")
             position: Qt.vector3d(0, 8, 95)
             boxSize: Qt.vector3d(900, 620, 720)
             parallaxCorrection: true
@@ -394,10 +493,10 @@ Item {
             color: "#f4f8ff"
             brightness: 0.76
             ambientColor: "#383e46"
-            castsShadow: true
-            shadowMapQuality: deskCtrl.textureTier === "2k" ? Light.ShadowMapQualityVeryHigh : Light.ShadowMapQualityHigh
-            softShadowQuality: deskCtrl.raytracingEnabled ? Light.PCF16 : Light.Hard
-            csmNumSplits: deskCtrl.textureTier === "2k" ? 3 : 1
+            castsShadow: deskCtrl.shadowsOn
+            shadowMapQuality: !deskCtrl.benchEnabled("shadow_map") ? Light.ShadowMapQualityMedium : (deskCtrl.textureTier === "2k" ? Light.ShadowMapQualityVeryHigh : Light.ShadowMapQualityHigh)
+            softShadowQuality: (deskCtrl.raytracingEnabled && deskCtrl.benchEnabled("pcf")) ? Light.PCF16 : Light.Hard
+            csmNumSplits: deskCtrl.overheadSplits
             csmSplit1: 0.12
             csmSplit2: 0.34
             csmSplit3: 0.70
@@ -794,7 +893,7 @@ Item {
                 position: Qt.vector3d(-39.5, 0, 0)
                 eulerRotation.z: 90
                 scale: Qt.vector3d(0.044, 0.065, 0.044)
-                castsShadows: true
+                castsShadows: deskCtrl.minorShadows
                 materials: brassAccentMat
             }
             // Pink rubber eraser tip
@@ -803,7 +902,7 @@ Item {
                 position: Qt.vector3d(-44.0, 0, 0)
                 eulerRotation.z: 90
                 scale: Qt.vector3d(0.041, 0.055, 0.041)
-                castsShadows: true
+                castsShadows: deskCtrl.minorShadows
                 materials: PrincipledMaterial { baseColor: "#d97a7e"; roughness: 0.82 }
             }
             // Sharpened raw cedar wood cone
@@ -812,7 +911,7 @@ Item {
                 position: Qt.vector3d(41.5, 0, 0)
                 eulerRotation.z: -90
                 scale: Qt.vector3d(0.042, 0.095, 0.042)
-                castsShadows: true
+                castsShadows: deskCtrl.minorShadows
                 materials: PrincipledMaterial { baseColor: "#cfa374"; roughness: 0.86 }
             }
             // Graphite pencil lead tip
@@ -1005,9 +1104,9 @@ Item {
                                 constantFade: 0.28
                                 linearFade: 0.16
                                 quadraticFade: 0.85
-                                castsShadow: true
-                                shadowMapQuality: deskCtrl.textureTier === "2k" ? Light.ShadowMapQualityVeryHigh : Light.ShadowMapQualityHigh
-                                softShadowQuality: deskCtrl.raytracingEnabled ? Light.PCF16 : Light.Hard
+                                castsShadow: deskCtrl.shadowsOn
+                                shadowMapQuality: !deskCtrl.benchEnabled("shadow_map") ? Light.ShadowMapQualityMedium : (deskCtrl.textureTier === "2k" ? Light.ShadowMapQualityVeryHigh : Light.ShadowMapQualityHigh)
+                                softShadowQuality: (deskCtrl.raytracingEnabled && deskCtrl.benchEnabled("pcf")) ? Light.PCF16 : Light.Hard
                                 pcfFactor: 3.0
                                 shadowBias: 0.85
                                 shadowFactor: 90
@@ -1386,8 +1485,8 @@ Item {
                     model: [-221, 221]
                     Node {
                         position: Qt.vector3d(modelData, -8, -112)
-                        Model { source: "#Cylinder"; eulerRotation.z: 90; scale: Qt.vector3d(0.68, 0.14, 0.68); castsShadows: true; receivesShadows: true; materials: handlePlasticMat }
-                        Model { source: "#Cylinder"; position.x: modelData < 0 ? -9 : 9; eulerRotation.z: 90; scale: Qt.vector3d(0.46, 0.12, 0.46); castsShadows: true; receivesShadows: true; materials: handlePlasticMat }
+                        Model { source: "#Cylinder"; eulerRotation.z: 90; scale: Qt.vector3d(0.68, 0.14, 0.68); castsShadows: deskCtrl.minorShadows; receivesShadows: true; materials: handlePlasticMat }
+                        Model { source: "#Cylinder"; position.x: modelData < 0 ? -9 : 9; eulerRotation.z: 90; scale: Qt.vector3d(0.46, 0.12, 0.46); castsShadows: deskCtrl.minorShadows; receivesShadows: true; materials: handlePlasticMat }
                         Model { source: "#Cylinder"; position.x: modelData < 0 ? -15 : 15; eulerRotation.z: 90; scale: Qt.vector3d(0.18, 0.04, 0.18); materials: brushedSteelMat }
                     }
                 }
@@ -1424,7 +1523,7 @@ Item {
                     eulerRotation.z: (index * 37 + 22)
                     Model {
                         geometry: screwMesh
-                        castsShadows: true; receivesShadows: true
+                        castsShadows: deskCtrl.minorShadows; receivesShadows: true
                         materials: brushedSteelMat
                     }
                     Model {
@@ -1489,28 +1588,28 @@ Item {
                 }
                 // Fallback 4-point inner-bezel lights (used only when Hybrid RT is toggled OFF)
                 PointLight {
-                    visible: !deskCtrl.raytracingEnabled
+                    visible: !deskCtrl.raytracingEnabled && deskCtrl.liveBounce
                     position: Qt.vector3d(-42, deskCtrl.crtCentroidY * 28, 16)
                     color: deskCtrl.crtColor
                     brightness: view3d.bezelBounceGain * deskCtrl.crtLeftBounce * deskCtrl.crtPowerLevel
                     constantFade: 0.45; linearFade: 1.1; quadraticFade: 7.5; castsShadow: false
                 }
                 PointLight {
-                    visible: !deskCtrl.raytracingEnabled
+                    visible: !deskCtrl.raytracingEnabled && deskCtrl.liveBounce
                     position: Qt.vector3d(42, deskCtrl.crtCentroidY * 28, 16)
                     color: deskCtrl.crtColor
                     brightness: view3d.bezelBounceGain * deskCtrl.crtRightBounce * deskCtrl.crtPowerLevel
                     constantFade: 0.45; linearFade: 1.1; quadraticFade: 7.5; castsShadow: false
                 }
                 PointLight {
-                    visible: !deskCtrl.raytracingEnabled
+                    visible: !deskCtrl.raytracingEnabled && deskCtrl.liveBounce
                     position: Qt.vector3d(deskCtrl.crtCentroidX * 30, 38, 16)
                     color: deskCtrl.crtColor
                     brightness: view3d.bezelBounceGain * deskCtrl.crtTopBounce * deskCtrl.crtPowerLevel
                     constantFade: 0.45; linearFade: 1.1; quadraticFade: 7.5; castsShadow: false
                 }
                 PointLight {
-                    visible: !deskCtrl.raytracingEnabled
+                    visible: !deskCtrl.raytracingEnabled && deskCtrl.liveBounce
                     position: Qt.vector3d(deskCtrl.crtCentroidX * 30, -38, 16)
                     color: deskCtrl.crtColor
                     brightness: view3d.bezelBounceGain * deskCtrl.crtBottomBounce * deskCtrl.crtPowerLevel
@@ -1591,7 +1690,7 @@ Item {
                     pickable: true
                     geometry: trimKnobMesh
                     eulerRotation.z: 135.0 - normValue * 270.0
-                    castsShadows: true; receivesShadows: true
+                    castsShadows: deskCtrl.minorShadows; receivesShadows: true
                     materials: lightKnobMat
                     Model { source: "#Cylinder"; position: Qt.vector3d(0, 0, 12.8); eulerRotation.x: 90; scale: Qt.vector3d(0.11, 0.012, 0.11); materials: brushedSteelMat }
                     Model { source: "#Cube"; position: Qt.vector3d(0, 3.6, 13.4); scale: Qt.vector3d(0.016, 0.055, 0.012); materials: darkPointerMat }
@@ -1606,7 +1705,7 @@ Item {
                     pickable: true
                     geometry: knobMesh
                     eulerRotation.z: 135.0 - normValue * 270.0
-                    castsShadows: true; receivesShadows: true
+                    castsShadows: deskCtrl.minorShadows; receivesShadows: true
                     materials: lightKnobMat
                     Model { source: "#Cylinder"; position: Qt.vector3d(0, 0, 19.3); eulerRotation.x: 90; scale: Qt.vector3d(0.12, 0.012, 0.12); materials: brushedSteelMat }
                     Model { source: "#Cube"; position: Qt.vector3d(0, 5.2, 19.8); scale: Qt.vector3d(0.020, 0.085, 0.016); materials: darkPointerMat }
@@ -1624,7 +1723,7 @@ Item {
                     geometry: keycapMesh
                     position.z: active ? 0.9 : 4.2
                     Behavior on position.z { NumberAnimation { duration: 90; easing.type: Easing.OutQuad } }
-                    castsShadows: true; receivesShadows: true
+                    castsShadows: deskCtrl.minorShadows; receivesShadows: true
                     materials: capMaterial
                 }
             }
@@ -1643,7 +1742,7 @@ Item {
                     geometry: keycapMesh
                     position.z: active ? 0.9 : 4.2
                     Behavior on position.z { NumberAnimation { duration: 90; easing.type: Easing.OutQuad } }
-                    castsShadows: true; receivesShadows: true
+                    castsShadows: deskCtrl.minorShadows; receivesShadows: true
                     materials: capMaterial
                 }
                 Model {
@@ -1810,7 +1909,7 @@ Item {
                         objectName: modelData.id
                         pickable: modelData.id.length > 0
                         geometry: bncMesh
-                        castsShadows: true; receivesShadows: true
+                        castsShadows: deskCtrl.minorShadows; receivesShadows: true
                         materials: brushedSteelMat
                     }
                     Model {

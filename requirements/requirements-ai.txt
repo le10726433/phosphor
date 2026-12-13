@@ -1,0 +1,13 @@
+# Optional: the AI pack for the Video Tracer (Smart select and Smart track).
+# phosphor runs without it; the Video Tracer then keeps its classic tools (Brush, Wand, Refine,
+# optical-flow tracking). Install on top of the runtime requirements:
+#   python -m pip install -r requirements/requirements-ai.txt
+# The model files (Meta's SAM 2.1-tiny exported to ONNX by phosphor with tools/export_sam2_onnx.py,
+# Apache 2.0; 63 MB for Smart select, 80 or 159 MB for Smart track at Half or Full) are downloaded
+# by the Video Tracer itself, only what a tool needs, after it shows their licence and you accept.
+#
+# Windows uses the DirectML build (any Direct3D 12 GPU, with a CPU fallback). It installs the
+# same `onnxruntime` module as the plain package, so uninstall `onnxruntime` first if you have it.
+# macOS uses the standard build (CPU; it includes the CoreML provider).
+onnxruntime-directml==1.24.4; sys_platform == "win32"
+onnxruntime==1.31.1; sys_platform == "darwin"

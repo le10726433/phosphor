@@ -1,0 +1,1111 @@
+{
+  "header": {
+    "version": "0.93.16-dev",
+    "commit": "c5b098d",
+    "platform": "Windows-11-10.0.26300-SP0",
+    "machine": "AMD64",
+    "processor": "AMD64 Family 25 Model 33 Stepping 0, AuthenticAMD",
+    "cpu_count": 32,
+    "python": "3.12.4",
+    "numpy": "1.26.4",
+    "pyside6": "6.10.3",
+    "screen": {
+      "size": [
+        2560,
+        1440
+      ],
+      "dpr": 1.0,
+      "refresh_hz": 144.0,
+      "count": 2
+    },
+    "backend": "Direct3D11 / NVIDIA GeForce RTX 4070",
+    "viewport_size": [
+      324.0,
+      324.0
+    ],
+    "device_pixel_ratio": 1.25,
+    "window_size": [
+      1400,
+      900
+    ]
+  },
+  "composer_2k": {
+    "phases": {
+      "stopped": {
+        "seconds": 0.9980228999629617,
+        "presentation": {
+          "frames": 144,
+          "fps": 144.2852664055545,
+          "intervals_ms": {
+            "count": 143,
+            "median": 6.9454999174922705,
+            "p95": 7.496710144914687,
+            "p99": 7.576317978091539,
+            "maximum": 9.896199917420745
+          }
+        },
+        "preparation_starts": {
+          "frames": 144,
+          "fps": 144.2852664055545,
+          "intervals_ms": {
+            "count": 143,
+            "median": 6.968799978494644,
+            "p95": 7.570240017957985,
+            "p99": 7.690893821418285,
+            "maximum": 9.903799975290895
+          }
+        },
+        "ui_updates": {
+          "frames": 40,
+          "fps": 40.079240668209586,
+          "intervals_ms": {
+            "count": 39,
+            "median": 27.78719994239509,
+            "p95": 34.954110137186944,
+            "p99": 36.63562208414078,
+            "maximum": 36.73560009337962
+          }
+        },
+        "sample_preparation_ms": {
+          "count": 144,
+          "median": 0.8064500289037824,
+          "p95": 0.9972299914807081,
+          "p99": 1.1632069107145067,
+          "maximum": 1.240499783307314
+        },
+        "geometry_upload_ms": {
+          "count": 144,
+          "median": 0.07015001028776169,
+          "p95": 0.09460982400923966,
+          "p99": 0.12052386999130246,
+          "maximum": 0.12320000678300858
+        },
+        "audio_synthesis_ms": {},
+        "audio_write_wait_ms": {},
+        "audio_frames": 0,
+        "audio_underruns": 0,
+        "audio_error": "",
+        "playback_ticks": 0,
+        "fresh_audio_windows": 0,
+        "swap_pacing": {
+          "clock": "swaps",
+          "count": 143,
+          "fps": 144.1236891836754,
+          "median_interval_ms": 6.9454999174922705,
+          "p95_interval_ms": 7.496710144914687,
+          "p99_interval_ms": 7.576317978091539
+        },
+        "preparation_pacing": {
+          "clock": "display_frame starts",
+          "count": 143,
+          "fps": 144.13115572878743,
+          "median_interval_ms": 6.968799978494644,
+          "p95_interval_ms": 7.570240017957985,
+          "p99_interval_ms": 7.690893821418285
+        },
+        "audio_realtime_ratio": null,
+        "content_swap_pacing": {
+          "clock": "first swap after each display_frame",
+          "count": 456,
+          "fps": 131.00556742462467,
+          "median_interval_ms": 6.947199930436909,
+          "p95_interval_ms": 7.661250012461096,
+          "p99_interval_ms": 19.695355114527015
+        },
+        "deferred_frames": 0
+      },
+      "playing": {
+        "seconds": 15.00191430002451,
+        "presentation": {
+          "frames": 2158,
+          "fps": 143.84830874526955,
+          "intervals_ms": {
+            "count": 2157,
+            "median": 6.9500000681728125,
+            "p95": 7.491739885881543,
+            "p99": 8.092879988253118,
+            "maximum": 10.598399909213185
+          }
+        },
+        "preparation_starts": {
+          "frames": 2158,
+          "fps": 143.84830874526955,
+          "intervals_ms": {
+            "count": 2157,
+            "median": 6.943700136616826,
+            "p95": 7.56610007956624,
+            "p99": 8.65843999199572,
+            "maximum": 14.010499930009246
+          }
+        },
+        "ui_updates": {
+          "frames": 600,
+          "fps": 39.994895851326106,
+          "intervals_ms": {
+            "count": 599,
+            "median": 28.275399934500456,
+            "p95": 34.6501000225544,
+            "p99": 36.63546190131456,
+            "maximum": 37.3541999142617
+          }
+        },
+        "sample_preparation_ms": {
+          "count": 2158,
+          "median": 0.7765000918880105,
+          "p95": 2.0443499670363967,
+          "p99": 2.3114210879430166,
+          "maximum": 2.886800095438957
+        },
+        "geometry_upload_ms": {
+          "count": 2149,
+          "median": 0.08289981633424759,
+          "p95": 0.10935994796454905,
+          "p99": 0.13895194977521896,
+          "maximum": 0.30070007778704166
+        },
+        "audio_synthesis_ms": {
+          "count": 1500,
+          "median": 4.228699952363968,
+          "p95": 6.550014833919704,
+          "p99": 7.1881690178997815,
+          "maximum": 9.15930001065135
+        },
+        "audio_write_wait_ms": {
+          "count": 1501,
+          "median": 6.656899815425277,
+          "p95": 13.998799957334995,
+          "p99": 15.45050018467009,
+          "maximum": 15.909000067040324
+        },
+        "audio_frames": 1440960,
+        "audio_underruns": 0,
+        "audio_error": "",
+        "playback_ticks": 2158,
+        "fresh_audio_windows": 960,
+        "swap_pacing": {
+          "clock": "swaps",
+          "count": 2157,
+          "fps": 143.85572395328262,
+          "median_interval_ms": 6.9500000681728125,
+          "p95_interval_ms": 7.491739885881543,
+          "p99_interval_ms": 8.092879988253118
+        },
+        "preparation_pacing": {
+          "clock": "display_frame starts",
+          "count": 2157,
+          "fps": 143.85569037480877,
+          "median_interval_ms": 6.943700136616826,
+          "p95_interval_ms": 7.56610007956624,
+          "p99_interval_ms": 8.65843999199572
+        },
+        "audio_realtime_ratio": 1.0005389778806746,
+        "content_swap_pacing": {
+          "clock": "first swap after each display_frame",
+          "count": 2827,
+          "fps": 140.8417065071962,
+          "median_interval_ms": 6.946899928152561,
+          "p95_interval_ms": 7.521259994246066,
+          "p99_interval_ms": 8.665759889408863
+        },
+        "deferred_frames": 0
+      }
+    },
+    "error": "",
+    "source": "Scale",
+    "window_size": [
+      1400,
+      900
+    ],
+    "viewport_size": [
+      324.0,
+      324.0
+    ],
+    "device_pixel_ratio": 1.25,
+    "audio_block_frames": 512,
+    "reported_audio_latency_seconds": 0.1,
+    "render_loop": "basic",
+    "screen_refresh_hz": 143.998,
+    "note": "presentation counts frame swaps of the active view; preparation_starts counts display_frame starts; geometry timing excludes GPU completion.",
+    "description": "Composer, 2000 notes (chords, velocity) in one cube clip, playhead 10 s",
+    "backend": "Direct3D11 / NVIDIA GeForce RTX 4070",
+    "readouts": {
+      "stopped": "144 fps \u00b7 Direct3D11 / NVIDIA GeForce RTX 4070",
+      "playing": "144 fps \u00b7 Direct3D11 / NVIDIA GeForce RTX 4070"
+    },
+    "device_sample_rate": 96000,
+    "device_block_frames": 960,
+    "output_mode": "default device",
+    "simulated": false,
+    "pacing_for_audio": true,
+    "rate_notice": "",
+    "display_rate": "Match monitor",
+    "phosphor": "P31 green",
+    "glow_size": 12.0,
+    "crt_glow": true,
+    "workspace": "Composer"
+  },
+  "tracer_load": {
+    "phases": {
+      "stopped": {
+        "seconds": 1.0007504001259804,
+        "presentation": {
+          "frames": 144,
+          "fps": 143.89202340750742,
+          "intervals_ms": {
+            "count": 143,
+            "median": 6.950299954041839,
+            "p95": 7.459469977766275,
+            "p99": 7.9510520119220045,
+            "maximum": 9.45310015231371
+          }
+        },
+        "preparation_starts": {
+          "frames": 144,
+          "fps": 143.89202340750742,
+          "intervals_ms": {
+            "count": 143,
+            "median": 6.931800162419677,
+            "p95": 7.597350003197789,
+            "p99": 7.937247846275569,
+            "maximum": 9.458599844947457
+          }
+        },
+        "ui_updates": {
+          "frames": 40,
+          "fps": 39.9700065020854,
+          "intervals_ms": {
+            "count": 39,
+            "median": 27.687699999660254,
+            "p95": 35.32386007718742,
+            "p99": 36.793230096809566,
+            "maximum": 36.96480020880699
+          }
+        },
+        "sample_preparation_ms": {
+          "count": 144,
+          "median": 0.8678000885993242,
+          "p95": 1.290744903963059,
+          "p99": 1.4780500461347394,
+          "maximum": 1.5436999965459108
+        },
+        "geometry_upload_ms": {
+          "count": 144,
+          "median": 0.08154998067766428,
+          "p95": 0.11241514002904293,
+          "p99": 0.1337230368517339,
+          "maximum": 0.2623000182211399
+        },
+        "audio_synthesis_ms": {},
+        "audio_write_wait_ms": {},
+        "audio_frames": 0,
+        "audio_underruns": 0,
+        "audio_error": "",
+        "playback_ticks": 0,
+        "fresh_audio_windows": 0,
+        "swap_pacing": {
+          "clock": "swaps",
+          "count": 143,
+          "fps": 144.07259164621263,
+          "median_interval_ms": 6.950299954041839,
+          "p95_interval_ms": 7.459469977766275,
+          "p99_interval_ms": 7.9510520119220045
+        },
+        "preparation_pacing": {
+          "clock": "display_frame starts",
+          "count": 143,
+          "fps": 144.0719674683839,
+          "median_interval_ms": 6.931800162419677,
+          "p95_interval_ms": 7.597350003197789,
+          "p99_interval_ms": 7.937247846275569
+        },
+        "audio_realtime_ratio": null,
+        "content_swap_pacing": {
+          "clock": "first swap after each display_frame",
+          "count": 429,
+          "fps": 120.73346848525485,
+          "median_interval_ms": 6.938300095498562,
+          "p95_interval_ms": 7.644740073010325,
+          "p99_interval_ms": 13.198116049170348
+        },
+        "deferred_frames": 0
+      },
+      "playing": {
+        "seconds": 15.000330299837515,
+        "presentation": {
+          "frames": 2157,
+          "fps": 143.7968335952819,
+          "intervals_ms": {
+            "count": 2156,
+            "median": 6.939650047570467,
+            "p95": 7.6203999924473464,
+            "p99": 9.146204974967983,
+            "maximum": 21.674900082871318
+          }
+        },
+        "preparation_starts": {
+          "frames": 2157,
+          "fps": 143.7968335952819,
+          "intervals_ms": {
+            "count": 2156,
+            "median": 6.930049974471331,
+            "p95": 7.722425099927932,
+            "p99": 9.85752997221425,
+            "maximum": 21.347599802538753
+          }
+        },
+        "ui_updates": {
+          "frames": 600,
+          "fps": 39.99911921982807,
+          "intervals_ms": {
+            "count": 599,
+            "median": 28.367700055241585,
+            "p95": 34.83960994053632,
+            "p99": 36.939932121895254,
+            "maximum": 37.29499992914498
+          }
+        },
+        "sample_preparation_ms": {
+          "count": 2157,
+          "median": 0.9909998625516891,
+          "p95": 2.666460024192929,
+          "p99": 3.1244839262217283,
+          "maximum": 3.731000004336238
+        },
+        "geometry_upload_ms": {
+          "count": 2147,
+          "median": 0.09609991684556007,
+          "p95": 0.13836992438882587,
+          "p99": 0.16866606660187233,
+          "maximum": 0.376999843865633
+        },
+        "audio_synthesis_ms": {
+          "count": 1500,
+          "median": 5.351449945010245,
+          "p95": 10.647660039830953,
+          "p99": 12.430170997977257,
+          "maximum": 23.315700003877282
+        },
+        "audio_write_wait_ms": {
+          "count": 1500,
+          "median": 0.25424989871680737,
+          "p95": 13.170815166085958,
+          "p99": 15.01774991163984,
+          "maximum": 16.108900075778365
+        },
+        "audio_frames": 1440000,
+        "audio_underruns": 0,
+        "audio_error": "",
+        "playback_ticks": 2157,
+        "fresh_audio_windows": 959,
+        "swap_pacing": {
+          "clock": "swaps",
+          "count": 2156,
+          "fps": 143.80145208091236,
+          "median_interval_ms": 6.939650047570467,
+          "p95_interval_ms": 7.6203999924473464,
+          "p99_interval_ms": 9.146204974967983
+        },
+        "preparation_pacing": {
+          "clock": "display_frame starts",
+          "count": 2156,
+          "fps": 143.80151250551458,
+          "median_interval_ms": 6.930049974471331,
+          "p95_interval_ms": 7.722425099927932,
+          "p99_interval_ms": 9.85752997221425
+        },
+        "audio_realtime_ratio": 0.9999779804957016,
+        "content_swap_pacing": {
+          "clock": "first swap after each display_frame",
+          "count": 2800,
+          "fps": 138.95549930189546,
+          "median_interval_ms": 6.938749924302101,
+          "p95_interval_ms": 7.6390749542042595,
+          "p99_interval_ms": 9.611192957963793
+        },
+        "deferred_frames": 0
+      }
+    },
+    "error": "",
+    "source": "Scale",
+    "window_size": [
+      1400,
+      900
+    ],
+    "viewport_size": [
+      324.0,
+      324.0
+    ],
+    "device_pixel_ratio": 1.25,
+    "audio_block_frames": 512,
+    "reported_audio_latency_seconds": 0.1,
+    "render_loop": "basic",
+    "screen_refresh_hz": 143.998,
+    "note": "presentation counts frame swaps of the active view; preparation_starts counts display_frame starts; geometry timing excludes GPU completion.",
+    "description": "Composer, 2000 notes in one cube clip, playhead 10 s, while a background thread tracks and bakes 90 frames of 360x202 video with brush masks (paced 2 ms a frame; track+bake; bake in a child process)",
+    "backend": "Direct3D11 / NVIDIA GeForce RTX 4070",
+    "readouts": {
+      "stopped": "144 fps \u00b7 Direct3D11 / NVIDIA GeForce RTX 4070",
+      "playing": "144 fps \u00b7 Direct3D11 / NVIDIA GeForce RTX 4070"
+    },
+    "device_sample_rate": 96000,
+    "device_block_frames": 960,
+    "output_mode": "default device",
+    "simulated": false,
+    "pacing_for_audio": true,
+    "rate_notice": "",
+    "display_rate": "Match monitor",
+    "phosphor": "P31 green",
+    "glow_size": 12.0,
+    "crt_glow": true,
+    "workspace": "Composer",
+    "tracer_bakes": 5
+  },
+  "tracer_load_unpaced": {
+    "phases": {
+      "stopped": {
+        "seconds": 1.0013077999465168,
+        "presentation": {
+          "frames": 144,
+          "fps": 143.81192277508626,
+          "intervals_ms": {
+            "count": 143,
+            "median": 6.936399964615703,
+            "p95": 7.453020173124969,
+            "p99": 8.83695203810932,
+            "maximum": 9.513900149613619
+          }
+        },
+        "preparation_starts": {
+          "frames": 144,
+          "fps": 143.81192277508626,
+          "intervals_ms": {
+            "count": 143,
+            "median": 6.912400014698505,
+            "p95": 7.544379960745573,
+            "p99": 8.83829193189742,
+            "maximum": 9.522000094875693
+          }
+        },
+        "ui_updates": {
+          "frames": 40,
+          "fps": 39.94775632641285,
+          "intervals_ms": {
+            "count": 39,
+            "median": 28.490300057455897,
+            "p95": 33.680900069884956,
+            "p99": 35.18376600462943,
+            "maximum": 35.32600007019937
+          }
+        },
+        "sample_preparation_ms": {
+          "count": 144,
+          "median": 0.855450052767992,
+          "p95": 1.1971750180236995,
+          "p99": 1.2320219515822828,
+          "maximum": 1.3114998582750559
+        },
+        "geometry_upload_ms": {
+          "count": 144,
+          "median": 0.07874995935708284,
+          "p95": 0.10520002106204628,
+          "p99": 0.13762998394668088,
+          "maximum": 0.15580002218484879
+        },
+        "audio_synthesis_ms": {},
+        "audio_write_wait_ms": {},
+        "audio_frames": 0,
+        "audio_underruns": 0,
+        "audio_error": "",
+        "playback_ticks": 0,
+        "fresh_audio_windows": 0,
+        "swap_pacing": {
+          "clock": "swaps",
+          "count": 143,
+          "fps": 143.9777094173634,
+          "median_interval_ms": 6.936399964615703,
+          "p95_interval_ms": 7.453020173124969,
+          "p99_interval_ms": 8.83695203810932
+        },
+        "preparation_pacing": {
+          "clock": "display_frame starts",
+          "count": 143,
+          "fps": 143.97479576648686,
+          "median_interval_ms": 6.912400014698505,
+          "p95_interval_ms": 7.544379960745573,
+          "p99_interval_ms": 8.83829193189742
+        },
+        "audio_realtime_ratio": null,
+        "content_swap_pacing": {
+          "clock": "first swap after each display_frame",
+          "count": 429,
+          "fps": 123.72844864474908,
+          "median_interval_ms": 6.936399964615703,
+          "p95_interval_ms": 7.708179904147983,
+          "p99_interval_ms": 22.74926401674741
+        },
+        "deferred_frames": 0
+      },
+      "playing": {
+        "seconds": 15.00045260018669,
+        "presentation": {
+          "frames": 2158,
+          "fps": 143.86232585896389,
+          "intervals_ms": {
+            "count": 2157,
+            "median": 6.9453001488000154,
+            "p95": 7.636959943920374,
+            "p99": 9.330455996096136,
+            "maximum": 15.931000001728535
+          }
+        },
+        "preparation_starts": {
+          "frames": 2157,
+          "fps": 143.79566120379292,
+          "intervals_ms": {
+            "count": 2156,
+            "median": 6.948400055989623,
+            "p95": 7.71147501654923,
+            "p99": 9.735185035970058,
+            "maximum": 16.150600044056773
+          }
+        },
+        "ui_updates": {
+          "frames": 600,
+          "fps": 39.998793102584955,
+          "intervals_ms": {
+            "count": 599,
+            "median": 28.131100116297603,
+            "p95": 34.73634007386863,
+            "p99": 36.65126590523869,
+            "maximum": 37.27019997313619
+          }
+        },
+        "sample_preparation_ms": {
+          "count": 2157,
+          "median": 1.012600027024746,
+          "p95": 2.6287999935448165,
+          "p99": 3.0266680102795362,
+          "maximum": 9.448600001633167
+        },
+        "geometry_upload_ms": {
+          "count": 2149,
+          "median": 0.09760004468262196,
+          "p95": 0.1384600531309843,
+          "p99": 0.1690719462931156,
+          "maximum": 0.3741998225450516
+        },
+        "audio_synthesis_ms": {
+          "count": 1502,
+          "median": 5.470750038512051,
+          "p95": 11.319394933525473,
+          "p99": 12.735946890898049,
+          "maximum": 20.50270000472665
+        },
+        "audio_write_wait_ms": {
+          "count": 1501,
+          "median": 0.19700010307133198,
+          "p95": 13.151299906894565,
+          "p99": 14.881899813190103,
+          "maximum": 17.525000032037497
+        },
+        "audio_frames": 1440960,
+        "audio_underruns": 0,
+        "audio_error": "",
+        "playback_ticks": 2157,
+        "fresh_audio_windows": 960,
+        "swap_pacing": {
+          "clock": "swaps",
+          "count": 2157,
+          "fps": 143.841567336714,
+          "median_interval_ms": 6.9453001488000154,
+          "p95_interval_ms": 7.636959943920374,
+          "p99_interval_ms": 9.330455996096136
+        },
+        "preparation_pacing": {
+          "clock": "display_frame starts",
+          "count": 2156,
+          "fps": 143.84028721676216,
+          "median_interval_ms": 6.948400055989623,
+          "p95_interval_ms": 7.71147501654923,
+          "p99_interval_ms": 9.735185035970058
+        },
+        "audio_realtime_ratio": 1.0006364741163336,
+        "content_swap_pacing": {
+          "clock": "first swap after each display_frame",
+          "count": 2798,
+          "fps": 139.57809244199737,
+          "median_interval_ms": 6.94075005594641,
+          "p95_interval_ms": 7.648665132001042,
+          "p99_interval_ms": 9.530319925397635
+        },
+        "deferred_frames": 0
+      }
+    },
+    "error": "",
+    "source": "Scale",
+    "window_size": [
+      1400,
+      900
+    ],
+    "viewport_size": [
+      324.0,
+      324.0
+    ],
+    "device_pixel_ratio": 1.25,
+    "audio_block_frames": 512,
+    "reported_audio_latency_seconds": 0.1,
+    "render_loop": "basic",
+    "screen_refresh_hz": 143.998,
+    "note": "presentation counts frame swaps of the active view; preparation_starts counts display_frame starts; geometry timing excludes GPU completion.",
+    "description": "Composer, 2000 notes in one cube clip, playhead 10 s, while a background thread tracks and bakes 90 frames of 360x202 video with brush masks (unpaced; track+bake; bake in a child process)",
+    "backend": "Direct3D11 / NVIDIA GeForce RTX 4070",
+    "readouts": {
+      "stopped": "144 fps \u00b7 Direct3D11 / NVIDIA GeForce RTX 4070",
+      "playing": "144 fps \u00b7 Direct3D11 / NVIDIA GeForce RTX 4070"
+    },
+    "device_sample_rate": 96000,
+    "device_block_frames": 960,
+    "output_mode": "default device",
+    "simulated": false,
+    "pacing_for_audio": true,
+    "rate_notice": "",
+    "display_rate": "Match monitor",
+    "phosphor": "P31 green",
+    "glow_size": 12.0,
+    "crt_glow": true,
+    "workspace": "Composer",
+    "tracer_bakes": 5
+  },
+  "tracer_bake": {
+    "phases": {
+      "stopped": {
+        "seconds": 1.0006977000739425,
+        "presentation": {
+          "frames": 144,
+          "fps": 143.89960123757623,
+          "intervals_ms": {
+            "count": 143,
+            "median": 6.948000052943826,
+            "p95": 7.401149906218052,
+            "p99": 8.718806044198592,
+            "maximum": 9.651199914515018
+          }
+        },
+        "preparation_starts": {
+          "frames": 144,
+          "fps": 143.89960123757623,
+          "intervals_ms": {
+            "count": 143,
+            "median": 6.945600034669042,
+            "p95": 7.442780002020299,
+            "p99": 8.686106046661754,
+            "maximum": 9.643299970775843
+          }
+        },
+        "ui_updates": {
+          "frames": 40,
+          "fps": 39.97211145488229,
+          "intervals_ms": {
+            "count": 39,
+            "median": 28.87139981612563,
+            "p95": 34.097999939695,
+            "p99": 35.506211970932775,
+            "maximum": 36.21209994889796
+          }
+        },
+        "sample_preparation_ms": {
+          "count": 144,
+          "median": 0.8843499235808849,
+          "p95": 1.2106900219805539,
+          "p99": 1.4514819602482016,
+          "maximum": 1.5573999844491482
+        },
+        "geometry_upload_ms": {
+          "count": 144,
+          "median": 0.08124997839331627,
+          "p95": 0.1143350382335484,
+          "p99": 0.12571989325806487,
+          "maximum": 0.134600093588233
+        },
+        "audio_synthesis_ms": {},
+        "audio_write_wait_ms": {},
+        "audio_frames": 0,
+        "audio_underruns": 0,
+        "audio_error": "",
+        "playback_ticks": 0,
+        "fresh_audio_windows": 0,
+        "swap_pacing": {
+          "clock": "swaps",
+          "count": 143,
+          "fps": 144.04130337100406,
+          "median_interval_ms": 6.948000052943826,
+          "p95_interval_ms": 7.401149906218052,
+          "p99_interval_ms": 8.718806044198592
+        },
+        "preparation_pacing": {
+          "clock": "display_frame starts",
+          "count": 143,
+          "fps": 144.03098820319312,
+          "median_interval_ms": 6.945600034669042,
+          "p95_interval_ms": 7.442780002020299,
+          "p99_interval_ms": 8.686106046661754
+        },
+        "audio_realtime_ratio": null,
+        "content_swap_pacing": {
+          "clock": "first swap after each display_frame",
+          "count": 434,
+          "fps": 125.26956769866258,
+          "median_interval_ms": 6.9448500871658325,
+          "p95_interval_ms": 7.562795153353362,
+          "p99_interval_ms": 16.58062986331063
+        },
+        "deferred_frames": 0
+      },
+      "playing": {
+        "seconds": 15.000154099892825,
+        "presentation": {
+          "frames": 2158,
+          "fps": 143.8651886926561,
+          "intervals_ms": {
+            "count": 2157,
+            "median": 6.938999984413385,
+            "p95": 7.643619971349835,
+            "p99": 9.435224030166864,
+            "maximum": 14.729799935594201
+          }
+        },
+        "preparation_starts": {
+          "frames": 2158,
+          "fps": 143.8651886926561,
+          "intervals_ms": {
+            "count": 2157,
+            "median": 6.932100048288703,
+            "p95": 7.720839977264404,
+            "p99": 9.525379994884139,
+            "maximum": 14.987600035965443
+          }
+        },
+        "ui_updates": {
+          "frames": 600,
+          "fps": 39.99958907117407,
+          "intervals_ms": {
+            "count": 599,
+            "median": 28.231900185346603,
+            "p95": 35.28842011000961,
+            "p99": 36.29852796904742,
+            "maximum": 38.2105999160558
+          }
+        },
+        "sample_preparation_ms": {
+          "count": 2158,
+          "median": 0.8662999607622623,
+          "p95": 2.1704950137063865,
+          "p99": 2.579901036806401,
+          "maximum": 3.283299971371889
+        },
+        "geometry_upload_ms": {
+          "count": 2153,
+          "median": 0.09139999747276306,
+          "p95": 0.12352005578577514,
+          "p99": 0.1505679823458195,
+          "maximum": 0.3276001662015915
+        },
+        "audio_synthesis_ms": {
+          "count": 1501,
+          "median": 4.452399909496307,
+          "p95": 7.956199813634157,
+          "p99": 9.899799944832921,
+          "maximum": 12.56410009227693
+        },
+        "audio_write_wait_ms": {
+          "count": 1500,
+          "median": 1.0943000670522451,
+          "p95": 13.637769885826856,
+          "p99": 15.38985695457086,
+          "maximum": 15.710800187662244
+        },
+        "audio_frames": 1440000,
+        "audio_underruns": 0,
+        "audio_error": "",
+        "playback_ticks": 2158,
+        "fresh_audio_windows": 961,
+        "swap_pacing": {
+          "clock": "swaps",
+          "count": 2157,
+          "fps": 143.86826453411348,
+          "median_interval_ms": 6.938999984413385,
+          "p95_interval_ms": 7.643619971349835,
+          "p99_interval_ms": 9.435224030166864
+        },
+        "preparation_pacing": {
+          "clock": "display_frame starts",
+          "count": 2157,
+          "fps": 143.86831731015684,
+          "median_interval_ms": 6.932100048288703,
+          "p95_interval_ms": 7.720839977264404,
+          "p99_interval_ms": 9.525379994884139
+        },
+        "audio_realtime_ratio": 0.9999897267793518,
+        "content_swap_pacing": {
+          "clock": "first swap after each display_frame",
+          "count": 2805,
+          "fps": 139.91553750494552,
+          "median_interval_ms": 6.941300118342042,
+          "p95_interval_ms": 7.642620010301469,
+          "p99_interval_ms": 9.630463998764755
+        },
+        "deferred_frames": 0
+      }
+    },
+    "error": "",
+    "source": "Scale",
+    "window_size": [
+      1400,
+      900
+    ],
+    "viewport_size": [
+      324.0,
+      324.0
+    ],
+    "device_pixel_ratio": 1.25,
+    "audio_block_frames": 512,
+    "reported_audio_latency_seconds": 0.1,
+    "render_loop": "basic",
+    "screen_refresh_hz": 143.998,
+    "note": "presentation counts frame swaps of the active view; preparation_starts counts display_frame starts; geometry timing excludes GPU completion.",
+    "description": "Composer, 2000 notes in one cube clip, playhead 10 s, while a background thread tracks and bakes 90 frames of 360x202 video with brush masks (paced 2 ms a frame; bake; bake in a child process)",
+    "backend": "Direct3D11 / NVIDIA GeForce RTX 4070",
+    "readouts": {
+      "stopped": "144 fps \u00b7 Direct3D11 / NVIDIA GeForce RTX 4070",
+      "playing": "144 fps \u00b7 Direct3D11 / NVIDIA GeForce RTX 4070"
+    },
+    "device_sample_rate": 96000,
+    "device_block_frames": 960,
+    "output_mode": "default device",
+    "simulated": false,
+    "pacing_for_audio": true,
+    "rate_notice": "",
+    "display_rate": "Match monitor",
+    "phosphor": "P31 green",
+    "glow_size": 12.0,
+    "crt_glow": true,
+    "workspace": "Composer",
+    "tracer_bakes": 11
+  },
+  "tracer_bake_thread": {
+    "phases": {
+      "stopped": {
+        "seconds": 1.0021633999422193,
+        "presentation": {
+          "frames": 142,
+          "fps": 141.69346037600968,
+          "intervals_ms": {
+            "count": 141,
+            "median": 6.487000035122037,
+            "p95": 9.251900017261505,
+            "p99": 13.553220080211759,
+            "maximum": 14.3992998637259
+          }
+        },
+        "preparation_starts": {
+          "frames": 143,
+          "fps": 142.69130164626327,
+          "intervals_ms": {
+            "count": 142,
+            "median": 6.5269500482827425,
+            "p95": 11.097925028298048,
+            "p99": 13.74989605275914,
+            "maximum": 13.962100027129054
+          }
+        },
+        "ui_updates": {
+          "frames": 40,
+          "fps": 39.91365081014357,
+          "intervals_ms": {
+            "count": 39,
+            "median": 28.19019998423755,
+            "p95": 34.622900071553886,
+            "p99": 36.31332201883196,
+            "maximum": 37.02890011481941
+          }
+        },
+        "sample_preparation_ms": {
+          "count": 143,
+          "median": 3.0901001300662756,
+          "p95": 3.453340078704059,
+          "p99": 3.7445959914475684,
+          "maximum": 4.158100113272667
+        },
+        "geometry_upload_ms": {
+          "count": 140,
+          "median": 0.07524993270635605,
+          "p95": 0.10158517397940142,
+          "p99": 0.12838694965466846,
+          "maximum": 0.1835001166909933
+        },
+        "audio_synthesis_ms": {},
+        "audio_write_wait_ms": {},
+        "audio_frames": 0,
+        "audio_underruns": 0,
+        "audio_error": "",
+        "playback_ticks": 0,
+        "fresh_audio_windows": 0,
+        "swap_pacing": {
+          "clock": "swaps",
+          "count": 141,
+          "fps": 142.11552156527205,
+          "median_interval_ms": 6.487000035122037,
+          "p95_interval_ms": 9.251900017261505,
+          "p99_interval_ms": 13.553220080211759
+        },
+        "preparation_pacing": {
+          "clock": "display_frame starts",
+          "count": 142,
+          "fps": 142.24020105160065,
+          "median_interval_ms": 6.5269500482827425,
+          "p95_interval_ms": 11.097925028298048,
+          "p99_interval_ms": 13.74989605275914
+        },
+        "audio_realtime_ratio": null,
+        "content_swap_pacing": {
+          "clock": "first swap after each display_frame",
+          "count": 413,
+          "fps": 124.1652666719257,
+          "median_interval_ms": 6.707899970933795,
+          "p95_interval_ms": 10.707079945132126,
+          "p99_interval_ms": 20.737448148429383
+        },
+        "deferred_frames": 0
+      },
+      "playing": {
+        "seconds": 15.002494000131264,
+        "presentation": {
+          "frames": 1492,
+          "fps": 99.45013142394497,
+          "intervals_ms": {
+            "count": 1491,
+            "median": 7.060300093144178,
+            "p95": 29.184099985286593,
+            "p99": 33.529950003139675,
+            "maximum": 53.78650012426078
+          }
+        },
+        "preparation_starts": {
+          "frames": 1151,
+          "fps": 76.72057725801652,
+          "intervals_ms": {
+            "count": 1150,
+            "median": 8.932949975132942,
+            "p95": 34.732615028042346,
+            "p99": 36.00693895481527,
+            "maximum": 52.741099847480655
+          }
+        },
+        "ui_updates": {
+          "frames": 598,
+          "fps": 39.860039270455154,
+          "intervals_ms": {
+            "count": 597,
+            "median": 28.910099994391203,
+            "p95": 34.995320066809654,
+            "p99": 38.13779593445359,
+            "maximum": 49.77409983985126
+          }
+        },
+        "sample_preparation_ms": {
+          "count": 1151,
+          "median": 2.1140999160706997,
+          "p95": 5.221800063736737,
+          "p99": 5.808699992485344,
+          "maximum": 9.431299986317754
+        },
+        "geometry_upload_ms": {
+          "count": 1103,
+          "median": 0.09320001117885113,
+          "p95": 0.11830008588731289,
+          "p99": 0.15028586611151695,
+          "maximum": 0.24540000595152378
+        },
+        "audio_synthesis_ms": {
+          "count": 1256,
+          "median": 11.281199986115098,
+          "p95": 22.131100005935878,
+          "p99": 27.3907750262879,
+          "maximum": 41.93409997969866
+        },
+        "audio_write_wait_ms": {
+          "count": 1256,
+          "median": 0.09910005610436201,
+          "p95": 0.4326250054873526,
+          "p99": 2.3732949746772656,
+          "maximum": 4.515199922025204
+        },
+        "audio_frames": 1205760,
+        "audio_underruns": 6,
+        "audio_error": "",
+        "playback_ticks": 1151,
+        "fresh_audio_windows": 742,
+        "swap_pacing": {
+          "clock": "swaps",
+          "count": 1491,
+          "fps": 99.50431169630562,
+          "median_interval_ms": 7.060300093144178,
+          "p95_interval_ms": 29.184099985286593,
+          "p99_interval_ms": 33.529950003139675
+        },
+        "preparation_pacing": {
+          "clock": "display_frame starts",
+          "count": 1150,
+          "fps": 76.74598312857883,
+          "median_interval_ms": 8.932949975132942,
+          "p95_interval_ms": 34.732615028042346,
+          "p99_interval_ms": 36.00693895481527
+        },
+        "audio_realtime_ratio": 0.8371941358476868,
+        "content_swap_pacing": {
+          "clock": "first swap after each display_frame",
+          "count": 1691,
+          "fps": 84.90536120023854,
+          "median_interval_ms": 7.3738000355660915,
+          "p95_interval_ms": 34.582699998281896,
+          "p99_interval_ms": 39.00304003618657
+        },
+        "deferred_frames": 2040
+      }
+    },
+    "error": "",
+    "source": "Scale",
+    "window_size": [
+      1400,
+      900
+    ],
+    "viewport_size": [
+      324.0,
+      324.0
+    ],
+    "device_pixel_ratio": 1.25,
+    "audio_block_frames": 512,
+    "reported_audio_latency_seconds": 0.1,
+    "render_loop": "basic",
+    "screen_refresh_hz": 143.998,
+    "note": "presentation counts frame swaps of the active view; preparation_starts counts display_frame starts; geometry timing excludes GPU completion.",
+    "description": "Composer, 2000 notes in one cube clip, playhead 10 s, while a background thread tracks and bakes 90 frames of 360x202 video with brush masks (paced 2 ms a frame; bake; bake on its thread)",
+    "backend": "Direct3D11 / NVIDIA GeForce RTX 4070",
+    "readouts": {
+      "stopped": "143 fps \u00b7 Direct3D11 / NVIDIA GeForce RTX 4070",
+      "playing": "87 fps \u00b7 Direct3D11 / NVIDIA GeForce RTX 4070"
+    },
+    "device_sample_rate": 96000,
+    "device_block_frames": 960,
+    "output_mode": "default device",
+    "simulated": false,
+    "pacing_for_audio": true,
+    "rate_notice": "",
+    "display_rate": "Match monitor",
+    "phosphor": "P31 green",
+    "glow_size": 12.0,
+    "crt_glow": true,
+    "workspace": "Composer",
+    "tracer_bakes": 33
+  }
+}

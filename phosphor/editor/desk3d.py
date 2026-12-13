@@ -15,11 +15,15 @@ camera zoom presets (Desk, Scope, Controls).
 """
 from datetime import datetime
 from pathlib import Path
+import json
 import math
+import os
 import sys
+import time
+from typing import NamedTuple
 
 import numpy as np
-from PySide6.QtCore import Property, QObject, QTimer, QUrl, Signal, Slot
+from PySide6.QtCore import Property, Q_RETURN_ARG, QFile, QMetaObject, QObject, Qt, QTimer, QUrl, Signal, Slot
 from PySide6.QtGui import QColor, QVector3D
 from PySide6.QtQml import QQmlComponent, QQmlEngine
 from PySide6.QtQuick import QQuickWindow
@@ -28,7 +32,9 @@ from PySide6.QtWidgets import QStackedLayout, QWidget
 from phosphor.raytrace import WGPU_AVAILABLE
 
 from phosphor.display.glow_trail import VISUAL_RANGES
-from phosphor.display.phosphor import DEFAULT_GRAPHICS_QUALITY, PHOSPHOR_PALETTE
+from phosphor.display.phosphor import (
+    DEFAULT_GRAPHICS_QUALITY, PHOSPHOR_PALETTE, QUALITY_HIGH, QUALITY_LOW, QUALITY_MEDIUM, QUALITY_ULTRA,
+)
 from phosphor.display.qt_phosphor import PhosphorLayer
 from phosphor.display.qt_scope import GpuScope
 from phosphor.display.time_sweep import DEFAULT_WINDOW_MS, WINDOW_RANGE_MS
@@ -54,6 +60,141 @@ from phosphor.engine.solids import PLATONIC_SOLIDS, EXTRA_SOLIDS, POLYGONS, CURV
 LIGHTING_MODES = ('Bright Fluorescent', 'Dark Ambient', 'Completely Dark')
 CAMERA_PRESETS = ('Desk', 'Scope', 'Controls')
 CYCLE_OBJECTS = (*list(PLATONIC_SOLIDS), *list(EXTRA_SOLIDS)[:4], *list(POLYGONS)[:3], *list(CURVES)[:3])
+
+# Debug-only bench feature switches (BS1): PHOSPHOR_BENCH_OFF=name,name turns each one off.
+BENCH_SWITCHES = (
+    ('msaa', 'MSAA off (no anti-aliasing)'),
+    ('msaa_fxaa', 'MSAA replaced by FXAA'),
+    ('specular_aa', 'specular anti-aliasing off'),
+    ('ssao', 'screen-space ambient occlusion off'),
+    ('ssr', 'screen-space reflections (bench_ssr) off'),
+    ('glow', 'glow and bloom off'),
+    ('dof', 'depth of field off (it only runs in the Scope and Controls cameras)'),
+    ('shadows', 'shadow casting off for both shadow lights'),
+    ('pcf', 'Hard shadows instead of PCF16'),
+    ('shadow_map', 'Medium (512) shadow maps instead of High/VeryHigh'),
+    ('bounce', 'CRT bounce lighting frozen: no per-frame update_crt_light work, fallback bezel lights hidden'),
+    ('probe', 'reflection probe off'),
+    ('physics', 'physics timer never started (cables, bobblehead, CRT power animation)'),
+    ('retina', 'render at 1x instead of the device pixel ratio'),
+    ('csm', 'overhead light: one shadow map (csmNumSplits 0) instead of the cascades of the tier'),
+    ('minor_shadows', 'small props (screws, knobs, keycaps, BNC jacks, pencil parts, hinge hubs) stop casting shadows'),
+)
+BENCH_SWITCH_NAMES = tuple(name for name, _ in BENCH_SWITCHES)
+
+
+# Qt's own depth-of-field shaders (QtQuick3D.Helpers), which the bench's ssrDofEffect runs right
+# after its SSR pass so that the environment's separate DoF effect never follows a user effect:
+# that order crashes Direct3D 11 once glow is on (desk3d.qml, ssrDofEffect).
+QT_DOF_SHADERS = tuple(f':/qtquick3d_helpers/shaders/{name}' for name in (
+    'downsample.vert', 'downsample.frag', 'depthoffieldblur.vert', 'depthoffieldblur.frag'))
+
+
+def qt_dof_shaders_available() -> bool:
+    """True when this Qt build has the DoF shaders ssrDofEffect loads (after QtQuick3D.Helpers loads)."""
+    return all(QFile.exists(path) for path in QT_DOF_SHADERS)
+
+
+def bench_profile_enabled(environ=None) -> bool:
+    """Return True when PHOSPHOR_BENCH_PROFILE asks for per-second profiling."""
+    if environ is None:
+        environ = os.environ
+    return str(environ.get('PHOSPHOR_BENCH_PROFILE', '')).strip().lower() in ('1', 'true', 'yes', 'on')
+
+
+def bench_switches_off(environ=None) -> frozenset:
+    """Parse PHOSPHOR_BENCH_OFF into the set of known feature switches to turn off."""
+    if environ is None:
+        environ = os.environ
+    names = set()
+    unknown = []
+    for item in str(environ.get('PHOSPHOR_BENCH_OFF', '')).split(','):
+        name = item.strip().lower()
+        if not name:
+            continue
+        if name in BENCH_SWITCH_NAMES:
+            names.add(name)
+        elif name not in unknown:
+            unknown.append(name)
+    if unknown:
+        print(
+            '3D bench: unknown PHOSPHOR_BENCH_OFF switch(es): '
+            + ', '.join(sorted(unknown))
+            + ' (known: ' + ', '.join(BENCH_SWITCH_NAMES) + ')',
+            file=sys.stderr,
+        )
+    return frozenset(names)
+
+
+BENCH_PLATFORM = sys.platform
+CRT_LIGHT_NEUTRAL = (0.45, 0.0, 0.0, 0.25, 0.25, 0.25, 0.25)
+
+
+def bench_scale_override(environ=None) -> float | None:
+    """Parse PHOSPHOR_BENCH_SCALE into a render-scale override in [0.5, 4.0]."""
+    if environ is None:
+        environ = os.environ
+    text = str(environ.get('PHOSPHOR_BENCH_SCALE', '')).strip()
+    if not text:
+        return None
+    try:
+        value = float(text)
+    except ValueError:
+        value = None
+    if value is None or not 0.5 <= value <= 4.0:
+        print(
+            '3D bench: PHOSPHOR_BENCH_SCALE must be a number in [0.5, 4.0], got '
+            + repr(text),
+            file=sys.stderr,
+        )
+        return None
+    return value
+
+
+class BenchQuality(NamedTuple):
+    """Resolved 3D bench render policy for one graphics quality tier (BS2)."""
+    scale_cap: float        # 0.0 = the screen's device pixel ratio, otherwise min(DPR, cap)
+    ssao: bool
+    ao_sample_rate: int
+    ssr: bool
+    dof: bool
+    glow: bool
+    bounce_interval: float  # seconds between CRT bounce light updates; 0.0 = every frame
+    csm_splits: int         # overhead light: Qt Quick 3D csmNumSplits (3 = four cascades, 0 = one map)
+    minor_shadows: str      # small props (screws, knobs, keycaps, BNC jacks, pencil parts) cast shadows:
+                            # 'all', 'lamp' (not while the overhead light is on) or 'none'
+    shadows: bool           # the overhead and lamp lights cast shadows at all
+
+
+FULL_BENCH_QUALITY = BenchQuality(0.0, True, 3, True, True, True, 0.0, 3, 'all', True)
+# Bright Fluorescent redraws the shadow casters per cascade: 1268 draw calls at Ultra, the
+# slowest case on both machines (BS1), so High uses two cascades and drops small-prop casters
+# under the overhead light, on Windows too (BS2 measured both faster there).
+HIGH_BENCH_QUALITY = FULL_BENCH_QUALITY._replace(csm_splits=1, minor_shadows='lamp')
+# The Mac is fill-bound at DPR 2 (BS1): High renders at 1.5x without the full-screen passes.
+MAC_HIGH_BENCH_QUALITY = BenchQuality(1.5, False, 2, False, False, False, 0.1, 1, 'lamp', True)
+MEDIUM_BENCH_QUALITY = BenchQuality(1.0, False, 2, False, False, False, 0.1, 0, 'none', True)
+LOW_BENCH_QUALITY = BenchQuality(1.0, False, 2, False, False, False, 0.1, 0, 'none', False)
+
+
+def bench_quality(quality, platform=None) -> BenchQuality:
+    """The bench's render policy for a graphics quality tier (BS2; speed comes before looks).
+
+    Ultra keeps everything (FULL_BENCH_QUALITY). High keeps every effect on Windows and lightens
+    only the overhead light's shadows. High on the Mac also caps the render scale at 1.5x, drops
+    SSAO, SSR, depth of field and glow, and updates the CRT bounce light at 10 Hz. Medium and Low
+    render at 1x with the same cuts, one overhead shadow map and no small-prop shadows; Low casts
+    no shadows."""
+    if platform is None:
+        platform = BENCH_PLATFORM
+    if quality not in (QUALITY_LOW, QUALITY_MEDIUM, QUALITY_HIGH, QUALITY_ULTRA):
+        quality = DEFAULT_GRAPHICS_QUALITY
+    if quality == QUALITY_ULTRA:
+        return FULL_BENCH_QUALITY
+    if quality == QUALITY_HIGH:
+        return MAC_HIGH_BENCH_QUALITY if platform == 'darwin' else HIGH_BENCH_QUALITY
+    return MEDIUM_BENCH_QUALITY if quality == QUALITY_MEDIUM else LOW_BENCH_QUALITY
+
 
 # World-space coordinates for CH1 X / CH2 Y BNC sockets (matching scopeRig at (0, 8, 0) tilted -7° on X)
 CH1_SOCKET_WORLD = (46.0, -73.6, 24.7)
@@ -185,6 +326,162 @@ class _CrtHostAdapter:
             self.closed_phosphor, self.phosphor = self.phosphor, None
 
 
+class BenchProfiler(QObject):
+    """PHOSPHOR_BENCH_PROFILE=1: one JSON line per second about the bench's frames (BS1)."""
+
+    def __init__(self, host, out=None, parent=None):
+        super().__init__(parent)
+        self._host = host
+        self._out = out
+        self._own_out = None
+        if self._out is None:
+            path = os.environ.get('PHOSPHOR_BENCH_PROFILE_FILE')
+            if path:
+                self._own_out = open(path, 'a', encoding='utf-8')
+                self._out = self._own_out
+            else:
+                self._out = sys.stderr
+        self._timer = QTimer(self)
+        self._timer.setInterval(1000)
+        self._timer.timeout.connect(self.write_line)
+        self._started_at = None
+        self._swaps = []
+        self._last_swap = None
+        # desk3d.qml turns on renderStats' extended data and exposes it as benchRenderStats().
+        self._stats = {}
+        host.controller.timings = {'physics': [], 'crt_light': []}
+        host.view.frameSwapped.connect(self._on_frame_swapped)
+
+    def _on_frame_swapped(self):
+        self._swaps.append(time.perf_counter())
+
+    def start(self):
+        """Start the 1000 ms sampling timer and reset the measurement window."""
+        if self._timer.isActive():
+            return
+        self._started_at = time.perf_counter()
+        self._swaps = []
+        self._last_swap = None
+        timings = getattr(self._host.controller, 'timings', None)
+        if timings is not None:
+            timings['physics'] = []
+            timings['crt_light'] = []
+        self._timer.start()
+
+    def stop(self):
+        """Stop the sampling timer."""
+        self._timer.stop()
+
+    def close(self):
+        """Stop sampling and close a log file opened by this profiler."""
+        self.stop()
+        if self._own_out is not None:
+            self._own_out.close()
+            self._own_out = None
+            self._out = None
+
+    def _read_stats(self):
+        try:
+            stats = QMetaObject.invokeMethod(self._host.root_item, 'benchRenderStats',
+                                             Qt.ConnectionType.DirectConnection, Q_RETURN_ARG('QVariant'))
+        except (RuntimeError, TypeError):
+            stats = None
+        if hasattr(stats, 'toVariant'):  # A JavaScript object arrives as a QJSValue.
+            stats = stats.toVariant()
+        self._stats = stats if isinstance(stats, dict) else {}
+
+    def _stat(self, name):
+        return self._stats.get(name)
+
+    def _float_stat(self, name):
+        value = self._stat(name)
+        if value is None:
+            return None
+        try:
+            return round(float(value), 3)
+        except (TypeError, ValueError):
+            return None
+
+    def _int_stat(self, name):
+        value = self._stat(name)
+        if value is None:
+            return None
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            return None
+
+    def _timing_summary(self, key):
+        timings = getattr(self._host.controller, 'timings', None)
+        values = [] if timings is None else timings.get(key, [])
+        if not values:
+            return {'count': 0, 'total': 0.0, 'max': 0.0}
+        summary = {
+            'count': len(values),
+            'total': round(float(sum(values)), 3),
+            'max': round(float(max(values)), 3),
+        }
+        values.clear()
+        return summary
+
+    def sample(self) -> dict:
+        self._read_stats()
+        controller = self._host.controller
+        view = self._host.view  # The QQuickWindow: logical size and device pixel ratio.
+        width, height = int(view.width()), int(view.height())
+        dpr = round(float(view.devicePixelRatio()), 3)
+        if self._last_swap is None:
+            stamps = list(self._swaps)
+        else:
+            stamps = [self._last_swap] + list(self._swaps)
+        intervals = [
+            round((later - earlier) * 1000.0, 3)
+            for earlier, later in zip(stamps, stamps[1:])
+        ]
+        swaps = len(self._swaps)
+        if self._swaps:
+            self._last_swap = self._swaps[-1]
+        self._swaps = []
+        render_scale = self._float_stat('renderScale')
+        if render_scale is None:
+            render_scale = 1.0 if 'retina' in controller._bench_off else dpr
+        window = controller._window
+        return {
+            't': 0.0 if self._started_at is None else round(time.perf_counter() - self._started_at, 3),
+            'fps': self._float_stat('fps'),
+            'frame_ms': self._float_stat('frameTime'),
+            'sync_ms': self._float_stat('syncTime'),
+            'prepare_ms': self._float_stat('renderPrepareTime'),
+            'render_ms': self._float_stat('renderTime'),
+            'max_frame_ms': self._float_stat('maxFrameTime'),
+            'draw_calls': self._int_stat('drawCallCount'),
+            'render_passes': self._int_stat('renderPassCount'),
+            'swaps': swaps,
+            'intervals_ms': intervals,
+            'physics_ms': self._timing_summary('physics'),
+            'crt_light_ms': self._timing_summary('crt_light'),
+            'window': [width, height],
+            'dpr': dpr,
+            'render_scale': render_scale,
+            'texture_tier': controller.textureTier,
+            'quality': controller._window.preferences.get('graphics_quality', DEFAULT_GRAPHICS_QUALITY),
+            'camera': CAMERA_PRESETS[controller.cameraPreset],
+            'lighting': LIGHTING_MODES[controller.lightingMode],
+            'raytracing': controller.raytracingEnabled,
+            'path_trace': controller.pathTraceActive,
+            'playing': controller.playing,
+            'underruns': int(getattr(window.audio, 'underruns', 0)),
+            'off': sorted(controller._bench_off),
+        }
+
+    def write_line(self):
+        """Write one JSON sample line and flush it."""
+        if self._out is None:
+            return
+        self._out.write(json.dumps(self.sample()) + '\n')
+        self._out.flush()
+
+
 class Desk3DController(QObject):
     """Bidirectional controller binding QML 3D hardware controls & lab props to Phosphor's Window."""
     stateChanged = Signal()
@@ -196,6 +493,12 @@ class Desk3DController(QObject):
     def __init__(self, window, parent=None):
         super().__init__(parent)
         self._window = window
+        self._bench_off = bench_switches_off()
+        self._bench_scale = bench_scale_override()
+        self._bench_profile = bench_profile_enabled()
+        self._ssr_dof_merged = False  # Checked when QML reads ssrDofMerged; only True is cached.
+        self._ssr_dof_warned = False
+        self.timings = None
         # Independent physical lab lights: start in atmospheric Dark Ambient (overhead off, warm desk lamp on)
         self._fluorescent_on = False
         self._desk_lamp_on = True
@@ -242,18 +545,47 @@ class Desk3DController(QObject):
         self._grab_origin = [None, None]
 
         # Live signal-driven CRT phosphor bounce lighting state (smoothed per frame)
-        self._crt_energy = 0.45
-        self._crt_cx = 0.0
-        self._crt_cy = 0.0
-        self._crt_left = 0.25
-        self._crt_right = 0.25
-        self._crt_top = 0.25
-        self._crt_bottom = 0.25
+        (self._crt_energy, self._crt_cx, self._crt_cy, self._crt_left,
+         self._crt_right, self._crt_top, self._crt_bottom) = CRT_LIGHT_NEUTRAL
+        self._bounce_elapsed = 0.0
 
         # 60 Hz real-time physics & CRT power animation timer
         self._physics_timer = QTimer(self)
         self._physics_timer.setInterval(16)
         self._physics_timer.timeout.connect(self._on_physics_tick)
+
+    @Slot(str, result=bool)
+    def benchEnabled(self, name):
+        """Debug switch lookup for QML: False when PHOSPHOR_BENCH_OFF names this feature."""
+        return name not in self._bench_off
+
+    @Property(bool, constant=True)
+    def benchProfiling(self):
+        return self._bench_profile
+
+    @Property('QStringList', constant=True)
+    def benchOff(self):
+        return sorted(self._bench_off)
+
+    @Property(bool, constant=True)
+    def ssrDofMerged(self):
+        """True when SSR and depth of field run as one effect (ssrDofEffect in desk3d.qml).
+
+        QML reads it once QtQuick3D.Helpers has loaded, so its shader resources are registered. Only
+        a positive answer is cached: an earlier read (before the helpers load) is checked again
+        later. If a Qt build lacks them, the bench falls back to the environment's own DoF."""
+        if not self._ssr_dof_merged:
+            self._ssr_dof_merged = qt_dof_shaders_available()
+            if not self._ssr_dof_merged and not self._ssr_dof_warned:
+                self._ssr_dof_warned = True
+                print("3D Lab Bench: Qt depth-of-field shaders not found; using the environment's own DoF",
+                      file=sys.stderr)
+        return self._ssr_dof_merged
+
+    def quality_settings(self) -> BenchQuality:
+        """Return the render policy for the window's current graphics quality."""
+        quality = self._window.preferences.get('graphics_quality', DEFAULT_GRAPHICS_QUALITY)
+        return bench_quality(quality)
 
     def bind_crt_backing(self, item):
         self._crt_bg_item = item
@@ -266,7 +598,7 @@ class Desk3DController(QObject):
         self._sync_graticule_overlay()
 
     def set_physics_active(self, active):
-        if active and not self._physics_timer.isActive():
+        if active and 'physics' not in self._bench_off and not self._physics_timer.isActive():
             self._physics_timer.start()
         elif not active and self._physics_timer.isActive():
             self._physics_timer.stop()
@@ -303,7 +635,12 @@ class Desk3DController(QObject):
         self.stateChanged.emit()
 
     def _on_physics_tick(self):
-        self.step_physics(1.0 / 60.0)
+        if self.timings is not None:
+            started = time.perf_counter()
+            self.step_physics(1.0 / 60.0)
+            self.timings['physics'].append((time.perf_counter() - started) * 1000.0)
+        else:
+            self.step_physics(1.0 / 60.0)
 
     def step_physics(self, dt=1.0 / 60.0):
         """Advance Verlet coax cables, bobblehead spring, and CRT warm-up/collapse animation."""
@@ -379,6 +716,25 @@ class Desk3DController(QObject):
         """Update real-time CRT bezel bounce lighting from the live rendered signal/traces."""
         if self._path_trace_active and self._path_trace_viewport is not None:
             self._path_trace_viewport.push_signal(signal, traces=traces, elapsed=elapsed)
+        if 'bounce' in self._bench_off:
+            return
+        # Below Ultra on the Mac and at Medium/Low the light follows the signal at 10 Hz: each
+        # update re-evaluates the light bindings, which cost the Mac a frame deadline (BS1).
+        interval = self.quality_settings().bounce_interval
+        if interval > 0.0:
+            self._bounce_elapsed += max(0.0, float(elapsed))
+            if self._bounce_elapsed < interval:
+                return
+            elapsed, self._bounce_elapsed = self._bounce_elapsed, 0.0
+        if self.timings is not None:
+            started = time.perf_counter()
+            self._update_crt_light(signal, traces=traces, elapsed=elapsed)
+            self.timings['crt_light'].append((time.perf_counter() - started) * 1000.0)
+        else:
+            self._update_crt_light(signal, traces=traces, elapsed=elapsed)
+
+    def _update_crt_light(self, signal, traces=None, elapsed=1.0 / 60.0):
+        """Update real-time CRT bezel bounce lighting from the live rendered signal/traces."""
         power_scale = self._crt_power_level
         energy, cx, cy, lb, rb, tb, bb = compute_crt_light_metrics(
             signal, traces=traces, beam_scale=self.crtGlow * power_scale, crt_size=Desk3DHost.CRT_SIZE
@@ -584,6 +940,63 @@ class Desk3DController(QObject):
         val = float(self._window.preferences.get('beam_intensity', 1.0))
         norm = max(0.0, min(1.0, (math.log1p(val) - math.log1p(lo)) / max(1e-6, math.log1p(hi) - math.log1p(lo))))
         return 0.35 + norm * 1.05
+
+    @Property(float, notify=stateChanged)
+    def renderScaleCap(self):
+        """Render-scale cap for the current quality tier (0 = native DPR)."""
+        if 'retina' in self._bench_off:
+            return 1.0
+        if self._bench_scale is not None:
+            return self._bench_scale
+        return self.quality_settings().scale_cap
+
+    @Property(bool, notify=stateChanged)
+    def aoOn(self):
+        """True when SSAO is enabled for the tier and runtime switches."""
+        return self.quality_settings().ssao and self._raytracing_enabled and 'ssao' not in self._bench_off
+
+    @Property(int, notify=stateChanged)
+    def aoSampleRate(self):
+        """AO sample rate for the current quality tier."""
+        return self.quality_settings().ao_sample_rate
+
+    @Property(bool, notify=stateChanged)
+    def ssrOn(self):
+        """True when screen-space reflections are enabled."""
+        return self.quality_settings().ssr and 'ssr' not in self._bench_off
+
+    @Property(bool, notify=stateChanged)
+    def glowOn(self):
+        """True when glow and bloom are enabled."""
+        return self.quality_settings().glow and 'glow' not in self._bench_off
+
+    @Property(bool, notify=stateChanged)
+    def dofOn(self):
+        """True when depth of field is enabled."""
+        return self.quality_settings().dof and 'dof' not in self._bench_off
+
+    @Property(bool, notify=stateChanged)
+    def liveBounce(self):
+        """False when the 'bounce' debug switch freezes the CRT bounce lighting."""
+        return 'bounce' not in self._bench_off
+
+    @Property(int, notify=stateChanged)
+    def overheadSplits(self):
+        """Cascaded shadow splits used by the overhead light."""
+        return 0 if 'csm' in self._bench_off else self.quality_settings().csm_splits
+
+    @Property(bool, notify=stateChanged)
+    def shadowsOn(self):
+        """True when the overhead and lamp lights cast shadows (off at Low or with 'shadows')."""
+        return self.quality_settings().shadows and 'shadows' not in self._bench_off
+
+    @Property(bool, notify=stateChanged)
+    def minorShadows(self):
+        """True when small props cast shadows (the tier's rule, the lighting and the debug switch)."""
+        if 'minor_shadows' in self._bench_off:
+            return False
+        rule = self.quality_settings().minor_shadows
+        return rule == 'all' or (rule == 'lamp' and not self._fluorescent_on)
 
     @Property(float, notify=crtLightChanged)
     def crtEnergy(self):
@@ -1102,6 +1515,7 @@ class Desk3DHost(QWidget):
         self.view.widthChanged.connect(self._sync_size)
         self.view.heightChanged.connect(self._sync_size)
         self._sync_size()
+        self.profiler = BenchProfiler(self, parent=self) if self.controller.benchProfiling else None
 
         self.qt3d_container = QWidget.createWindowContainer(self.view, self)
         self.pt_viewport = None
@@ -1140,12 +1554,16 @@ class Desk3DHost(QWidget):
             self.pt_viewport.set_active(True)
         else:
             self.controller.set_physics_active(True)
+        if self.profiler is not None:
+            self.profiler.start()
 
     def hideEvent(self, event):
         super().hideEvent(event)
         self.controller.set_physics_active(False)
         if self.pt_viewport is not None:
             self.pt_viewport.set_active(False)
+        if self.profiler is not None:
+            self.profiler.stop()
 
     def sync_quality(self):
         """Sync 1K/2K texture tier, spline cable detail, graticule visibility, and live sample-rate faceplate label."""
@@ -1163,6 +1581,10 @@ class Desk3DHost(QWidget):
         self.root_item.setHeight(self.view.height())
 
     def release_phosphor(self):
+        if self.profiler is not None:
+            self.profiler.stop()
+            self.profiler.close()
+            self.profiler = None
         self.controller.set_physics_active(False)
         if getattr(self, 'root_item', None) is not None:
             self.root_item.setParentItem(None)

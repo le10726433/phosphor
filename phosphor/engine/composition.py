@@ -21,6 +21,7 @@ import numpy as np
 
 from phosphor.engine.signal_engine import Settings, render, shape_parts, select_signal, validate, validate_once
 from phosphor.engine.identity_cache import Identity
+from phosphor.engine.frequency_drive import FrequencySource, prefill
 from phosphor.audio.midi_synth import STEAL_FADE_SECONDS
 from phosphor.engine.automation import gain_at, lane_points, validate_lanes, live_lanes, CLIP_LANE_FIELDS
 from phosphor.engine.tempo_map import TempoMap, BeatClock, Meter
@@ -89,6 +90,7 @@ class Project:
     velocity: bool = False
     audio_clips: tuple = ()
     audio_tracks: tuple = ()
+    beam: tuple = ()
 
     def __post_init__(self):
         if self.audio_clips and self.audio_tracks == ():
@@ -146,7 +148,9 @@ def _finite(value, label):
     return float(value)
 
 
-def validate_project(project):
+def validate_project(project, pause=None):
+    from phosphor.engine.beam_lanes import validate_beam
+    validate_beam(project.beam, 'Project beam')
     if not isinstance(project.audio_tracks, tuple) or len(project.audio_tracks) > MAX_AUDIO_TRACKS:
         raise ValueError(f'Use at most {MAX_AUDIO_TRACKS} audio tracks.')
     for track in project.audio_tracks: validate_audio_track(track)
@@ -177,7 +181,8 @@ def validate_project(project):
     if not BPM_RANGE[0] <= bpm <= BPM_RANGE[1]: raise ValueError(f'Tempo must be {BPM_RANGE[0]:g}–{BPM_RANGE[1]:g} BPM.')
     if not isinstance(project.notes, tuple) or len(project.notes) > MAX_NOTES: raise ValueError(f'Use at most {MAX_NOTES} notes.')
     if not isinstance(project.clips, tuple) or len(project.clips) > MAX_CLIPS: raise ValueError(f'Use at most {MAX_CLIPS} clips.')
-    for note in project.notes:
+    note_slice = 500
+    for index, note in enumerate(project.notes, 1):
         if not isinstance(note, Note): raise ValueError('Invalid note.')
         start, length = _finite(note.start, 'Note start'), _finite(note.length, 'Note length')
         if not 0 <= start <= MAX_BEATS or not 0 < length <= MAX_BEATS: raise ValueError('Notes need a start ≥ 0 and a positive length.')
@@ -185,6 +190,7 @@ def validate_project(project):
             raise ValueError(f'Note pitches must be MIDI notes {PITCH_RANGE[0]}–{PITCH_RANGE[1]}.')
         if not 0 <= _finite(note.velocity, 'Note velocity') <= 1: raise ValueError('Note velocity must be 0–1.')
         if not 0 <= _finite(note.glide, 'Note glide') <= length: raise ValueError('Note glide must be between zero and its length.')
+        if pause is not None and index % note_slice == 0: pause()
     previous = 0.
     for clip in project.clips:
         if not isinstance(clip, Clip) or not isinstance(clip.settings, Settings): raise ValueError('Invalid clip.')
@@ -201,6 +207,7 @@ def validate_project(project):
         if type(clip.muted) is not bool: raise ValueError('Clip mute must be on or off.')
         validate(clip.settings)
         validate_lanes(clip.lanes, CLIP_LANE_FIELDS, 'Clip lanes')
+        if pause is not None: pause()
     if type(project.loop) is not bool: raise ValueError('Loop must be on or off.')
     if not 0 <= _finite(project.loop_start, 'Loop start') < _finite(project.loop_end, 'Loop end') <= MAX_BEATS:
         raise ValueError('The loop needs a start before its end.')
@@ -430,6 +437,13 @@ class NoteSource:
             envelope = envelope * self.velocities[gain_index]
         mono = MUSIC_LEVEL * envelope * np.sin(2 * np.pi * phase)
         return np.column_stack((mono, mono)), phase, envelope
+
+
+class _TrueTimeSource:
+    """Keep source time independent of the held pose before scene second zero."""
+    def __init__(self, source, times): self.source, self.times = source, times
+    def at(self, times): return self.source.at(self.times)
+    def frequency_at(self, times): return self.source.frequency_at(self.times)
 
 
 class _HeldPoseSource(NoteSource):
@@ -666,14 +680,67 @@ def clip_settings(clip, machine, bpm):
 @lru_cache(maxsize=32, typed=True)
 def _baked_settings(key, bpm, tempo_key, sample_rate, route_mode, corner_dwell_us, shape_redraw_count, switch_sweep_ms):
     clip = key.value
-    changes = tempo_key.value
-    clock = (60. / bpm, (clip.time_offset if clip.local_time else clip.start) * 60. / bpm)
-    tempo = bpm
-    if changes:
-        origin = clip.start - clip.time_offset if clip.local_time else 0.
-        tempo = BeatClock(TempoMap(bpm, changes), origin)
-        clock = replace(tempo, beat_offset=clip.start - origin)
+    clock, tempo = _clip_lane_clock(clip.start, clip.time_offset, clip.local_time, bpm, tempo_key)
+    shapes, stack = _baked_geometry(Identity(clip.settings.shapes), Identity(clip.settings.scene_stack), clock)
+    return replace(clip.settings, shapes=shapes, scene_stack=stack,
+                   frequency=_baked_frequency(Identity(clip.settings.frequency), clock),
+                   frequency_anchor=effective_anchor(clip, Project(bpm=bpm, tempo_changes=tempo_key.value)),
+                   colour=bake_colour(clip.settings.colour, clock),
+                   sample_rate=sample_rate, route_mode=route_mode, corner_dwell_us=corner_dwell_us,
+                   shape_redraw_count=shape_redraw_count, switch_sweep_ms=switch_sweep_ms,
+                   motion_time_offset=0., tempo=tempo)
 
+
+# Must stay at least FREQUENCY_CACHE_KEYS to preserve prefix-sum cache identities.
+@lru_cache(maxsize=256)
+def _baked_frequency(key, clock):
+    param = key.value
+    return replace(param, clock=clock) if param.points else param
+
+
+def clip_lane_clock(clip, project):
+    """Lane clock and expression tempo shared by audio baking and display colour."""
+    return _clip_lane_clock(clip.start, clip.time_offset, clip.local_time,
+                            project.bpm, Identity(project.tempo_changes))
+
+
+def effective_anchor(clip, project):
+    """A saved phase anchor applies only if the clip starts at or beyond it."""
+    anchor = clip.settings.frequency_anchor
+    if anchor is None: return None
+    start = float(project.seconds(clip.start))
+    if clip.local_time:
+        start -= float(project.seconds(clip.start - clip.time_offset))
+    return anchor if start * clip.settings.drawing_hz >= anchor[0] - 1e-6 else None
+
+
+def frequency_settings(clip, project):
+    """Bake only the frequency source, sharing playback's Param and tempo identities."""
+    clock, tempo = clip_lane_clock(clip, project)
+    return replace(clip.settings, frequency=_baked_frequency(Identity(clip.settings.frequency), clock),
+                   tempo=tempo, frequency_anchor=effective_anchor(clip, project))
+
+
+@lru_cache(maxsize=128, typed=True)
+def _clip_lane_clock(start, time_offset, local_time, bpm, tempo_key):
+    clock = (60. / bpm, (time_offset if local_time else start) * 60. / bpm)
+    tempo = bpm
+    if tempo_key.value:
+        origin = start - time_offset if local_time else 0.
+        tempo = BeatClock(TempoMap(bpm, tempo_key.value), origin)
+        clock = replace(tempo, beat_offset=start - origin)
+    return clock, tempo
+
+
+def bake_colour(rows, clock):
+    """Bake only colour Params; display resolution never bakes signal geometry."""
+    return tuple(replace(row, params=tuple(replace(p, clock=clock) if p.points else p for p in row.params))
+                 if any(p.points for p in row.params) else row for row in rows)
+
+
+@lru_cache(maxsize=32)
+def _baked_geometry(shapes_key, stack_key, clock):
+    """Keep automated geometry identities through colour and machine preference edits."""
     def bake(param):
         return replace(param, clock=clock) if param.points else param
 
@@ -683,7 +750,7 @@ def _baked_settings(key, bpm, tempo_key, sample_rate, route_mode, corner_dwell_u
         automated = (lanes or shape.path_start.points or shape.path_trace.points or matrix_auto or
                      any(p.points for step in shape.transforms for p in (*step.params, step.on)) or
                      any(plot is not None and any(v.points for v in plot.variables)
-                         for plot in (shape.plot, shape.recurrence)) or
+                         for plot in (shape.plot, shape.recurrence, shape.script)) or
                      any(v.points for v in shape.transform_variables))
         if not automated: return shape
         transforms = tuple(replace(step, params=tuple(bake(p) for p in step.params), on=bake(step.on))
@@ -695,18 +762,20 @@ def _baked_settings(key, bpm, tempo_key, sample_rate, route_mode, corner_dwell_u
         if recurrence is not None and any(v.points for v in recurrence.variables):
             recurrence = replace(recurrence, variables=tuple(bake(v) for v in recurrence.variables))
         matrix = shape.matrix
+        script = shape.script
+        if script is not None and any(v.points for v in script.variables):
+            script = replace(script, variables=tuple(bake(v) for v in script.variables))
         if matrix_auto:
             matrix = replace(matrix, text_speed=bake(matrix.text_speed), fall_speed=bake(matrix.fall_speed))
         variables = (tuple(bake(v) for v in shape.transform_variables)  # Object variables (T5).
                      if any(v.points for v in shape.transform_variables) else shape.transform_variables)
         return replace(shape, transforms=transforms, path_start=bake(shape.path_start),
-                       path_trace=bake(shape.path_trace), plot=plot, recurrence=recurrence, matrix=matrix,
+                       path_trace=bake(shape.path_trace), plot=plot, recurrence=recurrence, script=script, matrix=matrix,
                        transform_variables=variables, lane_clock=clock if lanes else shape.lane_clock)
 
-    return replace(clip.settings, shapes=tuple(bake_shape(s) for s in clip.settings.shapes),
-                   sample_rate=sample_rate, route_mode=route_mode, corner_dwell_us=corner_dwell_us,
-                   shape_redraw_count=shape_redraw_count, switch_sweep_ms=switch_sweep_ms,
-                   motion_time_offset=0., tempo=tempo)
+    return (tuple(bake_shape(s) for s in shapes_key.value),
+            tuple(replace(step, params=tuple(bake(p) for p in step.params))
+                  if any(p.points for p in step.params) else step for step in stack_key.value))
 
 
 @lru_cache(maxsize=32)
@@ -726,6 +795,20 @@ def muted_edges(project, index, offset):
     return tuple(edges)
 
 
+def song_clips(times, project, machine):
+    """Sounding clips and their exact local pose clocks."""
+    owner = clip_at(project, project.beats(times))
+    for index in np.unique(owner[owner >= 0]):
+        clip = project.clips[int(index)]; mask = owner == index
+        offset = float(project.seconds(clip.start - clip.time_offset)) if clip.local_time else 0.
+        settings = clip_settings(clip, machine, project)
+        if settings.switch_sweep_ms > 0 and any(c.muted for c in project.clips):
+            fades = muted_edges(project, int(index), offset)
+            if fades: settings = _faded_settings(Identity(settings), fades)
+        local_times = times[mask] - offset
+        yield index, clip, mask, settings, offset, local_times, np.maximum(local_times, 0.)
+
+
 def render_song(times, project, machine, source_only=False, audio=True, wait_media=True, track_peaks=None,
                 chains=None, chain_state=None):
     """Stereo output at song seconds `times` (any order), as Sandbox would play each clip.
@@ -740,23 +823,19 @@ def render_song(times, project, machine, source_only=False, audio=True, wait_med
     times = np.asarray(times, dtype=float)
     if source_only: return (ChordSource(project) if project.chords else NoteSource(project)).at(times)[0]
     output = np.zeros((len(times), 2))
-    owner = clip_at(project, project.beats(times))
-    for index in np.unique(owner[owner >= 0]):
-        clip = project.clips[int(index)]; mask = owner == index
-        offset = float(project.seconds(clip.start - clip.time_offset)) if clip.local_time else 0.
-        settings = clip_settings(clip, machine, project)
-        if settings.switch_sweep_ms > 0 and any(c.muted for c in project.clips):
-            fades = muted_edges(project, int(index), offset)
-            if fades: settings = _faded_settings(Identity(settings), fades)
-        source = ChordSource(project, offset) if project.chords else NoteSource(project, offset)
-        local_times = times[mask] - offset
-        pose_times = np.maximum(local_times, 0.)
-        if not project.chords and np.any(local_times < 0.):
+    from phosphor.engine import occlusion
+    for index, clip, mask, settings, offset, local_times, pose_times in song_clips(times, project, machine):
+        frequency_drive = settings.drive == 'frequency'
+        source = FrequencySource(settings) if frequency_drive else (ChordSource(project, offset) if project.chords else NoteSource(project, offset))
+        if frequency_drive and np.any(local_times < 0.):
+            source = _TrueTimeSource(source, local_times)
+        elif not project.chords and np.any(local_times < 0.):
             # Before t = 0 (a start extended earlier than the scene began) the scene holds its
             # starting pose, while notes keep their true song time and phase.
             source = _HeldPoseSource(project, offset, local_times)
         def render_clip():
-            return render_chords(pose_times, settings, source, local_times) if project.chords else render(pose_times, settings, source)
+            with occlusion.scoped(('clip', index, clip.start)):
+                return render_chords(pose_times, settings, source, local_times) if project.chords and not frequency_drive else render(pose_times, settings, source)
         try: drawing, music, mixed = render_clip()
         except ValueError:
             if settings.shape_redraw_count == 1: raise
@@ -779,6 +858,46 @@ def render_song(times, project, machine, source_only=False, audio=True, wait_med
 
 
 NO_CYCLE = 'No note at the playhead'
+FREQUENCY_TOO_LOW = 'The frequency at the playhead is below 5 Hz'
+NO_WHOLE_CYCLE = 'No whole cycle of the frequency fits in this clip'
+
+
+def prefill_frequencies(project, machine, seconds):
+    for clip in project.clips:
+        start, end = float(project.seconds(clip.start)), float(project.seconds(clip.end))
+        if clip.muted or clip.settings.drive != 'frequency': continue
+        offset = float(project.seconds(clip.start - clip.time_offset)) if clip.local_time else 0.
+        prefill(frequency_settings(clip, project), min(max(seconds, start), end) - offset)
+
+
+def frequency_cycle(project, seconds):
+    from phosphor.engine.cycle_inspection import PITCH_RANGE as INSPECT_RANGE
+    index = int(clip_at(project, project.beats(np.array([seconds])))[0])
+    if index < 0 or project.clips[index].settings.drive != 'frequency': return None, NO_CYCLE
+    clip = project.clips[index]
+    offset = float(project.seconds(clip.start - clip.time_offset)) if clip.local_time else 0.
+    source = FrequencySource(frequency_settings(clip, project))
+    if source.frequency_at(np.array([seconds - offset]))[0] < INSPECT_RANGE[0]:
+        return None, FREQUENCY_TOO_LOW
+    window = 2 / INSPECT_RANGE[0]
+    low = max(float(project.seconds(clip.start)), seconds - window)
+    high = min(float(project.seconds(clip.end)), seconds + window)
+    def phase(t): return float(source.at(np.array([t - offset]))[1][0])
+    p0, p1 = phase(low), phase(high)
+    def time_of(k):
+        a, b = low, high
+        for _ in range(64):
+            mid = (a + b) / 2
+            if phase(mid) < k: a = mid
+            else: b = mid
+        return b
+    k = math.floor(phase(seconds))
+    if k < p0: k += 1
+    if k + 1 > p1: k -= 1
+    if k < p0 or k + 1 > p1: return None, NO_WHOLE_CYCLE
+    start, end = time_of(k), time_of(k + 1)
+    if end <= start or end - start > (1 / INSPECT_RANGE[0]) * (1 + 1e-9): return None, NO_WHOLE_CYCLE
+    return (start, end), ''
 
 
 def song_cycle(project, seconds, machine):
@@ -788,7 +907,10 @@ def song_cycle(project, seconds, machine):
     span is cycle_span's.
     """
     span = cycle_span(project, seconds)
-    if span is None: return None, None, NO_CYCLE
+    if span is None:
+        index = int(clip_at(project, project.beats(np.array([seconds])))[0])
+        reason = frequency_cycle(project, seconds)[1] if index >= 0 and project.clips[index].settings.drive == 'frequency' else NO_CYCLE
+        return None, None, reason
     start, end = span
     count = max(8, round((end - start) * machine.sample_rate))
     samples = render_song(start + np.arange(count) / machine.sample_rate, project, machine, audio=False)
@@ -804,6 +926,9 @@ def cycle_span(project, seconds):
     During glide the cycle ends where the phase completes, not after 1/f.
     """
     times = np.array([float(seconds)])
+    index = int(clip_at(project, project.beats(times))[0])
+    if index >= 0 and project.clips[index].settings.drive == 'frequency':
+        return frequency_cycle(project, seconds)[0]
     if project.chords: return _chord_cycle_span(project, seconds)
     source = NoteSource(project)
     return _voice_cycle_span(project, seconds, source)
@@ -920,6 +1045,26 @@ def split_clip(project, index, beat):
     elapsed = beat - clip.start
     right = replace(shift_clip_lanes(clip, -elapsed), start=beat, length=clip.end - beat,
                     time_offset=clip.time_offset + elapsed if clip.local_time else clip.time_offset)
+    if clip.settings.frequency.points:
+        from phosphor.engine.frequency_drive import anchor_phase
+        offset = float(project.seconds(clip.start - clip.time_offset)) if clip.local_time else 0.
+        seconds = float(project.seconds(beat)) - offset
+        k = math.floor(seconds * clip.settings.drawing_hz)
+        anchor = None
+        source = FrequencySource(frequency_settings(clip, project))
+        # A cut a hair before scene time 0 still reads the unsplit clip's in-effect anchor (k clamps to its frame).
+        if seconds >= 0 or source.anchor is not None:
+            k = max(k, source.start_frame)
+            phase, frequency = source.frame_state(k)
+            anchor = (k, anchor_phase(phase), frequency)
+        right = replace(right, settings=replace(right.settings, frequency_anchor=anchor))
+        if anchor is not None and effective_anchor(right, project) is None:
+            # Rounding of the right clip's recomputed scene clock at the tolerance edge: never store an anchor
+            # that is not in effect.
+            anchor = None
+            right = replace(right, settings=replace(right.settings, frequency_anchor=None))
+        if anchor is not None:
+            prefill(frequency_settings(right, project), seconds)
     clips = (*project.clips[:index], replace(clip, length=elapsed), right, *project.clips[index+1:])
     return validate_project(replace(project, clips=clips))
 

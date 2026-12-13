@@ -6,15 +6,19 @@ output at its own level, and drags or adds files into Composer. Scenes, Equation
 Models list what the app can open or insert. Folder listing, search, file headers and preview
 decoding run on one BrowseWorker thread; the GUI only polls its results.
 """
+import sys
+import json
 import os
 from pathlib import Path
 
-from PySide6.QtCore import QEvent, QMimeData, QSize, Qt, QTimer, QUrl, Signal
+from PySide6.QtCore import QByteArray, QEvent, QMimeData, QSize, Qt, QTimer, QUrl, Signal
 from PySide6.QtWidgets import (QAbstractItemView, QButtonGroup, QCheckBox, QComboBox, QHBoxLayout, QLabel, QLineEdit,
                                QListWidget, QListWidgetItem, QMenu, QPushButton, QSizePolicy, QSlider,
                                QStackedWidget, QStyle, QTabWidget, QToolButton, QVBoxLayout, QWidget)
 
 from phosphor.engine import audio_browse
+from phosphor.editor.item_keys import activate_current, is_activate_key
+from phosphor.editor.panel_widgets import WrappedCaption
 from phosphor.engine.audio_browse import (AUDIO_TYPES, MODEL_TYPES, SCENE_TYPES, BrowseWorker, audio_info,
                                           describe, list_folder, read_preview, search, standard_places)
 from phosphor.storage import browser_places, recent_files
@@ -27,20 +31,51 @@ AUTO_DELAY_MS = 180  # Auto preview waits until the selection settles (arrow key
 POLL_MS = 40
 DEFAULT_LEVEL = 70  # The preview level slider, 0–100 (a gain of 0.7).
 TABS = ('Files', 'Scenes', 'Equations', 'Transforms', 'Models', 'Objects')
+LIBRARY_MIME = 'application/x-phosphor-library'
+LIBRARY_KINDS = ('scenes', 'equations', 'transforms', 'models', 'objects')
 
 
 def file_urls(paths):
     mime = QMimeData(); mime.setUrls([QUrl.fromLocalFile(str(path)) for path in paths]); return mime
 
 
+def library_mime(kind, data, mime=None):
+    """A library drag: the kind and its data as JSON, plus a file URL for scenes and models."""
+    mime = mime or QMimeData()
+    mime.setData(LIBRARY_MIME, QByteArray(json.dumps({'kind': kind, 'data': data}).encode('utf-8')))
+    if kind in ('scenes', 'models') and isinstance(data, str):
+        mime.setUrls([QUrl.fromLocalFile(data)])
+    return mime
+
+
+def library_payload(mime):
+    """(kind, data) from a library drag, or None: validates the kind and its shape."""
+    try:
+        if mime is None or not mime.hasFormat(LIBRARY_MIME): return None
+        payload = json.loads(bytes(mime.data(LIBRARY_MIME)).decode('utf-8'))
+        if not isinstance(payload, dict): return None
+        kind, data = payload.get('kind'), payload.get('data')
+        if kind not in LIBRARY_KINDS: return None
+        if kind in ('scenes', 'models', 'objects'):
+            return (kind, data) if isinstance(data, str) else None
+        count = 3 if kind == 'equations' else 2
+        if not isinstance(data, (list, tuple)) or len(data) != count or not all(isinstance(x, str) for x in data):
+            return None
+        return kind, tuple(data)
+    except Exception:
+        return None
+
+
 class FileList(QListWidget):
-    """Folders and files; dragging selected files carries their URLs (Composer's audio drop)."""
+    """Folders and files; a library page drags its kind, the Files tab its file URLs."""
     space_pressed = Signal()
     back_pressed = Signal()
 
-    def __init__(self):
+    def __init__(self, kind=None):
         super().__init__()
-        self.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.kind = kind
+        self.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection if kind is not None
+                              else QAbstractItemView.SelectionMode.ExtendedSelection)
         self.setDragEnabled(True); self.setDragDropMode(QAbstractItemView.DragDropMode.DragOnly)
         self.setDefaultDropAction(Qt.DropAction.CopyAction)
         self.setUniformItemSizes(True); self.setTextElideMode(Qt.TextElideMode.ElideMiddle)
@@ -48,10 +83,15 @@ class FileList(QListWidget):
     def selected_files(self):
         return [Path(item.data(PATH)) for item in self.selectedItems() if item.data(KIND) == FILE]
 
-    def mimeTypes(self): return ['text/uri-list']
+    def mimeTypes(self): return [LIBRARY_MIME, 'text/uri-list'] if self.kind else ['text/uri-list']
 
     def mimeData(self, items):
-        return file_urls([item.data(PATH) for item in items if item.data(KIND) == FILE])
+        files = [item.data(PATH) for item in items if item.data(KIND) == FILE]
+        return library_mime(self.kind, files[0]) if self.kind and files else file_urls(files)
+
+    def startDrag(self, supported):
+        if not any(item.data(KIND) == FILE for item in self.selectedItems()): return
+        super().startDrag(supported)
 
     def supportedDropActions(self): return Qt.DropAction.CopyAction
 
@@ -62,6 +102,10 @@ class FileList(QListWidget):
         return super().event(event)
 
     def keyPressEvent(self, event):
+        if is_activate_key(event) and activate_current(self):
+            event.accept(); return
+        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            event.ignore(); return  # Modified Return must not activate through the native view handler.
         if event.key() == Qt.Key.Key_Space: self.space_pressed.emit(); return
         if event.key() == Qt.Key.Key_Backspace: self.back_pressed.emit(); return
         super().keyPressEvent(event)
@@ -75,7 +119,7 @@ class LibraryPage(QWidget):
         layout = QVBoxLayout(self); layout.setContentsMargins(0, 6, 0, 0); layout.setSpacing(6)
         self.filter = QLineEdit(); self.filter.setPlaceholderText('Filter'); self.filter.setClearButtonEnabled(True)
         self.list = FileList(); self.list.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
-        self.hint = QLabel(hint); self.hint.setWordWrap(True); self.hint.setObjectName('browser_hint')
+        self.hint = WrappedCaption(hint); self.hint.setObjectName('browser_hint')
         self.button = QPushButton(button); self.button.setEnabled(False)
         for widget in (self.filter, self.list, self.hint, self.button): layout.addWidget(widget, 1 if widget is self.list else 0)
         self.entries = []
@@ -86,6 +130,15 @@ class LibraryPage(QWidget):
         if menu is not None:
             self.list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
             self.list.customContextMenuRequested.connect(self.open_menu)
+
+    @property
+    def kind(self): return self.list.kind
+
+    @kind.setter
+    def kind(self, kind):
+        self.list.kind = kind
+        self.list.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection if kind is not None
+                                   else QAbstractItemView.SelectionMode.ExtendedSelection)
 
     def set_entries(self, entries):
         """entries: (label, tooltip, data) rows; data None makes a heading."""
@@ -128,20 +181,10 @@ class LeftPanel(QWidget):
     def __init__(self, browser, effects):
         super().__init__()
         layout = QVBoxLayout(self); layout.setContentsMargins(0, 0, 0, 0); layout.setSpacing(6)
-        self.title = QLabel('LIBRARY'); self.title.setObjectName('panel_title'); layout.addWidget(self.title)
-        toggle = QHBoxLayout(); toggle.setSpacing(0); layout.addLayout(toggle)
-        self.group = QButtonGroup(self)
+        self.title = QLabel('BROWSER'); self.title.setObjectName('panel_title'); layout.addWidget(self.title)
         self.stack = QStackedWidget(); layout.addWidget(self.stack, 1)
-        self.buttons = {}
-        for name, page in (('Browser', browser), ('Effects', effects)):
-            button = QPushButton(name); button.setCheckable(True)
-            button.setObjectName('library_' + name.lower())
-            index = self.stack.addWidget(page)
-            self.group.addButton(button, index); toggle.addWidget(button, 1)
-            self.buttons[name.lower()] = button
-        self.buttons['browser'].setChecked(True)
-        self.group.idClicked.connect(self.stack.setCurrentIndex)
-        self.stack.currentChanged.connect(lambda index: self.group.button(index).setChecked(True))
+        self.stack.addWidget(browser); self.stack.addWidget(effects)
+        self.stack.currentChanged.connect(lambda index: self.title.setText('EFFECTS' if self.stack.widget(index) is effects else 'BROWSER'))
 
 
 class BrowserPanel(QWidget):
@@ -163,19 +206,24 @@ class BrowserPanel(QWidget):
         layout = QVBoxLayout(self); layout.setContentsMargins(0, 0, 0, 0); layout.setSpacing(6)
         self.tabs = QTabWidget(); self.tabs.setObjectName('browser_tabs'); self.tabs.setDocumentMode(True)
         self.tabs.setUsesScrollButtons(True); layout.addWidget(self.tabs, 1)
+        # Document mode lets macOS draw the bar's base in the system appearance (dark under Modern Light, HF6 item 2).
+        # Windows draws a one-pixel base line that every style keeps, so only the Mac drops the base.
+        if sys.platform == 'darwin': self.tabs.tabBar().setDrawBase(False)
         self.build_files()
-        self.scenes = LibraryPage('Recent scenes and the scenes in the Files folder. Double-click opens one in Sandbox.',
+        self.scenes = LibraryPage('Recent scenes and the scenes in the Files folder. Double-click opens one in Sandbox; '
+                                  'drag onto Composer\'s Scenes track to add a clip.',
                                   'Open in Sandbox', self.open_scene)
-        self.equations = LibraryPage('Built-in and saved Parametric & Recurrence presets. Double-click adds an object with it.',
-                                     'Add Equation object', self.add_equation)
+        self.equations = LibraryPage('Built-in and saved Parametric & Recurrence presets. Double-click or drag onto the '
+                                     'scope to add one.', 'Add Equation object', self.add_equation)
         self.transforms = LibraryPage('Built-in Recipes and saved steps/stacks (right-click a step › Save step…). '
-                                      'Double-click inserts into the selected object.',
-                                      'Insert into object', self.insert_transform, self.transform_menu)
-        self.models = LibraryPage('Recent models and the model files in the Files folder. Double-click imports one.',
-                                  'Import…', self.import_model)
-        self.objects = LibraryPage('Built-in 2D shapes, 3D solids, curves and generative objects. Double-click adds one.',
-                                   'Add object', self.add_object)
+                                      'Double-click inserts into the selected object; drag onto the Transform list or '
+                                      'an object.', 'Insert into object', self.insert_transform, self.transform_menu)
+        self.models = LibraryPage('Recent models and the model files in the Files folder. Double-click or drag onto the '
+                                  'scope to add one.', 'Import…', self.import_model)
+        self.objects = LibraryPage('Built-in 2D shapes, 3D solids, curves and generative objects. Double-click or drag '
+                                   'onto the scope to add one.', 'Add object', self.add_object)
         for name, page in zip(TABS[1:], (self.scenes, self.equations, self.transforms, self.models, self.objects)):
+            page.kind = name.lower()
             page.setObjectName('browser_' + name.lower()); self.tabs.addTab(page, name)
         self.tabs.currentChanged.connect(lambda index: self.refresh_tab())
         self.poll = QTimer(self); self.poll.setInterval(POLL_MS); self.poll.timeout.connect(self.take_results)

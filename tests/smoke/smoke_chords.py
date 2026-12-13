@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 from PySide6.QtWidgets import QApplication
 from phosphor.editor import qt_app as q
-from phosphor.editor.composer_view import NOTE_ROLL, TRANSFORM_ROLL, GUTTER
+from phosphor.editor.composer_view import NOTE_ROLL, TRANSFORM_ROLL
 from phosphor.engine.composition import COMPOSER, SANDBOX, Note, song_cycle
 from tests.example_midi import example_midi
 
@@ -55,7 +55,7 @@ with patch.object(q, 'write_workspace', lambda *args: None):
         assert timeline.note_overlaps(timeline.visible_notes()) == ((60, 4., 5.),)
         assert timeline.roll_chords.isChecked() and not timeline.roll_chords.isHidden()
         assert timeline.roll_chords.objectName() == 'roll_chords'
-        assert timeline.roll_chords.width() < GUTTER
+        assert timeline.roll_chords.width() < timeline.gutter
         assert timeline.dropped_voice_tooltip(timeline.x_of(9.5), timeline.y_of(60) + 3) == (
             'Voice dropped: more than 8 notes sound here')
         assert not timeline.grab().isNull()

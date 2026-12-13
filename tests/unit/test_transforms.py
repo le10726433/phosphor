@@ -1,3 +1,4 @@
+from tests.unit.scene_versions import downgrade
 import json
 import tempfile
 import unittest
@@ -85,7 +86,7 @@ class EngineTests(unittest.TestCase):
     times = np.arange(9600) / 48000
 
     def render(self, *shapes, **settings):
-        return render(self.times, Settings(source='Single tone', shapes=tuple(shapes), **settings))[0]
+        return render(self.times, Settings(drive='frequency', shapes=tuple(shapes), **settings))[0]
 
     def test_no_stack_is_unchanged_and_neutral_stacks_are_identical(self):
         for solid in ('Cube', 'Tilting circle', 'Text'):
@@ -112,7 +113,7 @@ class EngineTests(unittest.TestCase):
         difference = full - base
         self.assertGreater(np.abs(difference).max(), .005)
         self.assertLess(np.abs(difference).max(), .1)  # Gaussian noise has no hard amplitude bound.
-        parts = np.concatenate([render(self.times[i:i+700], Settings(source='Single tone', shapes=(noisy,)))[0] for i in range(0, len(self.times), 700)])
+        parts = np.concatenate([render(self.times[i:i+700], Settings(drive='frequency', shapes=(noisy,)))[0] for i in range(0, len(self.times), 700)])
         np.testing.assert_array_equal(parts, full)
         pink = Shape(transforms=(replace(new_transform(NOISE), noise=NoiseOptions('Pink')),))
         self.assertFalse(np.allclose(self.render(pink), full))
@@ -128,7 +129,7 @@ class PathWindowTests(unittest.TestCase):
     square = (np.array([[0, 0], [1, 0], [1, 1], [0, 1]], float), np.array([0, 1, 2, 3, 0]))
 
     def render(self, *shapes, **settings):
-        return render(self.times, Settings(source='Single tone', shapes=tuple(shapes), **settings))[0]
+        return render(self.times, Settings(drive='frequency', shapes=tuple(shapes), **settings))[0]
 
     def test_trim_route_cuts_by_arc_length_wraps_and_reverses(self):
         from phosphor.engine.transforms import trim_route
@@ -157,7 +158,7 @@ class PathWindowTests(unittest.TestCase):
         from phosphor.engine.transforms import Param as P
         moving = replace(Shape(solid='Text', text='HI'), path_start=P(0., '0.1*t'), path_trace=P(1., 'sin(t)'))
         full = self.render(moving)
-        parts = np.concatenate([render(self.times[i:i+777], Settings(source='Single tone', shapes=(moving,)))[0] for i in range(0, len(self.times), 777)])
+        parts = np.concatenate([render(self.times[i:i+777], Settings(drive='frequency', shapes=(moving,)))[0] for i in range(0, len(self.times), 777)])
         np.testing.assert_array_equal(parts, full)
         for bad in (dict(path_trace=P(1.5)), dict(path_start=P(-.1)), dict(path_trace=P(1., 'y')), dict(path_start=P(0., 'bogus'))):
             with self.subTest(bad=bad), self.assertRaises(ValueError): validate(Settings(shapes=(replace(Shape(), **bad),)))
@@ -174,7 +175,7 @@ class FileTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder)/'scene.json'; atomic_json(path, document)
             self.assertEqual(read_scene(path)[0].shapes, settings.shapes)
-            old = dict(document, version=11); old['shapes'] = [dict(solid='Cube', position_x=0., position_y=0., shape_size=1., rotation_x=20., rotation_y=0., rotation_z=5., spin_z=.5, text='', uid='')]
+            old = downgrade(document, 11); old['shapes'] = [dict(solid='Cube', position_x=0., position_y=0., shape_size=1., rotation_x=20., rotation_y=0., rotation_z=5., spin_z=.5, text='', uid='')]
             for item in old['shapes']: item.pop('text'); item.pop('uid')
             path.write_text(json.dumps(old))
             read = read_scene(path)[0].shapes[0]

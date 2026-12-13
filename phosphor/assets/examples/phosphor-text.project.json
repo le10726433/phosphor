@@ -1,0 +1,89 @@
+{
+  "format": "phosphor-project",
+  "version": 13,
+  "bpm": 120.0,
+  "chords": false,
+  "velocity": false,
+  "loop": {
+    "enabled": false,
+    "start": 0.0,
+    "end": 16.0
+  },
+  "notes": [
+    [
+      0.0,
+      16.0,
+      57,
+      1.0
+    ]
+  ],
+  "clips": [
+    {
+      "name": "PHOSPHOR",
+      "start": 0.0,
+      "length": 16.0,
+      "local_time": true,
+      "scene": {
+        "format": "oscilloscope-music-scene",
+        "version": 35,
+        "settings": {
+          "sample_rate": 48000,
+          "source": "Scale",
+          "drawing_hz": 60.0,
+          "bpm": 120.0,
+          "drawing_gain": 0.55,
+          "music_gain": 0.0,
+          "scale_type": "Major",
+          "scale_root": 48,
+          "scale_end": 84,
+          "drive": "notes",
+          "frequency": 110.0,
+          "frequency_anchor": null,
+          "midi_file": "",
+          "note_decay": "Sustained",
+          "midi_channel": -1,
+          "midi_gain": 1.0,
+          "travel_mode": "No changes",
+          "travel_speed": 8.0
+        },
+        "shapes": [
+          {
+            "solid": "Text",
+            "position_x": 0.0,
+            "position_y": 0.0,
+            "shape_size": 0.5,
+            "text": "PHOSPHOR",
+            "transforms": [
+              {
+                "kind": "Noise",
+                "params": {
+                  "intensity": 0.03,
+                  "speed": 8.0,
+                  "detail": 3.0
+                },
+                "colour": "Pink",
+                "rate": "Wobble"
+              }
+            ]
+          }
+        ],
+        "listening_mode": "drawing",
+        "midi_device": ""
+      },
+      "lanes": {
+        "drawing_gain": [
+          [
+            0.0,
+            0.2,
+            "linear"
+          ],
+          [
+            8.0,
+            1.0,
+            "linear"
+          ]
+        ]
+      }
+    }
+  ]
+}

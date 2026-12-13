@@ -8,6 +8,8 @@ from phosphor.display.crt_theme import PALETTES, button_colors
 ARROWS = dict(up='C:/t/up.png', down='C:/t/down.png', up_off='C:/t/up_off.png', down_off='C:/t/down_off.png')
 MODERN_IMAGES = dict(ARROWS, chevron='C:/t/chevron.png', chevron_checked='C:/t/chevron_checked.png',
                      checkmark='C:/t/checkmark.png')
+CLASSIC_MENU = dict(menu_arrow='C:/t/menu_arrow.png', menu_arrow_off='C:/t/menu_arrow_off.png',
+                    menu_arrow_checked='C:/t/menu_arrow_checked.png')
 
 
 def old_stylesheet(p, arrows):
@@ -56,11 +58,51 @@ def old_stylesheet(p, arrows):
 
 
 class ClassicTheme(unittest.TestCase):
-    def test_stylesheet_is_byte_identical_for_every_preset(self):
+    def test_menu_arrow_rules_for_every_preset(self):
+        padding = '            QToolButton[popupMode="1"],QToolButton[popupMode="2"] { padding-right:18px; }'
+        block = '''
+            QToolButton::menu-indicator { subcontrol-origin:padding; subcontrol-position:center right; right:5px; width:8px; height:5px; image:url("C:/t/menu_arrow.png"); }
+            QToolButton::menu-button { subcontrol-origin:padding; subcontrol-position:center right; width:16px; border:0; }
+            QToolButton::menu-arrow { width:8px; height:5px; image:url("C:/t/menu_arrow.png"); }'''
+        checked = '''
+            QToolButton::menu-arrow:checked { image:url("C:/t/menu_arrow_checked.png"); }'''
+        disabled = '''
+            QToolButton::menu-indicator:disabled,QToolButton::menu-arrow:disabled { image:url("C:/t/menu_arrow_off.png"); }'''
+        for name in PALETTES:
+            t = themes.theme_for(themes.CLASSIC, name)
+            baseline = t.stylesheet(ARROWS)
+            for has_checked in (False, True):
+                for has_off in (False, True):
+                    images = dict(CLASSIC_MENU)
+                    if not has_checked: del images['menu_arrow_checked']
+                    if not has_off: del images['menu_arrow_off']
+                    expected = block + (checked if has_checked else '') + (disabled if has_off else '')
+                    with self.subTest(preset=name, checked=has_checked, disabled=has_off):
+                        sheet = t.stylesheet(ARROWS | images)
+                        self.assertEqual(t.menu_arrow_rules(images), expected)
+                        self.assertIn(padding + expected + '\n', sheet)
+                        self.assertEqual(sheet, baseline.replace(padding, padding + expected))
+            without_base = {key: value for key, value in CLASSIC_MENU.items() if key != 'menu_arrow'}
+            self.assertEqual(t.stylesheet(ARROWS | without_base), baseline)
+
+    def test_other_styles_ignore_classic_menu_images(self):
+        for name in PALETTES:
+            for style, mode in ((themes.MODERN, 'Dark'), (themes.MODERN, 'Light'), (themes.VINTAGE, '')):
+                t = themes.theme_for(style, name, mode)
+                for arrows in (ARROWS, MODERN_IMAGES):
+                    with self.subTest(preset=name, style=style, mode=mode, arrows=arrows):
+                        images = arrows | CLASSIC_MENU
+                        self.assertEqual(t.menu_arrow_rules(images), '')
+                        self.assertEqual(t.stylesheet(images), t.stylesheet(arrows))
+
+    def test_stylesheet_matches_old_except_menu_padding_for_every_preset(self):
         for name, palette in PALETTES.items():
             for arrows in (ARROWS, MODERN_IMAGES, None):
                 with self.subTest(preset=name, arrows=bool(arrows)):
-                    self.assertEqual(themes.theme_for(themes.CLASSIC, name).stylesheet(arrows), old_stylesheet(palette, arrows))
+                    sheet = themes.theme_for(themes.CLASSIC, name).stylesheet(arrows)
+                    padding = '            QToolButton[popupMode="1"],QToolButton[popupMode="2"] { padding-right:18px; }\n'
+                    self.assertIn(padding, sheet)
+                    self.assertEqual(sheet.replace(padding, ''), old_stylesheet(palette, arrows))
 
     def test_fixed_strings_match_the_old_inline_styles(self):
         t = themes.theme_for()
@@ -126,13 +168,26 @@ class ModernThemeTests(unittest.TestCase):
                     'QPushButton::menu-indicator'}
         indicators = {'QCheckBox::indicator', 'QListWidget::indicator', 'QTreeView::indicator'}
         no_checkmark = {key: value for key, value in MODERN_IMAGES.items() if key != 'checkmark'}
-        for arrows in (None, ARROWS, no_checkmark, MODERN_IMAGES):
+        classic_menu = {'QToolButton::menu-indicator': 'menu_arrow',
+                        'QToolButton::menu-arrow': 'menu_arrow',
+                        'QToolButton::menu-arrow:checked': 'menu_arrow_checked',
+                        'QToolButton::menu-indicator:disabled': 'menu_arrow_off',
+                        'QToolButton::menu-arrow:disabled': 'menu_arrow_off'}
+        inputs = (None, ARROWS, no_checkmark, MODERN_IMAGES)
+        menu_inputs = [dict(CLASSIC_MENU),
+                       {key: value for key, value in CLASSIC_MENU.items() if key != 'menu_arrow_checked'},
+                       {key: value for key, value in CLASSIC_MENU.items() if key != 'menu_arrow_off'},
+                       {key: value for key, value in CLASSIC_MENU.items() if key != 'menu_arrow'}]
+        for arrows in inputs + tuple(images | menu for images in inputs if images for menu in menu_inputs):
             classic = selectors(themes.theme_for().stylesheet(arrows))
+            for selector, image in classic_menu.items():
+                self.assertEqual(selector in classic,
+                                 bool(arrows) and 'menu_arrow' in arrows and image in arrows)
             for mode in ('Dark', 'Light'):
                 with self.subTest(arrows=sorted(arrows or ()), mode=mode):
                     sheet = themes.theme_for('Modern', 'Amber', mode).stylesheet(arrows)
                     found = selectors(sheet)
-                    self.assertFalse((classic | controls) - found)
+                    self.assertFalse(((classic - classic_menu.keys()) | controls) - found)
                     has_chevron = bool(arrows) and 'chevron' in arrows
                     has_check = bool(arrows) and 'checkmark' in arrows
                     self.assertEqual(chevrons <= found, has_chevron)

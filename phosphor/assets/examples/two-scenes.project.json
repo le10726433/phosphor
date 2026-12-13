@@ -1,0 +1,187 @@
+{
+  "format": "phosphor-project",
+  "version": 13,
+  "bpm": 100.0,
+  "chords": false,
+  "velocity": false,
+  "loop": {
+    "enabled": false,
+    "start": 0.0,
+    "end": 16.0
+  },
+  "notes": [
+    [
+      0.0,
+      4.0,
+      45,
+      1.0
+    ],
+    [
+      4.0,
+      4.0,
+      45,
+      1.0
+    ],
+    [
+      8.0,
+      4.0,
+      48,
+      1.0
+    ],
+    [
+      12.0,
+      4.0,
+      43,
+      1.0
+    ],
+    [
+      16.0,
+      4.0,
+      45,
+      1.0
+    ],
+    [
+      20.0,
+      4.0,
+      48,
+      1.0
+    ],
+    [
+      24.0,
+      4.0,
+      43,
+      1.0
+    ],
+    [
+      28.0,
+      4.0,
+      45,
+      1.0
+    ]
+  ],
+  "markers": [
+    [
+      0.0,
+      "Intro"
+    ],
+    [
+      16.0,
+      "Lorenz"
+    ]
+  ],
+  "tempo_changes": [
+    [
+      16.0,
+      110.0
+    ]
+  ],
+  "clips": [
+    {
+      "name": "Tilting circle",
+      "start": 0.0,
+      "length": 16.0,
+      "local_time": true,
+      "scene": {
+        "format": "oscilloscope-music-scene",
+        "version": 35,
+        "settings": {
+          "sample_rate": 48000,
+          "source": "Scale",
+          "drawing_hz": 60.0,
+          "bpm": 120.0,
+          "drawing_gain": 0.55,
+          "music_gain": 0.0,
+          "scale_type": "Major",
+          "scale_root": 48,
+          "scale_end": 84,
+          "drive": "notes",
+          "frequency": 110.0,
+          "frequency_anchor": null,
+          "midi_file": "",
+          "note_decay": "Sustained",
+          "midi_channel": -1,
+          "midi_gain": 1.0,
+          "travel_mode": "No changes",
+          "travel_speed": 8.0
+        },
+        "shapes": [
+          {
+            "solid": "Tilting circle",
+            "position_x": 0.0,
+            "position_y": 0.0,
+            "shape_size": 0.4,
+            "transforms": [
+              {
+                "kind": "Radial array",
+                "params": {
+                  "count": 3.0,
+                  "radius": 0.6,
+                  "twist": 0.0,
+                  "spread": 360.0
+                }
+              }
+            ]
+          }
+        ],
+        "listening_mode": "drawing",
+        "midi_device": ""
+      }
+    },
+    {
+      "name": "Lorenz",
+      "start": 16.0,
+      "length": 16.0,
+      "local_time": true,
+      "scene": {
+        "format": "oscilloscope-music-scene",
+        "version": 35,
+        "settings": {
+          "sample_rate": 48000,
+          "source": "Scale",
+          "drawing_hz": 60.0,
+          "bpm": 120.0,
+          "drawing_gain": 0.55,
+          "music_gain": 0.0,
+          "scale_type": "Major",
+          "scale_root": 48,
+          "scale_end": 84,
+          "drive": "notes",
+          "frequency": 110.0,
+          "frequency_anchor": null,
+          "midi_file": "",
+          "note_decay": "Sustained",
+          "midi_channel": -1,
+          "midi_gain": 1.0,
+          "travel_mode": "No changes",
+          "travel_speed": 8.0
+        },
+        "shapes": [
+          {
+            "solid": "Recurrence equation",
+            "position_x": 0.0,
+            "position_y": 0.0,
+            "shape_size": 1.0,
+            "recurrence": {
+              "x": "x+0.01*10*(y-x)",
+              "y": "y+0.01*(x*(28-(z*30+25))-y)",
+              "z": "z+0.01*(x*y*30-(8/3)*(z+25/30))",
+              "order": 1,
+              "initial": [
+                [
+                  0.01,
+                  0.01,
+                  -0.8
+                ]
+              ],
+              "steps": 4096,
+              "draw": "path",
+              "variables": []
+            }
+          }
+        ],
+        "listening_mode": "drawing",
+        "midi_device": ""
+      }
+    }
+  ]
+}

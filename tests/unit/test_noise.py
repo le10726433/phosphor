@@ -1,4 +1,5 @@
 """Noise spectra, deterministic playback, migration and self-contained presets."""
+from tests.unit.scene_versions import downgrade
 from dataclasses import replace
 from pathlib import Path
 import tempfile
@@ -29,15 +30,15 @@ class NoiseDocumentTests(unittest.TestCase):
         return scene_document(Settings(shapes=(Shape(transforms=(transform,)),)), 'drawing', '')
 
     def test_migration_and_version_gates(self):
-        document = self.document(step()); document['version'] = 19
+        document = self.document(step()); document = downgrade(document, 19)
         document['shapes'][0]['transforms'] = [dict(kind='White noise', params=dict(intensity=.03, seed=7))]
         migrated = scene_from_document(document)[0].shapes[0].transforms[0]
         self.assertEqual(migrated, step(intensity=.03))
-        document['version'] = 20
+        document = downgrade(document, 20)
         with self.assertRaises(ValueError): scene_from_document(document)
-        document = self.document(step()); document['version'] = 19
+        document = self.document(step()); document = downgrade(document, 19)
         with self.assertRaises(ValueError): scene_from_document(document)
-        document['version'] = 20; document['shapes'][0]['transforms'][0]['params']['seed'] = 7
+        document = downgrade(document, 20); document['shapes'][0]['transforms'][0]['params']['seed'] = 7
         with self.assertRaises(ValueError): scene_from_document(document)
 
     def test_all_colours_rates_round_trip_without_preset_file(self):

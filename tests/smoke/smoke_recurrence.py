@@ -61,7 +61,7 @@ with patch.object(q, 'AudioPreview', FramePreview), patch.object(q, 'settle_garb
             check_label_fits(help, 'recurrence help', width)
         assert help.y() >= panel.add_button.geometry().bottom() and help.toolTip().startswith(help.text())
         assert w.panels[q.PANEL_SCENE].horizontalScrollBar().maximum() == 0
-        w.edit('source', 'Single tone'); QTest.qWait(30)
+        w.edit('source', q.FREQUENCY_SOURCE); QTest.qWait(30)
         panel.order.setValue(2); assert panel.initial.rowCount() == 2
         assert len(w.scene.shape.recurrence.initial) == 2
         panel.initial.item(1, 0).setText('0.25')

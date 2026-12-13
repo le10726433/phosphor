@@ -107,6 +107,10 @@ with patch.object(q, 'MONITOR_WINDOW_PATH', saved):
 
     # Full-screen trace from the pop-out's corner button; the main window stays shown and usable.
     normal = win.geometry()
+    idle_clock = [0.]; win.cursor_hider.clock = lambda: idle_clock[0]
+    win.cursor_hider.position = lambda: QPoint(5, 5)  # Only the view's own events count as movement here.
+    # The EF3 bar's hover hold follows the real pointer, wherever it rests; smoke_fullscreen_bar covers holds.
+    win.cursor_hider.holds.clear()
     click(pop, corner(pop, 1))
     QTest.qWait(400); ticks(w, 10)
     screen = win.screen().geometry()
@@ -114,12 +118,26 @@ with patch.object(q, 'MONITOR_WINDOW_PATH', saved):
     assert win.geometry() == screen or win.isFullScreen(), (win.geometry(), screen)
     assert abs(pop.width()-screen.width()) <= 2 and abs(pop.height()-screen.height()) <= 2, (pop.width(), pop.height(), screen)
     assert w.isVisible() and not w.isMinimized()
+    assert pop.cursor().shape() == Qt.CursorShape.ArrowCursor and not win.cursor_hider.hidden
+    win.cursor_hider.check(); idle_clock[0] += 3.1; win.cursor_hider.check()
+    assert win.cursor_hider.hidden and pop.cursor().shape() == Qt.CursorShape.BlankCursor
+    assert win.cursor().shape() == Qt.CursorShape.BlankCursor
+    QTest.mouseMove(pop, QPoint(110, 120)); app.processEvents()
+    QTest.mouseMove(pop, QPoint(137, 149)); app.processEvents()
+    assert not win.cursor_hider.hidden and pop.cursor().shape() == Qt.CursorShape.ArrowCursor
+    assert win.cursor().shape() == Qt.CursorShape.ArrowCursor
+    idle_clock[0] += 3.1; win.cursor_hider.check()
+    QTest.mouseMove(pop, QPoint(137, 149)); app.processEvents()
+    assert win.cursor_hider.hidden, 'repeated hover at rest must not reveal the cursor'
     w.edit('shape_size', 1.2); ticks(w, 5)  # Editing still works in the main window.
     assert w.parameters['shape_size'].value() == 1.2 or w.scene.shape is not None
     assert lit(pop) > 100
     # Escape in the full-screen trace restores the exact window.
     QTest.keyClick(pop, Qt.Key.Key_Escape); QTest.qWait(400)
     assert not win.is_fullscreen and not w.trace_fullscreen_button.isChecked()
+    assert not win.cursor_hider.hidden and not win.cursor_hider.timer.isActive()
+    assert win.cursor().shape() == Qt.CursorShape.ArrowCursor  # Unset: a top-level window keeps WA_SetCursor.
+    assert pop.cursor().shape() == Qt.CursorShape.ArrowCursor
     assert win.geometry() == normal, (win.geometry(), normal)
 
     # Return with the corner button.

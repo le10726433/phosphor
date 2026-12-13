@@ -7,7 +7,8 @@
 #
 # Where each package lives today:
 # - system Python site-packages: numpy, numba, llvmlite, scipy, soundfile, pillow, cffi,
-#   pycparser, packaging;
+#   pycparser, packaging, opencv-python-headless (the Video Tracer; 4.11 is the last release
+#   that accepts NumPy 1.x);
 # - .qt-deps: pyside6, pyside6-addons, pyside6-essentials, shiboken6;
 # - .audio-deps: sounddevice, mido, python-rtmidi, pyaudiowpatch.
 #   It also holds cffi 2.1.1, pycparser 3.12 and packaging 26.3, but phosphor/__init__.py
@@ -20,6 +21,7 @@ llvmlite==0.50.0
 scipy==1.14.0
 soundfile==0.12.1
 pillow==10.4.0
+opencv-python-headless==4.11.0.86
 cffi==1.16.0
 pycparser==2.22
 packaging==24.1

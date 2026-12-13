@@ -59,11 +59,24 @@ def bezier_polyline(control):
             pending.append((np.array([p[0],a,d,f]),depth+1))
     return np.asarray(output)
 
+def pen_controls(anchors,outs,closed):
+    """Expand Pen anchors and optional symmetric offsets into cubic controls."""
+    if len(anchors)<(3 if closed else 2):raise ValueError('Not enough anchors.')
+    if len(outs)!=len(anchors):raise ValueError('Each anchor needs an out-handle offset or None.')
+    points=np.asarray(anchors,dtype=float);result=[tuple(points[0])]
+    for i in range(len(points) if closed else len(points)-1):
+        j=(i+1)%len(points);a,b=points[i],points[j];d=(b-a)/3
+        result.extend((tuple(a+(d if outs[i] is None else np.asarray(outs[i]))),
+                       tuple(b-(d if outs[j] is None else np.asarray(outs[j]))),tuple(b)))
+    return [tuple(float(x) for x in point) for point in result]
+
 @lru_cache(maxsize=512)
 def curve_spans(kind,coordinates,side=1):
     """A span per consecutive defining-node pair; exact knots remain vertices."""
     points=np.asarray(coordinates,dtype=float);spans=[]
-    if kind=='Arc':
+    if kind=='Bezier':
+        spans=[bezier_polyline(points[i:i+4]) for i in range(0,len(points)-1,3)]
+    elif kind=='Arc':
         center,radius,start,sweeps=arc_parameters(points)
         spans=[circle_span(center,radius,start,sweeps[0],points[0],points[1]),
                circle_span(center,radius,start+sweeps[0],sweeps[1],points[1],points[2])]

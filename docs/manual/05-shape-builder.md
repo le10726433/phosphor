@@ -27,6 +27,8 @@ New editing sessions start with **Polyline** selected. Click a tool, then click 
 | **Arc** | Click start, a point on the curve, then end. The three-point arc completes automatically. |
 | **Semicircle** | Click the two diameter endpoints. Select the result and click **Flip side** to reverse its bulge. |
 | **Spline** | Click points the smooth curve passes through. Press Enter to finish, or click the first point to close it. |
+| **Pen** | Draw a Bézier curve. Click for a sharp corner point, or press and drag to pull out two smooth handles. Press Enter to finish, or click the first point to close the curve. |
+| **Freehand** | Drag to draw. When you let go, the stroke is simplified into a smooth curve of at most 256 points; end near where you started to close it. A very short drag adds nothing. |
 | **Circle** | Click its centre, then a point on its circumference. Select it to edit **Radius**. |
 | **Text** | Type text, set **Size**, then click to place it as strokes. |
 
@@ -35,6 +37,8 @@ Press Escape to cancel the unfinished stroke or drag. Changing tools also cancel
 **Snap + join** starts enabled. Within 12 screen pixels of an eligible node, the pointer snaps to it and shares that node. This makes connected endpoints, including closing a provisional polyline. Hold Option / Alt to bypass snapping temporarily. Crossing two strokes does not itself create a shared node.
 
 Hold Shift to constrain drawing or movement to an axis. When the axis is established, snapping respects that constraint.
+
+A Pen curve shows each point's handles as thin lines. In **Select**, drag a handle to reshape the curve next to its point. Handles never snap or join to other nodes, and they are not part of the drawn path. Delete removes a Pen point and joins its neighbours; a handle can't be deleted on its own. Freehand starts and ends with new nodes: it does not snap.
 
 ## 5.3 Select and edit geometry
 
@@ -52,6 +56,14 @@ Drag empty canvas space to box-select. Any hit segment brings its whole connecte
 | **Delete** | Delete the selected node or selected connected shapes. |
 
 Whole-shape selections show style controls in place of the node controls. Release a drag to commit it; unfinished drags stay local to the canvas.
+
+### Round or bevel a corner
+
+Right-click a node where exactly two straight lines meet and choose **Fillet corner…** (a round corner: a tangent arc of the radius you enter) or **Chamfer corner…** (a straight cut that distance along each line). The suggested value is 15% of the shorter line; the largest allowed is that line's length. The corner node is replaced by the new geometry, which keeps the shape's bold, extrude and motion settings. Corners on curves, or with three or more lines, can't be rounded.
+
+### Align and distribute shapes
+
+Select two or more separate shapes, right-click one of them and choose **Align** › **Left**, **Center**, **Right**, **Top**, **Middle** or **Bottom**. Each connected shape moves as a whole so that its drawn outline lines up with the matching edge or centre of the whole selection. With three or more shapes, **Distribute** › **Horizontally** or **Vertically** spaces them with equal gaps; the first and last shapes stay where they are. Each command is one Undo step.
 
 ## 5.4 Copy, cut, paste and undo
 
@@ -131,7 +143,7 @@ Discard does not undo edits already sent through Live audition. Escape cancels a
 
 ## 5.9 Files and limits
 
-**Save shape…** writes a reusable `.shape.json` drawing. Finish or cancel a pending stroke before saving. **Load shape…** replaces the current builder drawing, rather than inserting it; loading is a completed undoable edit. The reader accepts reusable shape versions **1–5** and files up to **200,000 bytes**. Styled shapes save as version 5; simpler shapes use the version appropriate to their geometry and motion metadata.
+**Save shape…** writes a reusable `.shape.json` drawing. Finish or cancel a pending stroke before saving. **Load shape…** replaces the current builder drawing, rather than inserting it; loading is a completed undoable edit. The reader accepts reusable shape versions **1–6** and files up to **200,000 bytes**. Shapes with Pen curves save as version 6 (older versions of phosphor can't open them); styled shapes save as version 5; simpler shapes use the version appropriate to their geometry and motion metadata.
 
 | Drawing safety limit | Maximum |
 | --- | --- |
@@ -162,4 +174,6 @@ These commands operate on the construction canvas; when you type in a text field
 | Scroll wheel | Zoom at the pointer. |
 | Middle-button drag | Pan the construction canvas. |
 | Two-finger drag / pinch (trackpad) | Pan with the fingers / zoom at the pointer. |
-| Right-click in Select | Open Copy, Cut and Paste. |
+| Right-click in Select | Open Copy, Cut, Paste, Align and Distribute; on a corner node, Fillet and Chamfer. |
+| V, L, P, A, S, B, N, D, C, T | Choose Select, Line, Polyline, Arc, Semicircle, Spline (B), Pen (N), Freehand (D), Circle or Text. |
+| F or 0 | Fit the drawing to the view. |

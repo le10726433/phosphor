@@ -1,0 +1,141 @@
+{
+  "format": "phosphor-project",
+  "version": 13,
+  "bpm": 120.0,
+  "chords": true,
+  "velocity": false,
+  "loop": {
+    "enabled": false,
+    "start": 0.0,
+    "end": 16.0
+  },
+  "notes": [
+    [
+      0.0,
+      4.0,
+      60,
+      1.0
+    ],
+    [
+      0.0,
+      4.0,
+      64,
+      1.0
+    ],
+    [
+      0.0,
+      4.0,
+      67,
+      1.0
+    ],
+    [
+      4.0,
+      4.0,
+      57,
+      1.0
+    ],
+    [
+      4.0,
+      4.0,
+      60,
+      1.0
+    ],
+    [
+      4.0,
+      4.0,
+      64,
+      1.0
+    ],
+    [
+      8.0,
+      4.0,
+      53,
+      1.0
+    ],
+    [
+      8.0,
+      4.0,
+      57,
+      1.0
+    ],
+    [
+      8.0,
+      4.0,
+      60,
+      1.0
+    ],
+    [
+      12.0,
+      4.0,
+      55,
+      1.0
+    ],
+    [
+      12.0,
+      4.0,
+      59,
+      1.0
+    ],
+    [
+      12.0,
+      4.0,
+      62,
+      1.0,
+      1.0
+    ]
+  ],
+  "clips": [
+    {
+      "name": "Lissajous chords",
+      "start": 0.0,
+      "length": 16.0,
+      "local_time": true,
+      "scene": {
+        "format": "oscilloscope-music-scene",
+        "version": 35,
+        "settings": {
+          "sample_rate": 48000,
+          "source": "Scale",
+          "drawing_hz": 60.0,
+          "bpm": 120.0,
+          "drawing_gain": 0.55,
+          "music_gain": 0.25,
+          "scale_type": "Major",
+          "scale_root": 48,
+          "scale_end": 84,
+          "drive": "notes",
+          "frequency": 110.0,
+          "frequency_anchor": null,
+          "midi_file": "",
+          "note_decay": "Sustained",
+          "midi_channel": -1,
+          "midi_gain": 1.0,
+          "travel_mode": "No changes",
+          "travel_speed": 8.0
+        },
+        "shapes": [
+          {
+            "solid": "Parametric equation",
+            "position_x": 0.0,
+            "position_y": 0.0,
+            "shape_size": 0.6,
+            "plot": {
+              "x": "sin(3*tau*s + phase)",
+              "y": "sin(2*tau*s)",
+              "variables": [
+                {
+                  "name": "phase",
+                  "value": 1.5707963267948966,
+                  "low": 0.0,
+                  "high": 6.283185307179586
+                }
+              ]
+            }
+          }
+        ],
+        "listening_mode": "mixed",
+        "midi_device": ""
+      }
+    }
+  ]
+}

@@ -138,35 +138,49 @@ def set_gain_points(project, index, points):
     return _edited(project, index, replace(project.audio_clips[index], gain_points=tuple(points)))
 
 
-# Gain-lane points: (seconds from the clip start, gain 0..1, 'linear' | 'hold') -------------
+# Gain-lane points: (clip seconds, gain 0..1, shape[, c1, c2]) ----------------------
 def lane_value(points, seconds):
     """The lane's gain at clip-local seconds (1 without points)."""
     return float(gain_at(points, LANE_CLOCK, float(seconds))) if points else 1.
 
 
-def _segment_shape(points, seconds):
-    shape = points[0][2]
-    for point in points:
-        if point[0] <= seconds: shape = point[2]
-    return shape
-
-
 def shift_points(points, delta):
     """Points moved by delta seconds; any before 0 are replaced by one node at 0 on the old curve."""
     if not points or delta == 0: return points
-    shifted = [(t + delta, g, s) for t, g, s in points]
-    kept = [p for p in shifted if p[0] >= 0]
-    if len(kept) < len(shifted) and (not kept or kept[0][0] > 0):
-        kept.insert(0, (0., lane_value(points, -delta), _segment_shape(points, -delta)))
-    return tuple(kept)
+    kept = cut_points(points, -delta, None) if points[0][0] + delta < 0 else points
+    return tuple((p[0] + delta, *p[1:]) for p in kept)
+
+
+def _split_gain(points, index, seconds):
+    p, q = points[index:index+2]
+    u = (seconds-p[0])/(q[0]-p[0])
+    if p[2] != 'curve':
+        return p, (seconds, lane_value(points, seconds), p[2])
+    lerp = lambda a, b: a + u*(b-a)
+    a, b, c = lerp(p[1], p[3]), lerp(p[3], p[4]), lerp(p[4], q[1])
+    d, e = lerp(a, b), lerp(b, c)
+    return (p[0], p[1], 'curve', a, d), (seconds, lerp(d, e), 'curve', e, c)
+
+
+def _boundary(points, seconds):
+    if seconds < points[0][0]: return (seconds, points[0][1], 'linear')
+    if seconds >= points[-1][0]: return (seconds, *points[-1][1:])
+    i = max(i for i, p in enumerate(points[:-1]) if p[0] <= seconds)
+    return _split_gain(points, i, seconds)[1]
 
 
 def cut_points(points, low, high):
     """Points inside [low, high] (high None: to the end), with nodes at the cuts on the curve."""
     if not points: return points
-    inside = [p for p in points if p[0] >= low and (high is None or p[0] <= high)]
+    nodes = list(points)
+    if high is not None and points[0][0] < high < points[-1][0] and all(p[0] != high for p in points):
+        i = max(i for i, p in enumerate(points[:-1]) if p[0] < high)
+        nodes[i], right = _split_gain(points, i, high)
+        nodes.insert(i+1, right)
+    nodes = tuple(nodes)
+    inside = [p for p in nodes if p[0] >= low and (high is None or p[0] <= high)]
     if not inside or inside[0][0] > low:
-        inside.insert(0, (low, lane_value(points, low), _segment_shape(points, low)))
+        inside.insert(0, _boundary(nodes, low))
     if high is not None and inside[-1][0] < high:
         inside.append((high, lane_value(points, high), 'linear'))
     return tuple(inside)
@@ -178,9 +192,12 @@ def add_gain_node(points, duration, seconds, gain):
     nodes = list(points) or [(0., 1., 'linear'), (duration, 1., 'linear')]
     same = next((i for i, p in enumerate(nodes) if abs(p[0] - seconds) < 1e-6), None)
     if same is not None:
-        nodes[same] = (nodes[same][0], gain, nodes[same][2]); return tuple(nodes), same
-    shape = _segment_shape(nodes, seconds) if nodes[0][0] <= seconds else 'linear'
-    nodes.append((seconds, gain, shape)); nodes.sort(key=lambda p: p[0])
+        nodes[same] = (nodes[same][0], gain, *nodes[same][2:]); return tuple(nodes), same
+    right = _boundary(tuple(nodes), seconds)
+    if nodes[0][0] < seconds < nodes[-1][0]:
+        i = max(i for i, p in enumerate(nodes[:-1]) if p[0] < seconds)
+        nodes[i], right = _split_gain(tuple(nodes), i, seconds)
+    nodes.append((seconds, gain, *right[2:])); nodes.sort(key=lambda p: p[0])
     return tuple(nodes), next(i for i, p in enumerate(nodes) if p[0] == seconds and p[1] == gain)
 
 
@@ -188,18 +205,63 @@ def move_gain_node(points, index, seconds, gain):
     """The node moved, kept between its neighbours in time and within 0..1."""
     low = points[index - 1][0] if index > 0 else 0.
     high = points[index + 1][0] if index + 1 < len(points) else math.inf
-    node = (min(max(float(seconds), low), high), min(1., max(0., float(gain))), points[index][2])
+    node = (min(max(float(seconds), low), high), min(1., max(0., float(gain))), *points[index][2:])
     return points[:index] + (node,) + points[index+1:]
 
 
+def move_gain_nodes(points, indices, delta_seconds, delta_value, limit):
+    """Move a selection from its press snapshot, preserving its time spacing."""
+    picked = set(indices)
+    if not picked: return points
+    if any(type(i) is not int or not 0 <= i < len(points) for i in picked):
+        raise ValueError('Invalid node selection.')
+    low, high = -math.inf, math.inf
+    for i in picked:
+        low = max(low, -points[i][0])
+        high = min(high, limit - points[i][0])
+        if i and i - 1 not in picked: low = max(low, points[i-1][0] - points[i][0])
+        if i + 1 < len(points) and i + 1 not in picked: high = min(high, points[i+1][0] - points[i][0])
+    delta = max(low, min(float(delta_seconds), high)) if low <= high else 0.
+    result = tuple((p[0] + delta, min(1., max(0., p[1] + delta_value)), *p[2:]) if i in picked else p
+                   for i, p in enumerate(points))
+    if any(result[i][0] == result[i+2][0] for i in range(len(result) - 2)): return points
+    return result
+
+
 def delete_gain_node(points, index):
-    nodes = points[:index] + points[index+1:]
-    return nodes if len(nodes) > 1 or not nodes else ()  # A single node left would set the whole clip.
+    return points[:index] + points[index+1:]
 
 
 def set_gain_shape(points, index, shape):
     if shape not in GAIN_LANE_SHAPES: raise ValueError('Invalid gain lane segment.')
-    return points[:index] + ((*points[index][:2], shape),) + points[index+1:]
+    p = points[index]
+    handles = ()
+    if shape == 'curve':
+        q = points[min(index+1, len(points)-1)]
+        handles = p[3:] if p[2] == 'curve' else (p[1]+(q[1]-p[1])/3, p[1]+2*(q[1]-p[1])/3)
+    return points[:index] + ((*p[:2], shape, *handles),) + points[index+1:]
+
+
+def bend_gain_segment(points, index, delta):
+    from phosphor.engine.audio_clips import _validate_lane
+    _validate_lane(points, 'Audio lane')
+    if not 0 <= index < len(points)-1: raise ValueError('Invalid segment index.')
+    p, q = points[index:index+2]
+    if p[0] == q[0]: raise ValueError('A jump pair has no segment duration.')
+    h1, h2 = p[1]+(q[1]-p[1])/3, p[1]+2*(q[1]-p[1])/3
+    old = ((p[3]-h1)+(p[4]-h2))/2 if p[2] == 'curve' else 0.
+    bend = max(-min(h1, h2), min(old+delta/.75, 1.-max(h1, h2)))
+    node = (*p[:2], 'linear') if abs(bend) < 1e-4 else (*p[:2], 'curve', h1+bend, h2+bend)
+    return points[:index] + (node,) + points[index+1:]
+
+
+def set_gain_handle(points, index, which, value):
+    from phosphor.engine.audio_clips import _validate_lane
+    _validate_lane(points, 'Audio lane')
+    if not 0 <= index < len(points)-1 or which not in (1, 2) or points[index][2] != 'curve':
+        raise ValueError('Expected a curve segment and handle 1 or 2.')
+    node = list(points[index]); node[which+2] = round(max(0., min(1., value)), 4)
+    return points[:index] + (tuple(node),) + points[index+1:]
 
 
 def describe(before, after):

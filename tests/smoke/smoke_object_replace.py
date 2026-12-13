@@ -72,7 +72,7 @@ with tempfile.TemporaryDirectory() as folder, patch.object(q.Window, 'remember_f
     w.resize(1000, 700); w.show(); w.activateWindow(); settle(100)
     w.show_panel(q.PANEL_SCENE); settle()
 
-    # The Replace submenu has Add object's categories and items; the current type is checked and disabled.
+    # The Replace submenu has Add object's categories and items; built-in current types stay disabled.
     add = items(w.add_button.menu())
     w.add_object('Cube'); settle()
     w.scene_sections.setCurrentIndex(1); w.transform_panel.add(ROTATE); w.transform_panel.add(SPIN); settle()
@@ -83,6 +83,8 @@ with tempfile.TemporaryDirectory() as folder, patch.object(q.Window, 'remember_f
     offered = items(swap)
     assert list(offered) == list(add), (list(offered), list(add))
     assert offered['Cube'].isChecked() and not offered['Cube'].isEnabled()
+    assert offered['Cube'].toolTip() == 'Already this type: Replace with the same type changes nothing.'
+    assert swap.toolTipsVisible() and all(child.toolTipsVisible() for child in swap.findChildren(QMenu))
     assert all(a.isEnabled() and not a.isChecked() for t, a in offered.items() if t != 'Cube')
     menu.deleteLater()
 
@@ -106,6 +108,11 @@ with tempfile.TemporaryDirectory() as folder, patch.object(q.Window, 'remember_f
     assert [v.name for v in plot.variables] == ['a'] and plot.variables[0].value == 4.
     choose(0, 'Text')
     assert w.scene.shape.solid == q.TEXT_OBJECT and w.scene.shape.text == 'HELLO' and w.scene.shape.plot == plot
+    menu, swap = replace_menu(0)
+    text = items(swap)['Text']
+    assert text.isChecked() and not text.isEnabled()
+    assert text.toolTip() == 'Already this type: Replace with the same type changes nothing.'
+    menu.deleteLater()
     w.text_entry.setText('PARKED'); w.text_entry.editingFinished.emit(); settle()
     assert w.scene.shape.text == 'PARKED'
     choose(0, 'Parametric equation')
@@ -120,6 +127,7 @@ with tempfile.TemporaryDirectory() as folder, patch.object(q.Window, 'remember_f
     settle()
     _, swap = replace_menu(1)
     assert not any(a.isChecked() for a in items(swap).values())  # Mixed types: nothing checked.
+    assert swap.toolTipsVisible() and all(child.toolTipsVisible() for child in swap.findChildren(QMenu))
     shapes = w.scene.settings.shapes
     choose(1, 'Tetrahedron')
     assert [s.solid for s in w.scene.settings.shapes] == ['Tetrahedron', 'Tetrahedron'] and label() == 'Undo Replace object'
@@ -137,6 +145,37 @@ with tempfile.TemporaryDirectory() as folder, patch.object(q.Window, 'remember_f
         choose(0, '3D model…')
     assert w.scene.shape.solid == MODEL_OBJECT and w.scene.shape.model is not None and not errors, errors
     model = w.scene.shape.model
+
+    # Model › Model opens the picker again, keeping the object and one Undo step.
+    menu, swap = replace_menu(0)
+    offered = items(swap)
+    assert offered['3D model…'].isChecked() and offered['3D model…'].isEnabled()
+    assert offered['SVG drawing…'].isEnabled() and not offered['SVG drawing…'].isChecked()
+    menu.deleteLater()
+    before = w.scene.shape
+    other_model, report = replace(model, name='Other model'), SimpleNamespace()
+    with patch.object(w, 'choose_model', return_value=(obj, None, (other_model, report))) as picker, \
+            patch.object(w, 'model_notes', lambda report: None):
+        choose(0, '3D model…')
+        picker.assert_called_once_with()
+    shape = w.scene.shape
+    assert shape.model is other_model and label() == 'Undo Replace object'
+    assert (shape.uid, shape.position_x, shape.position_y, shape.shape_size, shape.transforms, shape.muted) == \
+           (before.uid, before.position_x, before.position_y, before.shape_size, before.transforms, before.muted)
+    assert shape == replace(before, model=other_model)
+    w.undo(); settle(); assert w.scene.shape == before and w.redo_action.text() == 'Redo Replace object'
+    steps, shapes = label(), w.scene.settings.shapes
+    with patch.object(w, 'choose_model', return_value=None) as picker:
+        choose(0, '3D model…')
+        picker.assert_called_once_with()
+    assert w.scene.settings.shapes == shapes and label() == steps and w.redo_action.isEnabled()
+    w.redo(); settle(); assert w.scene.shape == shape
+    w.undo(); settle(); assert w.scene.shape == before
+    before = w.scene.shape
+    with patch.object(w, 'choose_model', return_value=(obj, None, (replace(model), report))), \
+            patch.object(w, 'model_notes', lambda report: None):
+        choose(0, '3D model…')
+    assert w.scene.shape is before and w.redo_action.isEnabled()
     choose(0, 'Cube'); assert w.scene.shape.model == model
     with patch.object(w, 'choose_model', side_effect=AssertionError('a parked model needs no picker')):
         choose(0, '3D model…')
@@ -151,6 +190,32 @@ with tempfile.TemporaryDirectory() as folder, patch.object(q.Window, 'remember_f
     assert w.scene.shape.solid == CUSTOM_OBJECT and w.scene.shape.custom == TRIANGLE and w.scene.shape.model == model
     assert w.builder_index == 0 and w.leave_builder()
     assert label() == 'Undo Replace object', label()  # The Builder's own steps are gone with it.
+    menu, swap = replace_menu(0)
+    offered = items(swap)
+    assert offered['Custom shape…'].isChecked() and offered['Custom shape…'].isEnabled()
+    assert offered['SVG drawing…'].isEnabled() and not offered['SVG drawing…'].isChecked()
+    menu.deleteLater()
+    shapes = w.scene.settings.shapes
+    choose(0, 'Custom shape…')
+    assert w.building and w.builder.drawing == TRIANGLE and w.builder_replace == [0]
+    assert w.leave_builder() and w.scene.settings.shapes == shapes
+    other_drawing = replace(TRIANGLE, name='Other drawing')
+    with patch.object(w, 'choose_svg', return_value=other_drawing) as picker:
+        choose(0, 'SVG drawing…')
+        picker.assert_called_once_with()
+    assert w.scene.shape.custom == other_drawing and label() == 'Undo Replace object'
+    w.undo(); settle(); assert w.scene.settings.shapes == shapes
+    # Applying an unchanged same-type drawing succeeds without consuming the redo step.
+    steps = label()
+    choose(0, 'Custom shape…')
+    assert w.building and w.builder_replace == [0]
+    w.apply_custom_drawing(w.builder.drawing)
+    assert w.builder_replace is None and w.builder_index == 0 and w.builder.apply_succeeded
+    assert w.leave_builder() and w.scene.settings.shapes == shapes
+    assert label() == steps and w.redo_action.isEnabled()
+    with patch.object(w, 'choose_svg', return_value=replace(TRIANGLE)):
+        choose(0, 'SVG drawing…')
+    assert w.scene.settings.shapes == shapes and w.redo_action.isEnabled()
     choose(0, 'Parametric equation'); assert w.scene.shape.plot == plot and w.scene.shape.custom == TRIANGLE
     with patch.object(w, 'open_builder', side_effect=AssertionError('a parked drawing needs no Builder')):
         choose(0, 'Custom shape…')

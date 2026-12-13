@@ -4,9 +4,9 @@ Each editor shows one preferences dict: load() fills it without emitting, values
 reads it back, and changed(values) fires on every edit. Callers decide whether an
 edit is a preview (dialogs) or applied and saved at once (side panels).
 """
-from PySide6.QtCore import Signal, QSignalBlocker, QSize
+from PySide6.QtCore import Qt, Signal, QSignalBlocker, QSize
 from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel, QComboBox, QCheckBox, QSpinBox, QDoubleSpinBox,
-                               QTabWidget, QSizePolicy, QLineEdit, QPushButton, QFileDialog, QMessageBox)
+                               QTabWidget, QSizePolicy, QLineEdit, QPushButton, QFileDialog, QMessageBox, QFormLayout)
 
 from phosphor.display import theme as themes
 from phosphor.display.crt_theme import PALETTES
@@ -24,7 +24,7 @@ from phosphor.storage.signal_preferences import MAX_REDRAWS
 import sys
 
 from phosphor.editor import wheel_mapping, scroll_mapping
-from phosphor.editor.panel_widgets import FlowRow
+from phosphor.editor.panel_widgets import FlowRow, WrappedCaption
 
 BEAM_SLIDERS = (('trace_thickness', 'Trace thickness (px)'), ('glow_size', 'Glow size (px radius)'),
                 ('glow_intensity', 'Glow intensity (×)'), ('glow_decay', 'Glow decay time (seconds, line trace only)'),
@@ -80,6 +80,7 @@ class AppearanceEditor(QWidget):
     def __init__(self, slider_class, values, compact=False):
         super().__init__()
         self.custom = dict(values['phosphor_custom'])
+        self._driven = {}; self._stored_sliders = {}
         layout = QVBoxLayout(self); layout.setContentsMargins(0, 0, 0, 0)
         self.tabs = _FittedTabs(); self.tabs.setObjectName('appearance_tabs'); layout.addWidget(self.tabs)
         # 6 px sides: the five tabs (240 px) then fit the narrowest panel on macOS (280 px, 270 inside, less 22 px of margins).
@@ -122,24 +123,29 @@ class AppearanceEditor(QWidget):
                                      'The phosphor looks the same at any rate.')
         quality_label = QLabel('Quality'); quality_label.setProperty('inlineCaption', True)
         quality_label.setToolTip(self.graphics_quality.toolTip())
-        quality_label.setMinimumWidth(rate_label.sizeHint().width())
-        quality_row = QHBoxLayout(); quality_row.addWidget(quality_label); quality_row.addWidget(self.graphics_quality, 1)
-        column.insertLayout(0, quality_row)
-        rate_row = QHBoxLayout(); rate_row.addWidget(rate_label); rate_row.addWidget(self.display_rate, 1)
-        column.insertLayout(0, rate_row)
-        self.mode_row = QWidget()
-        mode_row = QHBoxLayout(self.mode_row); mode_row.setContentsMargins(0, 0, 0, 0)
         mode_label = QLabel('Mode'); mode_label.setProperty('inlineCaption', True)
-        mode_label.setMinimumWidth(rate_label.sizeHint().width())
         self.mode_choice = QComboBox(); self.mode_choice.setObjectName('style_mode')
         self.mode_choice.addItems(['Dark', 'Light', 'System'])
-        mode_row.addWidget(mode_label); mode_row.addWidget(self.mode_choice, 1)
-        column.insertWidget(0, self.mode_row)
         style_label = QLabel('Style'); style_label.setProperty('inlineCaption', True)
         style_label.setToolTip(self.style_choice.toolTip())
-        style_label.setMinimumWidth(rate_label.sizeHint().width())  # Both boxes start at one x.
-        style_row = QHBoxLayout(); style_row.addWidget(style_label); style_row.addWidget(self.style_choice, 1)
-        column.insertLayout(0, style_row)
+        self.display_form = QFormLayout()
+        self.display_form.setContentsMargins(0, 0, 0, 0)
+        self.display_form.setSpacing(column.spacing())
+        self.display_form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
+        self.display_form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.DontWrapRows)
+        # macOS's style right-aligns form labels; the page's other captions are left-aligned (st1-01).
+        self.display_form.setLabelAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        self.display_form.setFormAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
+        self.display_form.addRow(style_label, self.style_choice)
+        self.mode_row_index = self.display_form.rowCount()
+        self.display_form.addRow(mode_label, self.mode_choice)
+        self.mode_row = self.mode_choice  # setRowVisible hides it with its label (smokes read mode_row.isHidden()).
+        self.display_form.addRow(rate_label, self.display_rate)
+        self.display_form.addRow(quality_label, self.graphics_quality)
+        column.insertLayout(0, self.display_form)
+        # Check rows use the page's spacing even when the native style collapses
+        # the gap between adjacent checkboxes.
+        column.insertSpacing(column.indexOf(self.glow), column.spacing())
         self.beam_profile_label = QLabel('Beam profile'); self.beam_profile_label.setToolTip(BEAM_PROFILE_TIP)
         beam.addWidget(self.beam_profile_label); beam.addWidget(self.beam_profile)
         self.sliders, self.slider_labels = {}, {}
@@ -156,7 +162,8 @@ class AppearanceEditor(QWidget):
         caption = QLabel('Light from one beam pass. Drag the flash and afterglow points or type values; '
                          'editing a preset switches to Custom.')
         caption.setObjectName('phosphor_caption'); decay.addWidget(caption)
-        for label in self.findChildren(QLabel): _wrapping(label)
+        for label in self.findChildren(QLabel):
+            if not label.property('inlineCaption'): _wrapping(label)  # Inline captions stay on one line.
         self.load(values)
         self.editor.edited.connect(self.profile_edited)
         self.grid.toggled.connect(self.grid_toggled)
@@ -170,7 +177,7 @@ class AppearanceEditor(QWidget):
             signal.connect(lambda *args: self.changed.emit(self.values()))
 
     def add_slider(self, slider_class, layout, key, label):
-        self.slider_labels[key] = QLabel(label); layout.addWidget(self.slider_labels[key])
+        self.slider_labels[key] = WrappedCaption(label); layout.addWidget(self.slider_labels[key])
         slider = slider_class(VISUAL_DEFAULTS[key], *VISUAL_RANGES[key], curve=key == 'beam_intensity')
         # 28 px like the side panels' other sliders; macOS otherwise pads the row to 35.
         slider.setObjectName(key); slider.setFixedHeight(28); self.sliders[key] = slider; layout.addWidget(slider)
@@ -192,10 +199,13 @@ class AppearanceEditor(QWidget):
                     trace_interpolation=self.interpolation.currentText(), phosphor=self.phosphor.currentText(),
                     beam_profile=self.beam_profile.currentText(), graphics_quality=self.graphics_quality.currentText(),
                     phosphor_custom=dict(self.custom), display_rate=self.display_rate.currentText(),
-                    **self.export_preferences, **self.wheel_preferences, **{key: slider.value for key, slider in self.sliders.items()})
+                    **self.export_preferences, **self.wheel_preferences,
+                    **{key: self._stored_sliders.get(key, slider.value) for key, slider in self.sliders.items()})
 
     def load(self, values):
         """Show values without emitting changed."""
+        driven = self._driven
+        self.set_driven({})
         self.export_preferences = {key: values[key] for key in ('export_format', 'export_depth', 'export_rate', 'export_range', 'ffmpeg_path', 'metronome_level')}
         self.wheel_preferences = wheel_mapping.validated_mapping(values)
         widgets = (self.style_choice, self.mode_choice, self.palette, self.grid, self.grid_style, self.density, self.scan, self.glow, self.interpolation, self.phosphor, self.beam_profile, self.display_rate, self.graphics_quality)
@@ -215,9 +225,23 @@ class AppearanceEditor(QWidget):
         self.custom = dict(values['phosphor_custom'])
         del blockers
         self.grid_toggled(self.grid.isChecked()); self.refresh_editor()
+        self.set_driven(driven)
+
+    def set_driven(self, driven):
+        """Show resolved beam values without changing the preferences being edited."""
+        for key, slider in self.sliders.items():
+            blocker = QSignalBlocker(slider)
+            if key in driven:
+                if key not in self._stored_sliders: self._stored_sliders[key] = slider.value
+                slider.setValue(driven[key][0])
+            elif key in self._stored_sliders:
+                slider.setValue(self._stored_sliders.pop(key))
+            del blocker
+        self._driven = dict(driven)
+        self.refresh_editor()
 
     def show_mode(self, style):
-        self.mode_row.setVisible(style == themes.MODERN)
+        self.display_form.setRowVisible(self.mode_row_index, style == themes.MODERN)
 
     def grid_toggled(self, enabled):
         # Low draws the Simple grid whatever the style; the stored choice is kept.
@@ -248,6 +272,12 @@ class AppearanceEditor(QWidget):
             for widget in (self.sliders[key], self.slider_labels[key]):
                 widget.setEnabled(enabled)
 
+        for key, caption in BEAM_SLIDERS + PHOSPHOR_SLIDERS:
+            self.slider_labels[key].setText(f'{caption} · {self._driven[key][1]}' if key in self._driven else caption)
+            if key == 'beam_intensity': self.sliders[key].setEnabled(key not in self._driven)
+            elif key in self._driven: self.sliders[key].setEnabled(False)
+        self.editor.set_driven(self._driven)
+
     def profile_edited(self, profile):
         self.custom = dict(profile)
         if self.phosphor.currentText() != PHOSPHOR_CUSTOM:
@@ -272,11 +302,11 @@ class ControlsPreferences(QWidget):
         if window is not None:
             from phosphor.editor.shortcut_editor import ShortcutEditor
             self.shortcut_editor = ShortcutEditor(window); self.tabs.addTab(self.shortcut_editor, 'Keyboard shortcuts')
-        page = QWidget(); layout = QVBoxLayout(page); self.tabs.addTab(page, 'Scroll & trackpad')
-        caption = QLabel('A mouse wheel and a trackpad have separate sensitivities. On a trackpad, two fingers move the '
+        page = QWidget(); layout = QVBoxLayout(page); self.tabs.addTab(page, 'Scroll && trackpad')  # '&&': a single '&' marks a mnemonic.
+        caption = WrappedCaption('A mouse wheel and a trackpad have separate sensitivities. On a trackpad, two fingers move the '
                          'Composer roll both ways and follow the fingers; pinch zooms time around the pointer and '
                          f'{"⌥" if sys.platform == "darwin" else "Alt"}+pinch changes row height (the Builder canvas zooms).')
-        _wrapping(caption); layout.addWidget(caption)
+        layout.addWidget(caption)
         self.sensitivity = {}
         for key, label, default in (('wheel_sensitivity', 'Mouse wheel sensitivity (×)', scroll_mapping.DEFAULT_WHEEL_SENSITIVITY),
                                     ('trackpad_sensitivity', 'Trackpad sensitivity (×)', scroll_mapping.DEFAULT_TRACKPAD_SENSITIVITY)):
@@ -285,9 +315,9 @@ class ControlsPreferences(QWidget):
             else:
                 control = QDoubleSpinBox(); control.setRange(*scroll_mapping.SENSITIVITY_RANGE); control.setSingleStep(.05); control.setDecimals(2)
             control.setObjectName(key); self.sensitivity[key] = control; layout.addWidget(control)
-        heading = QLabel('Wheel keys: choose physical keys for wheel gestures. Composer actions must use different '
+        heading = WrappedCaption('Wheel keys: choose physical keys for wheel gestures. Composer actions must use different '
                          'modifiers; builder zoom is independent. To swap keys, choose an unused modifier first.')
-        _wrapping(heading); layout.addWidget(heading)
+        layout.addWidget(heading)
         self.boxes = {}
         for key, label in zip(wheel_mapping.ACTIONS, wheel_mapping.LABELS):
             layout.addWidget(QLabel(label))

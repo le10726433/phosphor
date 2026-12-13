@@ -4,6 +4,7 @@ import sys
 import os
 if '--headless' in sys.argv: os.environ['QT_QPA_PLATFORM'] = 'offscreen'
 import math
+import time
 from types import SimpleNamespace
 
 import numpy as np
@@ -42,7 +43,7 @@ def check_fits(*where):
 q.configure_graphics(); app = QApplication([])
 w = q.Window(SimpleNamespace(scene=None, ready_file=None, workspace='Sandbox'))
 w.resize(1000, 700); w.show(); QTest.qWait(150)
-w.add_object('Cube'); w.add_object('Text'); w.edit('source', q.TONE_SOURCE); w.edit('tone_frequency', 220.)
+w.add_object('Cube'); w.add_object('Text'); w.edit('source', q.FREQUENCY_SOURCE); w.edit('frequency', 220.)
 w.scene.saved = w.scene.document()
 inspector = w.inspector
 times = np.arange(4800) / 48000
@@ -97,17 +98,22 @@ inspector.reference_box.setChecked(False); QTest.qWait(60)
 assert len(w.host.scope.overlays[-5][0]) == 0
 inspector.reference_box.setChecked(True); QTest.qWait(60)
 plans = scene_plan.cache_info().currsize
+waited = time.perf_counter()
 inspector.pitch.setValue(440.); QTest.qWait(120)
+waited = time.perf_counter() - waited
 assert inspector.inspection.count == math.ceil(rate / 440. - 1e-9)
 assert 'Different pitch' in inspector.reference_info.text(), inspector.reference_info.text()
-assert scene_plan.cache_info().currsize <= max(plans, 4) + 8  # Display frames only, never the inspector.
+# Display frames only, never the inspector: at most one plan per pose frame the display can have visited while
+# waiting (a fixed 8 failed when the 120 ms wait ran past about 135 ms at 60 Hz).
+assert scene_plan.cache_info().currsize <= max(plans, 4) + math.ceil(waited * w.scene.settings.drawing_hz) + 1, \
+    (scene_plan.cache_info().currsize, plans, waited)
 check_fits('pinned')
 QTest.mouseClick(inspector.clear_button, Qt.MouseButton.LeftButton); QTest.qWait(60)
 assert inspector.reference is None and not inspector.clear_button.isEnabled()
 
 # The Objects list menu starts it for that object; View toggles it off. Audio never changed.
 toggle.trigger(); QTest.qWait(60); assert not inspector.active and not toggle.isChecked()
-assert len(w.host.scope.overlays) <= 5
+assert len(w.host.scope.overlays) <= 10  # Strips, outline, scene and object frames (RX1), handles: no inspector layers.
 w.edit('travel_mode', travel[0]); w.edit('travel_speed', travel[1])
 assert np.array_equal(render(times, w.output_settings())[2], before)
 action(w.build_object_menu(1), 'Inspect one cycle').trigger(); QTest.qWait(100)

@@ -26,9 +26,11 @@ stack (variable_values), and every step and path expression reads it by name.
 """
 import ast
 import unicodedata
+from collections import OrderedDict, namedtuple
 from dataclasses import dataclass, replace
 from functools import lru_cache
 import math
+import threading
 
 import numpy as np
 
@@ -40,29 +42,32 @@ from phosphor.engine.switch_lane import validate_switch
 
 
 ROTATE, SPIN, TRANSLATE, SCALE, SHEAR = 'Rotate', 'Spin', 'Translate', 'Scale', 'Shear'
+OBJECT_AXES, VIEW_AXES = 'object', 'view'
+AXES_KINDS = (ROTATE, SPIN)
 MIRROR, MOTION_PATH, PERSPECTIVE, NOISE = 'Mirror', 'Motion path', 'Perspective', 'Noise'
 MAP = 'Map'
 QUANTIZE, TWIST, BEND, WAVE, SPHERIZE = 'Quantize', 'Twist', 'Bend', 'Wave', 'Spherize'
 GLITCH, ATTRACTOR = 'Glitch', 'Attractor'
 SUBDIVIDE, GRIDIFY, RADIAL_ARRAY = 'Subdivide', 'Gridify', 'Radial array'
-KALEIDOSCOPE, ECHO, POINTIFY = 'Kaleidoscope', 'Echo', 'Pointify'
+KALEIDOSCOPE, ECHO, FOURIER, POINTIFY = 'Kaleidoscope', 'Echo', 'Fourier', 'Pointify'
 OLD_NOISE = 'White noise'
 COLOURS = ('White', 'Pink', 'Brownian', 'Custom')
 RATES = ('Sample', 'Wobble')
 KINDS = (
     ROTATE, SPIN, TRANSLATE, SCALE, SHEAR, MIRROR, MOTION_PATH, PERSPECTIVE, MAP, NOISE,
     TWIST, BEND, WAVE, SPHERIZE, QUANTIZE, GLITCH, ATTRACTOR,
-    SUBDIVIDE, GRIDIFY, RADIAL_ARRAY, KALEIDOSCOPE, ECHO, POINTIFY,
+    SUBDIVIDE, GRIDIFY, RADIAL_ARRAY, KALEIDOSCOPE, ECHO, FOURIER, POINTIFY,
 )
 TRANSFORM_GROUPS = (
     ('Spatial', (TRANSLATE, ROTATE, SCALE, SHEAR, MIRROR)),
     ('Motion & Camera', (SPIN, MOTION_PATH, PERSPECTIVE)),
     ('Deform', (TWIST, BEND, WAVE, SPHERIZE, ATTRACTOR)),
-    ('Multiply & Topology', (SUBDIVIDE, GRIDIFY, RADIAL_ARRAY, KALEIDOSCOPE, ECHO)),
+    ('Multiply & Topology', (SUBDIVIDE, GRIDIFY, RADIAL_ARRAY, KALEIDOSCOPE, ECHO, FOURIER)),
     ('Stylize & Custom', (POINTIFY, QUANTIZE, GLITCH, NOISE, MAP)),
 )
 DEFORM_NEEDS_SUBDIVIDE = frozenset((TWIST, BEND, WAVE, SPHERIZE, ATTRACTOR))
-TOPOLOGY_KINDS = frozenset((SUBDIVIDE, GRIDIFY, RADIAL_ARRAY, KALEIDOSCOPE, ECHO))
+TOPOLOGY_KINDS = frozenset((SUBDIVIDE, GRIDIFY, RADIAL_ARRAY, KALEIDOSCOPE, ECHO, FOURIER))
+SCENE_EXCLUDED = TOPOLOGY_KINDS | {POINTIFY}
 SCENE_25_TRANSFORMS = frozenset((
     QUANTIZE, TWIST, BEND, WAVE, SPHERIZE, GLITCH, ATTRACTOR,
     SUBDIVIDE, GRIDIFY, RADIAL_ARRAY, KALEIDOSCOPE, ECHO, POINTIFY,
@@ -70,6 +75,11 @@ SCENE_25_TRANSFORMS = frozenset((
 MAX_TOPOLOGY_VERTICES = 65536
 MAX_TOPOLOGY_ROUTE = 131072
 MAX_TRANSFORMS = 16
+FOURIER_FIT = 256
+FOURIER_BINS = 65  # Bins 0..64.
+FOURIER_MAX_POINTS = 8192
+FOURIER_CACHE_ENTRIES = 32
+FOURIER_CACHE_BYTES = 64 * 2**20
 EXPRESSION_NAMES = ('x', 'y', 'z', 'gx', 'gy', 'gz')  # Plus t, p and s, which parse_expression always allows.
 
 
@@ -146,12 +156,14 @@ FIELDS = {
            Field('offset_x', 'Offset X', 0., -2., 2., curve=True),
            Field('offset_y', 'Offset Y', 0., -2., 2., curve=True),
            Field('offset_z', 'Offset Z', -.15, -2., 2., curve=True)),
+    FOURIER: (Field('harmonics', 'Harmonics', 8., 1., 64., curve=True),
+              Field('whole', 'Whole route', 0., 0., 1., toggle=True)),
     POINTIFY: (Field('points', 'Points', 16., 2., 4096., curve=True),
                Field('glide', 'Glide', 0., 0., .5)),
 }
 HELP = {
-    ROTATE: 'Turns the object about X, then Y, then Z (fixed viewport axes).',
-    SPIN: 'Turns the object continuously: revolutions per second about X, then Y, then Z.',
+    ROTATE: 'Object turns about its moving local axes and centre. View turns about fixed viewport axes and the original origin, X then Y then Z.',
+    SPIN: 'Object spins about its moving local axes and centre in revolutions per second. View spins about fixed viewport axes and the original origin, X then Y then Z.',
     TRANSLATE: 'Moves the object in its own units (Size scales them).',
     SCALE: 'Stretches the object along each axis; negative values flip it.',
     SHEAR: 'Slants one axis by another: X by Y adds Y × amount to X.',
@@ -172,6 +184,11 @@ HELP = {
     RADIAL_ARRAY: 'Arranges copies around a circle in XY with optional twist and exposes copy index gx to later steps.',
     KALEIDOSCOPE: 'Mirrors and rotates the object N times around the origin for mandala symmetry.',
     ECHO: 'Repeats decaying scaled, rotated and shifted ghost copies of the object.',
+    FOURIER: ('Replaces the beam path with a smooth version built from its lowest harmonics: few give round blobs, more bring back corners.\n'
+              'Whole route off: each drawn stroke between travel is fitted on its own, so an i keeps its dot. On: the whole trip is one curve.\n'
+              'The cutoff shapes the path, not the audio: corner dwell, clipping and later steps still add frequencies.\n'
+              'Short strokes are smoothed a little more. Put Spin and other moving steps after Fourier: before it they refit every frame.\n'
+              'A Harmonics expression reads x, y, z and s as 0. No effect on builder-motion parts.'),
     POINTIFY: 'Sample-and-hold along the beam path: turns smooth lines into bright dots with optional Glide.',
 }
 # Motion path starts time varying, so adding one moves the object at once.
@@ -261,6 +278,7 @@ class Transform:
     # On/Off lane (engine/switch_lane.py) in points; the value stays 1. Off at a pose frame
     # drops the step like enabled=False (signal_engine.posed_shapes). Saved only when automated.
     on: Param = Param(1.)
+    axes: str = VIEW_AXES
 
     def param(self, name):
         return self.params[[field.name for field in FIELDS[self.kind]].index(name)]
@@ -274,6 +292,7 @@ class Transform:
         value = dict(kind=self.kind, params={field.name: param.document() for field, param in zip(FIELDS[self.kind], self.params)})
         if not self.enabled: value['enabled'] = False
         if self.on.points: value['on'] = points_document(self.on.points)
+        if self.axes == OBJECT_AXES: value['axes'] = OBJECT_AXES
         if self.kind == NOISE:
             value.update(colour=self.noise.colour, rate=self.noise.rate)
             if self.noise.colour == 'Custom': value['curve'] = [list(node) for node in self.noise.curve]
@@ -288,6 +307,7 @@ class Transform:
         kind = value['kind']
         if kind not in FIELDS: raise ValueError(f'Unknown transform {kind!r}.')
         allowed = {'kind', 'params', 'enabled', 'on'}
+        if kind in AXES_KINDS: allowed.add('axes')
         options = None
         if kind == NOISE:
             allowed |= {'colour', 'rate', 'curve', 'preset'}
@@ -310,14 +330,14 @@ class Transform:
         enabled = value.get('enabled', True)
         if type(enabled) is not bool: raise ValueError('Transform enabled must be true or false.')
         on = Param(1., '', read_points(value['on'], f'{kind} On/Off')) if 'on' in value else Param(1.)
-        transform = cls(kind, tuple(read), enabled, options, on)
+        transform = cls(kind, tuple(read), enabled, options, on, value.get('axes', VIEW_AXES))
         validate_transform(transform, tuple(variables))
         return transform
 
 
-def new_transform(kind):
+def new_transform(kind, axes=VIEW_AXES):
     params = tuple(Param(field.default, field.name if field.formula else '') for field in FIELDS[kind])
-    transform = Transform(kind, params, noise=NoiseOptions() if kind == NOISE else None)
+    transform = Transform(kind, params, noise=NoiseOptions() if kind == NOISE else None, axes=axes)
     if kind == MOTION_PATH: transform = with_motion_preset(transform, 'Orbit')
     return transform
 
@@ -365,6 +385,8 @@ def validate_transform(transform, names=()):
     if not isinstance(transform, Transform) or transform.kind not in FIELDS:
         raise ValueError('Unknown transform.')
     fields = FIELDS[transform.kind]
+    if transform.axes not in (OBJECT_AXES, VIEW_AXES) or (transform.kind not in AXES_KINDS and transform.axes != VIEW_AXES):
+        raise ValueError('Invalid transform axes.')
     if transform.kind == NOISE: validate_noise(transform.noise)
     elif transform.noise is not None: raise ValueError('Noise options require a Noise transform.')
     if not isinstance(transform.params, tuple) or len(transform.params) != len(fields) or type(transform.enabled) is not bool:
@@ -496,6 +518,15 @@ def _value(field, param, t, points, s, label, tempo=120., values=None, namespace
     return np.clip(value, field.low, field.high) if field.clip else value
 
 
+_POINT_NAMES = frozenset(('x', 'y', 'z', 's', 'gx', 'gy', 'gz'))
+
+
+def _reads_point(param, names=()):
+    """Whether a field's expression differs per point (reads a coordinate, s or a grid index)."""
+    return bool(param.expression) and not _POINT_NAMES.isdisjoint(
+        compiled_expression(param.expression, 'expression', tuple(names)).co_names)
+
+
 def _rotate(points, axis, degrees):
     if np.ndim(degrees) == 0 and degrees == 0: return points
     a = np.deg2rad(degrees); c, s = np.cos(a), np.sin(a)
@@ -531,10 +562,76 @@ def _bend(points, axis, degrees):
     return np.column_stack((x, ny, nz))
 
 
-def apply_stack(points, stack, t, s=None, tempo=120., probe=False, values=None, grid_indices=None):
+LINEAR_KINDS = frozenset((ROTATE, SPIN, TRANSLATE, MOTION_PATH, SCALE, SHEAR, MIRROR))
+
+
+def apply_scene_stack(points, steps, t, s=None, tempo=120.):
+    """A scene stack (RX2) on world points: (points, noise intensity or None).
+
+    The leading run of linear steps whose values are one number per pose frame (no x, y, z, s or
+    grid index) is affine, so it is folded into one matrix found from four probe points and
+    applied in a single multiply; the remaining steps run as usual from that run's frame. Equal to
+    apply_stack up to floating-point rounding, without its per-point work for the folded steps."""
+    points = np.asarray(points, dtype=float).reshape(-1, 3)
+    steps = active(steps)
+    split = 0
+    while (split < len(steps) and steps[split].kind in LINEAR_KINDS
+           and not any(_reads_point(param) for param in steps[split].params)):
+        split += 1
+    if not split: return apply_stack(points, steps, t, s, tempo)
+    matrix, offset, frame = _affine(steps[:split], float(t), tempo)
+    points = points @ matrix.T + offset
+    if split == len(steps): return points, None
+    return apply_stack(points, steps[split:], t, s, tempo, frame=frame)
+
+
+def _rotation(angles, intrinsic):
+    """The matrix of _rotate's X, Y, Z turns (degrees): extrinsic Rz·Ry·Rx, or intrinsic Rx·Ry·Rz."""
+    result = np.eye(3)
+    for axis, degrees in enumerate(angles):
+        if degrees == 0: continue
+        a = math.radians(degrees); c, s = math.cos(a), math.sin(a)
+        turn = (np.array([[1., 0, 0], [0, c, -s], [0, s, c]]) if axis == 0 else
+                np.array([[c, 0, s], [0, 1., 0], [-s, 0, c]]) if axis == 1 else
+                np.array([[c, -s, 0], [s, c, 0], [0, 0, 1.]]))
+        result = result @ turn if intrinsic else turn @ result
+    return result
+
+
+def _affine(steps, t, tempo):
+    """(A, b, frame) with p' = A p + b for linear steps whose values are one number per pose frame,
+    and the frame apply_stack would leave (origin, Q)."""
+    A, b, o, Q = np.eye(3), np.zeros(3), np.zeros(3), np.eye(3)
+    for transform in steps:
+        values = [float(np.ravel(v)[0]) if np.ndim(v) else float(v)
+                  for v in (_value(field, param, t, _PROBE_POINT, None, field_label(transform.kind, field), tempo)
+                            for field, param in zip(FIELDS[transform.kind], transform.params))]
+        kind = transform.kind
+        if kind in (TRANSLATE, MOTION_PATH):
+            shift = np.array(values); b = b + shift; o = o + shift; continue
+        if kind in AXES_KINDS:
+            angles = values if kind == ROTATE else [360.*spin*t for spin in values]
+            if transform.axes == OBJECT_AXES:
+                turn = _rotation(angles, True); world = Q @ turn @ Q.T
+                A, b, Q = world @ A, world @ (b - o) + o, Q @ turn
+            else:
+                turn = _rotation(angles, False)
+                A, b, o, Q = turn @ A, turn @ b, turn @ o, turn @ Q
+            continue
+        if kind == SCALE: linear = np.diag(values)
+        elif kind == MIRROR: linear = np.diag([-1. if flip else 1. for flip in values])
+        else:  # SHEAR
+            xy, xz, yx, yz, zx, zy = values
+            linear = np.array([[1., xy, xz], [yx, 1., yz], [zx, zy, 1.]])
+        A, b, o = linear @ A, linear @ b, linear @ o
+    return A, b, [o, Q]
+
+
+def apply_stack(points, stack, t, s=None, tempo=120., probe=False, values=None, grid_indices=None, frame=None, frame_out=None):
     """(N, 3) object-space points -> (posed (N, 3) points, noise intensity (N,) or None).
     values: the object's variables at t (variable_values), evaluated once before the stack."""
     points = np.array(points, dtype=float).reshape(-1, 3)
+    o, Q = (np.zeros(3), np.eye(3)) if frame is None else frame
     noise = None
     variables = values
     names = tuple(variables) if variables else ()
@@ -554,28 +651,53 @@ def apply_stack(points, stack, t, s=None, tempo=120., probe=False, values=None, 
         values = [None if is_identity(field, param) else _value(field, param, t_float, points, s, field_label(transform.kind, field), tempo, variables, ns, names)
                   for field, param in zip(fields, transform.params)]
         kind = transform.kind
+        # The frame moves only when the step is the same for every point: a value that reads x, y, z,
+        # s or a grid index differs per point (t, p and variables are one value per pose frame, even
+        # though expressions return them as arrays). fv: those values as numbers.
+        scalar = (not any(_reads_point(param, names) for param in transform.params)
+                  and all(np.ndim(v) == 0 or np.size(v) for v in values))
+        fv = [v if np.ndim(v) == 0 else float(np.ravel(v)[0]) for v in values] if scalar else values
         if kind in TOPOLOGY_KINDS or kind == POINTIFY:
             continue
         if kind == MAP:
             # Every axis reads the points from before the step; identity axes stay untouched.
             if any(value is not None for value in values):
                 points = np.column_stack([points[:, axis] if value is None else value for axis, value in enumerate(values)])
-        elif kind == ROTATE:
-            for axis, degrees in enumerate(values): points = _rotate(points, axis, degrees)
-        elif kind == SPIN:
-            for axis, spin in enumerate(values): points = _rotate(points, axis, 360.*spin*t_float)
+        elif kind in AXES_KINDS:
+            angles = values if kind == ROTATE else [360.*spin*t_float for spin in values]
+            if transform.axes == OBJECT_AXES:
+                local = (points - o) @ Q
+                for axis in (2, 1, 0): local = _rotate(local, axis, angles[axis])
+                points = o + local @ Q.T
+                if scalar:
+                    fangles = fv if kind == ROTATE else [360.*spin*t_float for spin in fv]
+                    M = np.eye(3)
+                    for axis in (2, 1, 0): M = _rotate(M, axis, fangles[axis])
+                    Q = Q @ M.T
+            else:
+                for axis, degrees in enumerate(angles): points = _rotate(points, axis, degrees)
+                if scalar:
+                    for axis, degrees in enumerate(fv if kind == ROTATE else [360.*spin*t_float for spin in fv]):
+                        o = _rotate(o[None], axis, degrees)[0]
+                        Q = _rotate(Q.T, axis, degrees).T
         elif kind in (TRANSLATE, MOTION_PATH):
+            if scalar: o = o + np.array(fv, dtype=float)
             if all(np.ndim(v) == 0 for v in values): points = points + np.array(values, dtype=float)
             else: points = points + np.column_stack([np.broadcast_to(v, (count,)) for v in values])
         elif kind == SCALE:
+            if scalar: o = o * np.array(fv, dtype=float)
             if all(np.ndim(v) == 0 for v in values): points = points * np.array(values, dtype=float)
             else: points = points * np.column_stack([np.broadcast_to(v, (count,)) for v in values])
         elif kind == SHEAR:
             xy, xz, yx, yz, zx, zy = values
             x, y, z = points[:, 0], points[:, 1], points[:, 2]
             points = np.column_stack((x + xy*y + xz*z, y + yx*x + yz*z, z + zx*x + zy*y))
+            if scalar:
+                xy, xz, yx, yz, zx, zy = fv; x, y, z = o
+                o = np.array((x + xy*y + xz*z, y + yx*x + yz*z, z + zx*x + zy*y))
         elif kind == MIRROR:
             points = points * np.array([-1. if flip else 1. for flip in values])
+            if scalar: o = o * np.array([-1. if flip else 1. for flip in fv])
         elif kind == PERSPECTIVE:
             distance = values[0]
             factor = distance / np.maximum(distance - points[:, 2], .05*distance)
@@ -649,6 +771,7 @@ def apply_stack(points, stack, t, s=None, tempo=120., probe=False, values=None, 
                 first, second = _loop_value(table, np.stack(np.broadcast_arrays(
                     base+shift+position*detail, base+shift+(position-1)*detail)))
                 points = points + (intensity*(first + position*(second-first))).T
+    if isinstance(frame_out, list): frame_out[:] = [o, Q]
     return points, noise
 
 
@@ -728,6 +851,256 @@ def _subdivide_geometry(points, route, edges, connectors, noise, pieces):
     return pts_arr, route_arr, edges_arr, joins_arr, noise_arr
 
 
+FourierFit = namedtuple('FourierFit', 'bins lengths closed degenerate fitted starts anchor dist route_keep '
+                                      'closed_route vertex_count')
+_fourier_fits, _fourier_outputs = OrderedDict(), OrderedDict()
+_fourier_fit_sizes, _fourier_output_sizes = {}, {}
+_fourier_fit_bytes, _fourier_output_bytes = [0], [0]
+_fourier_lock = threading.Lock()
+_fourier_stats = [0, 0, 0, 0]  # fit hits, fit misses, output hits, output misses.
+
+
+def fourier_sizing_harmonics(param):
+    """Harmonic count the output sizes are chosen from; sizes never depend on the instantaneous value."""
+    if param.expression:
+        return 64
+    if param.points:
+        peak = max(max(node[1], *node[3:]) if len(node) > 3 else node[1] for node in param.points)
+        harmonics = param.value * peak
+    else:
+        harmonics = param.value
+    return int(min(64, max(1, math.ceil(harmonics))))
+
+
+def fourier_fit(points, route, connectors, whole):
+    """Resample every drawn stroke at 256 arc-length samples and keep its lowest 65 harmonics."""
+    p = np.asarray(points, dtype=float).reshape(-1, 3)
+    route = np.asarray(route, dtype=np.int64)
+    if len(route) < 2:
+        return None
+    if not np.isfinite(p).all():
+        raise ValueError('Fourier needs finite points.')
+    jumps = np.zeros(len(route) - 1, dtype=bool) if whole else connector_steps(route, connectors)
+    closed_route = bool(route[0] == route[-1])
+    if not whole and closed_route and jumps.any() and (~jumps).any():
+        # Start the first stroke at a travel step so a stroke across route[0] stays whole.
+        previous = np.roll(jumps, 1)
+        c = int(np.flatnonzero(previous & ~jumps)[0])
+        body = route[:-1]
+        route = np.r_[np.roll(body, -c), body[c]]
+        jumps = np.roll(jumps, -c)
+    drawn = ~jumps
+    starts_mask = drawn & ~np.r_[False, drawn[:-1]]
+    ends_mask = drawn & ~np.r_[drawn[1:], False]
+    a = np.flatnonzero(starts_mask).astype(np.int64)
+    b = np.flatnonzero(ends_mask).astype(np.int64) + 1
+    if not len(a):
+        return None
+    segment = np.linalg.norm(np.diff(p[route], axis=0), axis=1)
+    dist = np.r_[0., np.cumsum(np.where(jumps, 1., segment))]
+    keep = np.r_[True, np.diff(dist) > 0]
+    dist_k = dist[keep]
+    route_keep = route[keep]
+    starts = dist[a]
+    lengths = dist[b] - dist[a]
+    first, last = p[route[a]], p[route[b]]
+    degenerate = lengths <= 1e-12
+    closed = ~degenerate & (np.linalg.norm(first - last, axis=1)
+                            <= 1e-9 * np.maximum(lengths, 1e-12))
+    anchor = first
+    fitted = np.full(len(starts), -1, dtype=np.int64)
+    live = np.flatnonzero(~degenerate)
+    if len(live):
+        phase = np.arange(FOURIER_FIT, dtype=float) / FOURIER_FIT
+        frac = np.where(closed[live, None], phase[None, :], 1. - np.abs(2. * phase[None, :] - 1.))
+        query = (starts[live, None] + frac * lengths[live, None]).ravel()
+        samples = np.column_stack([np.interp(query, dist_k, p[route_keep, axis]) for axis in range(3)])
+        bins = np.fft.rfft(samples.reshape(len(live), FOURIER_FIT, 3), axis=1)[:, :FOURIER_BINS]
+        fitted[live] = np.arange(len(live), dtype=np.int64)
+    else:
+        bins = np.zeros((0, FOURIER_BINS, 3), dtype=complex)
+    return FourierFit(bins, lengths, closed, degenerate, fitted, starts, anchor, dist_k, route_keep,
+                      closed_route, len(p))
+
+
+def _floor_pow2(values):
+    _, exponent = np.frexp(values)
+    return np.left_shift(np.int64(1), (exponent - 1).astype(np.int64))
+
+
+def fourier_sizes(fit, h_s, whole):
+    """Output vertex count per stroke: a power of two rounded down, proportional to the stroke's length
+    (Whole route: min(P, max(64, 8 H_s)), not rounded). Degenerate strokes get 0 (one vertex)."""
+    count = len(fit.lengths)
+    sizes = np.zeros(count, dtype=np.int64)
+    budget = int(min(32 * h_s + 2 * fit.vertex_count, FOURIER_MAX_POINTS))
+    if whole and count == 1:
+        sizes[0] = min(budget, max(64, 8 * h_s))
+        return sizes
+    live = ~fit.degenerate
+    total = float(fit.lengths[live].sum()) if live.any() else 0.
+    if total > 0.:
+        want = budget * fit.lengths[live] / total
+        sizes[live] = _floor_pow2(np.clip(want, 8, max(32, 8 * h_s)))
+    return sizes
+
+
+def fourier_rebuild(fit, sizes, harmonics):
+    """Rebuild the fitted strokes from their lowest harmonics, one irfft per size group."""
+    sizes = np.asarray(sizes, dtype=np.int64)
+    H = float(harmonics)
+    index = np.arange(FOURIER_BINS, dtype=np.int64)
+    weights = (index <= int(np.floor(H))).astype(float)
+    edge = int(np.floor(H)) + 1
+    if edge < FOURIER_BINS:
+        weights[edge] = H - np.floor(H)
+    count = len(fit.lengths)
+    counts = np.ones(count, dtype=np.int64)
+    live = fit.fitted >= 0
+    counts[live] = sizes[live] + (~fit.closed[live]).astype(np.int64)
+    offsets = np.r_[np.int64(0), np.cumsum(counts)[:-1]].astype(np.int64)
+    out = np.empty((int(counts.sum()), 3), dtype=float)
+    query = np.empty(len(out), dtype=float)
+    live_index = np.flatnonzero(live).astype(np.int64)
+    if len(live_index):
+        # Only a handful of (closed, n) groups: one batched irfft per group.
+        keys = np.column_stack((fit.closed[live_index].astype(np.int64), sizes[live_index]))
+        unique, inverse = np.unique(keys, axis=0, return_inverse=True)
+        for group in range(len(unique)):
+            members = live_index[inverse == group]
+            closed = bool(unique[group, 0])
+            n = int(unique[group, 1])
+            m = n if closed else 2 * n
+            kept = min(FOURIER_BINS, m // 2)  # Never keep the Nyquist bin (m/2) itself.
+            res = np.fft.irfft(fit.bins[fit.fitted[members], :kept] * weights[:kept, None],
+                               n=m, axis=1) * (m / FOURIER_FIT)
+            points = n if closed else n + 1
+            j = np.arange(points, dtype=np.int64)
+            target = offsets[members, None] + j[None, :]
+            out[target] = res[:, :points]
+            query[target] = fit.starts[members, None] + (j[None, :] / n) * fit.lengths[members, None]
+    degenerate = np.flatnonzero(fit.degenerate).astype(np.int64)
+    if len(degenerate):
+        out[offsets[degenerate]] = fit.anchor[degenerate]
+        query[offsets[degenerate]] = fit.starts[degenerate]
+    route_len = counts + fit.closed.astype(np.int64)
+    local_start = np.repeat(np.r_[np.int64(0), np.cumsum(route_len)[:-1]], route_len)
+    local = np.arange(int(route_len.sum()), dtype=np.int64) - local_start
+    route = np.repeat(offsets, route_len) + local % np.repeat(counts, route_len)
+    sid = np.repeat(np.arange(count, dtype=np.int64), route_len)
+    if fit.closed_route and len(route) == 1:
+        # One degenerate stroke: a closed route still needs two entries (plan_scene rotates it), drawn
+        # as a self-edge like blank text.
+        route = np.r_[route, route].astype(np.int64)
+        sid = np.r_[sid, sid]
+    elif fit.closed_route and route[-1] != route[0]:
+        route = np.r_[route, route[:1]].astype(np.int64)
+        sid = np.r_[sid, np.int64(-1)]
+    steps = np.column_stack((route[:-1], route[1:])).astype(np.int64)
+    is_join = sid[:-1] != sid[1:]
+    joins, drawn = steps[is_join], steps[~is_join]
+    empty = np.empty((0, 2), dtype=np.int64)
+    edges = np.vstack((drawn, joins)) if (len(drawn) or len(joins)) else empty
+    connectors = joins if len(joins) else empty
+    if len(out) > MAX_TOPOLOGY_VERTICES or len(route) > MAX_TOPOLOGY_ROUTE:
+        raise ValueError('Fourier exceeds the point/route detail budget.')
+    return out, route, edges, connectors, query
+
+
+def _fourier_bytes(value):
+    if isinstance(value, np.ndarray):
+        return int(value.nbytes)
+    if isinstance(value, (tuple, list)):
+        return sum(_fourier_bytes(item) for item in value)
+    if isinstance(value, dict):
+        return sum(_fourier_bytes(item) for item in value.values())
+    return 0
+
+
+def _fourier_freeze(value):
+    if isinstance(value, np.ndarray):
+        value.setflags(write=False)
+    elif isinstance(value, (tuple, list)):
+        for item in value:
+            _fourier_freeze(item)
+    elif isinstance(value, dict):
+        for item in value.values():
+            _fourier_freeze(item)
+
+
+def _fourier_store(cache, sizes, total, key, value):
+    _fourier_freeze(value)
+    size = _fourier_bytes(value)
+    previous = sizes.pop(key, None)
+    if previous is not None:
+        total[0] -= previous
+        cache.pop(key, None)
+    cache[key] = value
+    sizes[key] = size
+    total[0] += size
+    while len(cache) > FOURIER_CACHE_ENTRIES or total[0] > FOURIER_CACHE_BYTES:
+        old, _ = cache.popitem(last=False)
+        total[0] -= sizes.pop(old)
+
+
+def fourier_cache_info():
+    with _fourier_lock:
+        return {'fit_hits': _fourier_stats[0], 'fit_misses': _fourier_stats[1],
+                'out_hits': _fourier_stats[2], 'out_misses': _fourier_stats[3],
+                'fit_entries': len(_fourier_fits), 'out_entries': len(_fourier_outputs)}
+
+
+def fourier_cache_clear():
+    with _fourier_lock:
+        _fourier_fits.clear(); _fourier_outputs.clear()
+        _fourier_fit_sizes.clear(); _fourier_output_sizes.clear()
+        _fourier_fit_bytes[0] = _fourier_output_bytes[0] = 0
+        _fourier_stats[:] = [0, 0, 0, 0]
+
+
+def _fourier_geometry(points, route, edges, connectors, noise, step, harmonics, key=None):
+    whole = bool(step.param('whole').value)
+    h_s = fourier_sizing_harmonics(step.param('harmonics'))
+    H = min(max(float(harmonics), 1.), float(h_s))
+    fit = output = None
+    if key is None:
+        fit = fourier_fit(points, route, connectors, whole)
+        if fit is None:
+            return points, route, edges, connectors, noise
+        output = fourier_rebuild(fit, fourier_sizes(fit, h_s, whole), H)
+    else:
+        out_key = (key, H, h_s)
+        with _fourier_lock:
+            entry = _fourier_outputs.get(out_key)
+            if entry is not None:
+                _fourier_outputs.move_to_end(out_key)
+                _fourier_stats[2] += 1
+                fit, output = entry
+            else:
+                _fourier_stats[3] += 1
+        if output is None:
+            with _fourier_lock:
+                fit = _fourier_fits.get(key)
+                if fit is not None:
+                    _fourier_fits.move_to_end(key)
+                    _fourier_stats[0] += 1
+                else:
+                    _fourier_stats[1] += 1
+            if fit is None:
+                fit = fourier_fit(points, route, connectors, whole)
+                if fit is None:
+                    return points, route, edges, connectors, noise
+                with _fourier_lock:
+                    _fourier_store(_fourier_fits, _fourier_fit_sizes, _fourier_fit_bytes, key, fit)
+            output = fourier_rebuild(fit, fourier_sizes(fit, h_s, whole), H)
+            with _fourier_lock:
+                _fourier_store(_fourier_outputs, _fourier_output_sizes, _fourier_output_bytes,
+                               out_key, (fit, output))
+    if noise is not None:
+        noise = np.interp(output[4], fit.dist, np.asarray(noise, dtype=float)[fit.route_keep])
+    return output[0], output[1], output[2], output[3], noise
+
+
 def _tile_copies(base_points, route, edges, connectors, noise, copy_transforms, copy_gxyz):
     """Tile base geometry across copies, connecting each copy to the next with a connector jump."""
     n_copies = len(copy_transforms)
@@ -772,23 +1145,37 @@ def _tile_copies(base_points, route, edges, connectors, noise, copy_transforms, 
     return pts_out, route_out, edges_out, conn_out, noise_out, g_out
 
 
-def apply_topology_stack(points, route, edges, connectors, stack, t, s=None, tempo=120., probe=False, values=None):
+def apply_topology_stack(points, route, edges, connectors, stack, t, s=None, tempo=120., probe=False, values=None,
+                         source=None, frame_out=None, extra=None):
     """Run a transform stack that includes topology/array steps (Subdivide, Gridify, Radial array,
-    Kaleidoscope, Echo). Returns (points, route, edges, connectors, noise)."""
+    Kaleidoscope, Echo, Fourier). Returns (points, route, edges, connectors, noise).
+
+    source: a hashable structural key of the object's static geometry (None disables caching).
+    extra: off-route surface points, posed and copied alongside the route; adds a sixth result."""
     pts = np.array(points, dtype=float).reshape(-1, 3)
+    extra = None if extra is None else np.array(extra, dtype=float).reshape(-1, 3)
+    extra_grid = None
+    running = [np.zeros(3), np.eye(3)]
     route = np.asarray(route, dtype=int)
-    edges = np.asarray(edges, dtype=int).reshape(-1, 2)
+    # Edges are converted only for a step that reads them: Fourier builds its own, and a model's edge
+    # list costs about 0.3 ms per pose frame to convert (F2).
+    raw_edges = edges
     connectors = np.asarray(connectors, dtype=int).reshape(-1, 2) if len(connectors) else np.empty((0, 2), dtype=int)
     noise = None
     grid_indices = None
     t_float = float(t)
     names = tuple(values) if values else ()
     cur_s = s
-    for transform in active(stack):
+    misses = noise_loops.misses()
+    steps = active(stack)
+    for i, transform in enumerate(steps):
         kind = transform.kind
         if kind not in TOPOLOGY_KINDS:
             if kind == POINTIFY: continue
-            pts, step_noise = apply_stack(pts, (transform,), t_float, cur_s, tempo, probe, values, grid_indices=grid_indices)
+            before = [a.copy() for a in running] if extra is not None else None
+            pts, step_noise = apply_stack(pts, (transform,), t_float, cur_s, tempo, probe, values, grid_indices=grid_indices, frame=running, frame_out=running)
+            if extra is not None:
+                extra = apply_stack(extra, (transform,), t_float, None, tempo, probe, values, grid_indices=extra_grid, frame=before)[0]
             if step_noise is not None:
                 noise = step_noise if noise is None else noise + step_noise
             continue
@@ -797,6 +1184,8 @@ def apply_topology_stack(points, route, edges, connectors, stack, t, s=None, tem
         vals = [_value(f, p, t_float, _PROBE_POINT, None, field_label(kind, f), tempo, values, ns, names)
                 for f, p in zip(fields, transform.params)]
         vals = [float(v) if np.ndim(v) == 0 else float(v.flat[0]) for v in vals]
+        if kind != FOURIER and edges is raw_edges:
+            edges = np.asarray(edges, dtype=int).reshape(-1, 2)
         if kind == SUBDIVIDE:
             pts, route, edges, connectors, noise = _subdivide_geometry(pts, route, edges, connectors, noise, vals[0])
             grid_indices = None
@@ -850,8 +1239,27 @@ def apply_topology_stack(points, route, edges, connectors, stack, t, s=None, tem
                     return np.column_stack((c * q[:, 0] - sn * q[:, 1] + off[0], sn * q[:, 0] + c * q[:, 1] + off[1], q[:, 2] + off[2]))
                 fns.append(_mk); gxyz.append((k, 0, 0))
             pts, route, edges, connectors, noise, grid_indices = _tile_copies(pts, route, edges, connectors, noise, fns, gxyz)
-        cur_s = route_positions(pts, route) if uses_position(stack, names) else None
-    return pts, route, edges, connectors, noise
+        elif kind == FOURIER:
+            key = None
+            if source is not None and noise_loops.misses() == misses:
+                prefix = tuple(step for step in steps[:i] if not (step.kind == NOISE and step.noise.rate == 'Sample'))
+                if not stack_varies_with_time(prefix):
+                    key = (source, prefix, bool(transform.param('whole').value))
+            pts, route, edges, connectors, noise = _fourier_geometry(
+                pts, route, edges, connectors, noise, transform, vals[0], key)
+            grid_indices = None
+        if extra is not None:
+            if kind in (SUBDIVIDE, FOURIER): extra_grid = None
+            else:
+                n_extra = len(extra)
+                extra = np.vstack([fn(extra) for fn in fns])
+                extra_grid = tuple(np.concatenate([np.full(n_extra, g[j], dtype=float) for g in gxyz]) for j in range(3))
+        cur_s = route_positions(pts, route) if uses_position(steps[i+1:], names) else None
+    if edges is raw_edges:
+        edges = np.asarray(edges, dtype=int).reshape(-1, 2)
+    if isinstance(frame_out, list): frame_out[:] = running
+    result = (pts, route, edges, connectors, noise)
+    return (*result, extra) if extra is not None else result
 
 
 def noise_curve(stack):

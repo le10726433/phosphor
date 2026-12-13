@@ -21,7 +21,7 @@ LANE = ((0., .25, 'linear'), (2., .5, 'linear'), (8., 1., 'hold'))
 
 def scene(points=()):
     rotate = new_transform('Rotate').with_param('z', Param(90., '90*t', points))
-    return Settings(source='Single tone', music_gain=.35,
+    return Settings(music_gain=.35,
                     shapes=(Shape(solid='Cube', transforms=(rotate,)),))
 
 

@@ -1,6 +1,7 @@
 """One phosphor deposit/decay step shared by live and offline displays."""
 import numpy as np
 from phosphor.display.crt_theme import PALETTES
+from phosphor.display.glow_trail import VISUAL_RANGES
 from phosphor.display.phosphor import (BEAM_GAUSSIAN, BEAM_HARD, DEFAULT_GRAPHICS_QUALITY, DEFAULT_GRID_STYLE,
     PHOSPHOR_OFF, PHOSPHOR_PALETTE, QUALITY_HIGH, QUALITY_LOW, QUALITY_ULTRA,
     beam_uniforms, bloom_uniforms, deposit_vertices, gaussian_beam, halo_uniforms, new_sample_count,
@@ -9,9 +10,28 @@ from phosphor.display.qt_geometry import BEAM_VERTEX
 from phosphor.display.trace_interpolation import INTERPOLATION_FACTORS, interpolate_tail
 
 
+def line_trace_values(preferences, beam):
+    """Map resolved absolute beam values to the line trace's appearance units."""
+    result = {}
+    if not beam: return result
+    if 'beam_intensity' in beam:
+        result['glow_intensity'] = preferences['glow_intensity'] * beam['beam_intensity'] / preferences['beam_intensity']
+    if 'afterglow_time' in beam:
+        result['glow_decay'] = beam['afterglow_time']
+    return {key: min(VISUAL_RANGES[key][1], max(VISUAL_RANGES[key][0], value))
+            for key, value in result.items()}
+
+
+def beam_profile(profile, intensity, beam):
+    """Override even preset profiles, preserving the exact unautomated inputs."""
+    if not beam: return profile, intensity
+    overrides = {key: beam[key] for key in ('afterglow_time', 'flash_color', 'afterglow_color') if key in beam}
+    return profile | overrides, beam.get('beam_intensity', intensity)
+
+
 def step_display(host, preferences, signal, new_frames, elapsed, *, traces=None,
                  video=False, video_gain=0., scan_lines=480, line_width=.32, video_monitor=False,
-                 raw_signal=None, gain=1., decay_elapsed=None):
+                 raw_signal=None, gain=1., decay_elapsed=None, beam=None):
     """Live playback can cap the sample window while decaying through the whole stall."""
     layer, scope, p = host.phosphor, host.scope, preferences
     scope.signal = signal
@@ -51,13 +71,14 @@ def step_display(host, preferences, signal, new_frames, elapsed, *, traces=None,
         vertices = np.empty(0, BEAM_VERTEX)
     name = PHOSPHOR_PALETTE if p['phosphor'] == PHOSPHOR_OFF else p['phosphor']
     profile = phosphor_profile(name, PALETTES[p['palette']]['trace'], p['phosphor_custom'])
+    profile, intensity = beam_profile(profile, p['beam_intensity'], beam)
     bloom_u = bloom_uniforms(eff_glow, thickness, p['glow_size'] * s, p['glow_intensity'], ratio, w, h, view_scale=s)
     halo_u = halo_uniforms(quality in (QUALITY_HIGH, QUALITY_ULTRA) and bloom_u['bloomOn'], w, h, ratio)
     qual_u = quality_uniforms(quality, name, p.get('glass_vignette', .15),
                               p['show_grid'] and not video_monitor,
                               p.get('grid_style', DEFAULT_GRID_STYLE),
                               p['grid_divisions'], bloom_u['bloomOn'], bloom_u['bloomGain'])
-    layer.step(vertices, phosphor_uniforms(profile, elapsed, p['beam_intensity'], decay_elapsed=decay_elapsed)
+    layer.step(vertices, phosphor_uniforms(profile, elapsed, intensity, decay_elapsed=decay_elapsed)
         | beam_uniforms(eff_beam, thickness, ratio, w, h, p['beam_brightness'], view_scale=s)
         | bloom_u | halo_u | qual_u
         | dict(grain=p['phosphor_grain'], shimmer=p['phosphor_shimmer'], viewScale=s))

@@ -7,6 +7,7 @@ from PySide6.QtWidgets import (QHBoxLayout, QLabel, QLineEdit, QListWidget, QLis
                                QPushButton, QTextBrowser, QTextEdit, QVBoxLayout, QWidget)
 
 from phosphor.display import theme as themes
+from phosphor.editor.item_keys import activate_current, is_activate_key
 from phosphor.editor.manual_search import build_index, heading_anchor, search
 from phosphor.storage.app_paths import APP_DIR
 
@@ -202,9 +203,10 @@ class ManualView(QWidget):
         self.browser.setExtraSelections(selections)
 
     def eventFilter(self, watched, event):
-        if watched is self.results and event.type() == QEvent.Type.KeyPress and event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
-            if self.results.currentItem() is not None:
-                self.open_result(self.results.currentItem())
+        if (watched is self.results and event.type() == QEvent.Type.KeyPress
+                and event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter)):
+            if is_activate_key(event) and activate_current(self.results):
+                event.accept()
             return True
         if watched is self.search_field and event.type() == QEvent.Type.KeyPress and event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
             if self.matches:

@@ -233,6 +233,7 @@ def _load_qt_classes():
         def __init__(self, host, parent=None):
             super().__init__(parent, Qt.WindowType.Window)
             self.host = host
+            self.bar = None
             self._fullscreen = False
             self._normal_geometry = None
             self._normal_screen_name = None
@@ -245,6 +246,9 @@ def _load_qt_classes():
             layout.setContentsMargins(0, 0, 0, 0)
             layout.addWidget(host)
             self._view = getattr(host, "view", None)
+            from phosphor.editor.cursor_autohide import CursorAutoHide
+            self.cursor_hider = CursorAutoHide(lambda: tuple(t for t in (self._view, self) if t is not None),
+                                               restore=None, parent=self)
             if self._view is not None:
                 self._view.installEventFilter(self)
 
@@ -293,6 +297,7 @@ def _load_qt_classes():
                 else:
                     self.showNormal()
                     self.setGeometry(self._normal_geometry)
+            self.cursor_hider.set_active(on)
             self.fullscreen_changed.emit(on)
 
         def geometry_document(self):
@@ -321,14 +326,20 @@ def _load_qt_classes():
 
         def eventFilter(self, watched, event):
             if (watched is self._view and event.type() == QEvent.Type.KeyPress
-                    and exit_key(event) and self._fullscreen):
-                self.set_fullscreen(False)
-                event.accept()
-                return True
+                    and exit_key(event)):
+                if self.bar is not None and self.bar.close_popup():
+                    event.accept()
+                    return True
+                if self._fullscreen:
+                    self.set_fullscreen(False)
+                    event.accept()
+                    return True
             return super().eventFilter(watched, event)
 
         def keyPressEvent(self, event):
-            if exit_key(event) and self._fullscreen:
+            if exit_key(event) and self.bar is not None and self.bar.close_popup():
+                event.accept()
+            elif exit_key(event) and self._fullscreen:
                 self.set_fullscreen(False)
                 event.accept()
             else:

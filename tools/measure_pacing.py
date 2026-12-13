@@ -23,9 +23,13 @@ interface can't open (176.4 and 192 kHz here) can be measured through the same a
 """
 import atexit
 import os
+from pathlib import Path
 import tempfile
 
 # Must precede _path, which imports phosphor and resolves storage paths.
+os.environ.setdefault('PHOSPHOR_AI_MODELS', str(
+    (Path(os.environ['PHOSPHOR_USER_DIR']).expanduser().resolve()
+     if os.environ.get('PHOSPHOR_USER_DIR') else Path(__file__).resolve().parents[1]/'.user')/'ai-models'))
 _user = tempfile.TemporaryDirectory(prefix='phosphor-pacing-user-')
 os.environ['PHOSPHOR_USER_DIR'] = _user.name
 atexit.register(_user.cleanup)
@@ -34,17 +38,97 @@ import _path  # noqa: E402,F401
 import argparse
 from dataclasses import replace
 import json
-from pathlib import Path
 import platform
 import subprocess
 import sys
 from types import SimpleNamespace
 
 import numpy as np
+from phosphor.engine.transforms import Param
 
 SCENARIOS = ('cube', 'dense_model', 'muted_dense_model', 'animated_model', 'noise_wobble', 'map_twist',
              'composer_2k', 'composer_20k', 'audio_clips', 'audio_tracks', 'audio_effects', 'live_midi',
-             'q1_dense_automated', 'q1_audio_tracks')
+             'q1_dense_automated', 'q1_audio_tracks', 'tracer_load', 'tracer_load_unpaced',
+             'tracer_track', 'tracer_bake', 'tracer_bake_thread', 'tracer_smart', 'tracer_smart_full',
+             'hidden_cube', 'hidden_dense_static', 'hidden_dense_animated',
+             'hidden_composer', 'hidden_live_midi', 'script_limits')
+
+
+def tracer_load(w, stop, paced=True, parts=('track', 'bake'), child=True):
+    """VT2: what the Video Tracer's workers do (track 90 frames, then bake them with their masks),
+    repeated on a background thread until stop is set; paced as the window paces it (2 ms after each
+    frame while audio plays) unless paced is False. The bake runs in a child process as the window's
+    does (trace_bake.bake_in_process on an MJPEG copy of the frames), or with child=False on this
+    thread, as it did before. Returns the number of finished passes in a list."""
+    import threading, time
+    from phosphor.engine.trace_geometry import TraceSettings, bake_frames
+    from phosphor.engine import trace_session
+    from phosphor.engine.trace_mask import BrushMask, MaskKey
+    count, width, height = 90, 360, 202
+    rows, columns = np.ogrid[:height, :width]
+    rng = np.random.default_rng(1)
+    texture = (rng.random((height, width + count)) * 120).astype(np.uint8)
+    rgb = np.empty((count, height, width, 3), np.uint8)
+    for i in range(count):
+        disc = (columns - (100 + i)) ** 2 + (rows - 100) ** 2 <= 50 ** 2
+        frame = texture[:, i:i + width].copy(); frame[disc] = 200 + texture[:, :width][disc] // 4
+        rgb[i] = frame[..., None]
+    gray = rgb[..., 0].copy()
+    first = (columns - 100) ** 2 + (rows - 100) ** 2 <= 50 ** 2
+    pace = (lambda: time.sleep(.002) if w.audio.running else None) if paced else None
+    done = []
+
+    if 'bake' in parts and child:
+        from phosphor.engine import trace_bake
+        from phosphor.engine.video_export import find_ffmpeg
+        ffmpeg = find_ffmpeg()
+        if ffmpeg is None: raise RuntimeError('tracer_load needs ffmpeg for its child-process bake.')
+        folder = tempfile.TemporaryDirectory(prefix='phosphor-tracer-load-'); atexit.register(folder.cleanup)
+        video = Path(folder.name)/'load.avi'
+        subprocess.run([str(ffmpeg), '-y', '-loglevel', 'error', '-f', 'rawvideo', '-pix_fmt', 'gray',
+                        '-s', f'{width}x{height}', '-r', '30', '-i', '-', '-c:v', 'mjpeg', '-q:v', '2', str(video)],
+                       input=gray.tobytes(), check=True)
+
+    segmenter = None
+    if 'smart' in parts or 'smart-full' in parts:  # VT3: Smart track (needs the AI pack and its models; the scenario reports why not).
+        from phosphor.engine import trace_ai
+        seg = trace_ai.Segmenter()
+        part = 'track-full' if 'smart-full' in parts else trace_ai.track_part(trace_ai.default_precision())
+        seg.load(part)
+        segmenter = seg.tracker(part)
+
+    class Cache:  # The window's FrameCache, in memory: every frame ready.
+        def gray(self, i): return gray[i]
+        def frame(self, i): return rgb[i]
+        ready = np.ones(count, bool)
+
+    def work():
+        try:
+            while not stop.is_set():
+                masks = [first]*count  # Bake only: the same bake without tracking.
+                if 'track' in parts or segmenter is not None:
+                    session = trace_session.TraceSession(0., 30., count, width, height)
+                    session.set_key(0, first)
+                    session.track(Cache(), cancel=stop.is_set, pace=pace, tracker=segmenter)
+                    if stop.is_set(): break
+                    masks = session.all_masks()
+                if 'bake' in parts:
+                    settings = TraceSettings(points=600, fill_holes=False,
+                                             brush=BrushMask((MaskKey.from_mask(0., first),)))
+                    if child:
+                        job = trace_bake.BakeJob(ffmpeg, str(video), video.name, video.stat().st_size, 'a'*64,
+                                                 0., (count-1)/30., 30., (width, height), settings,
+                                                 tuple(np.packbits(m.ravel()).tobytes() for m in masks),
+                                                 (height, width), str(Path(folder.name)/'bakes'))
+                        trace_bake.bake_in_process(job, cancel=stop.is_set)
+                    else:
+                        bake_frames(list(gray), 30., settings, masks=masks, cancel=stop.is_set,
+                                    progress=(lambda *_: pace()) if pace else None)
+                done.append(1)
+        except (ValueError, trace_session.TrackCancelled):
+            if not stop.is_set(): raise
+    threading.Thread(target=work, name='tracer-load', daemon=True).start()
+    return done
 
 
 def big_song(count, chords=True):
@@ -87,8 +171,9 @@ class Pacing:
         from tests.fixtures.dense_mesh import dense_mesh_obj
         return model_from_obj(dense_mesh_obj(rings, segments), f'Dense {rings}')[0]
 
-    def sandbox(self, w, shapes):
-        w.scene.settings = replace(w.scene.settings, shapes=shapes, source='Single tone', tone_frequency=55.)
+    def sandbox(self, w, shapes, *, drawing_hz=None):
+        options = {} if drawing_hz is None else dict(drawing_hz=drawing_hz)
+        w.scene.settings = replace(w.scene.settings, shapes=shapes, drive='frequency', frequency=Param(55.), **options)
         w.sync()
 
     def setup(self, name, w):
@@ -98,6 +183,33 @@ class Pacing:
         from phosphor.engine.transforms import new_transform, PERSPECTIVE, NOISE, MAP, Param, NoiseOptions, with_map_preset
         from tests.unit.golden_scenes import spin, scene
         q = self.q
+        if name == 'script_limits':
+            from phosphor.engine.script_object import SCRIPT_OBJECT
+            from tests.fixtures.script_limits import limits_script
+            self.sandbox(w, (Shape(solid=SCRIPT_OBJECT, script=limits_script()),), drawing_hz=240.)
+            return 'script at its counted limits (Detail 4096, 240 Hz poses) (Sandbox)'
+        if name in ('hidden_cube', 'hidden_dense_static', 'hidden_dense_animated'):
+            from phosphor.engine import occlusion
+            from phosphor.engine.transforms import ROTATE
+            from tests.fixtures.dense_mesh import animated_dense_model
+            tilt = new_transform(ROTATE).with_param('x', Param(25.))
+            hide = not self.args.show
+            fade = self.args.fade and hide
+            if name == 'hidden_cube':
+                shape = Shape(solid='Cube', hidden_lines=hide, hidden_change='Fade' if fade else 'Instant',
+                              transforms=(spin(), tilt))
+                triangles, edges = 12, 12
+            else:
+                animated = name == 'hidden_dense_animated'
+                model = animated_dense_model() if animated else self.model(50, 50)
+                shape = Shape(solid=MODEL_OBJECT, model=model, hidden_lines=hide,
+                              hidden_change='Fade' if fade else 'Instant',
+                              transforms=(spin(),) if animated else (tilt,))
+                triangles, edges = len(model.occluder_faces), len(model.edges)
+            occlusion.ensure_compiled()
+            self.sandbox(w, (shape,))
+            return (f'{name} ({triangles} triangles, {edges} edges), '
+                    f'{"Show (Hide off)" if self.args.show else "Hide on"}{", Fade" if fade else ""} (Sandbox)')
         if name == 'cube':
             self.sandbox(w, scene('cube').shapes)
             return 'golden cube scene (Sandbox), 55 Hz tone'
@@ -126,6 +238,48 @@ class Pacing:
             self.sandbox(w, scene('cube').shapes)
             w.scene.settings = replace(w.scene.settings, source=MIDI_SOURCE); w.sync()
             return 'Live MIDI on the golden cube, a held four-note chord (Sandbox; needs --simulate-rate or a device)'
+        if name == 'hidden_composer':
+            from phosphor.engine import occlusion
+            from phosphor.engine.composition import Project, Note, Clip
+            from phosphor.engine.signal_engine import Settings
+            from phosphor.engine.transforms import ROTATE
+            from tests.fixtures.dense_mesh import animated_dense_model
+            hide = not self.args.show
+            fade = self.args.fade and hide
+            tilt = new_transform(ROTATE).with_param('x', Param(25.))
+            shape_a = Shape(solid=MODEL_OBJECT, model=animated_dense_model(), hidden_lines=hide,
+                            hidden_change='Fade' if fade else 'Instant', transforms=(spin(),))
+            shape_b = Shape(solid=MODEL_OBJECT, model=animated_dense_model(), hidden_lines=hide,
+                            hidden_change='Fade' if fade else 'Instant', transforms=(tilt, spin()))
+            notes = []
+            for k in range(128):
+                chord, voice = divmod(k, 4)
+                notes.append(Note(chord * .5, .75, 36 + (chord * 5 + voice * 4) % 60, .5 + .5 * (k % 3) / 2))
+            project = Project(notes=tuple(notes), clips=(Clip(0., 4., Settings(shapes=(shape_a,))),
+                                                          Clip(4., 4., Settings(shapes=(shape_b,)))),
+                              chords=True, velocity=True, loop=True, loop_start=0., loop_end=8.)
+            w.set_workspace(q.COMPOSER)
+            w.composer_panel.cycle.setChecked(False)  # No cycle audition while stopped.
+            w.load_project(project, None)
+            w.seek_song(0.)
+            occlusion.ensure_compiled()
+            return ('hidden_composer (Composer: dense animated model in two touching clips, 4-voice chords every half beat, '
+                    'loop 0-8 beats over the clip boundary)'
+                    + (', Show (Hide off)' if self.args.show else ', Hide on' + (', Fade' if fade else '')))
+        if name == 'hidden_live_midi':
+            from phosphor.engine import occlusion
+            from phosphor.audio.midi_synth import MIDI_SOURCE
+            from tests.fixtures.dense_mesh import animated_dense_model
+            hide = not self.args.show
+            fade = self.args.fade and hide
+            shape = Shape(solid=MODEL_OBJECT, model=animated_dense_model(), hidden_lines=hide,
+                          hidden_change='Fade' if fade else 'Instant', transforms=(spin(),))
+            self.sandbox(w, (shape,))
+            # sandbox() picks the Frequency drive; Live MIDI is the Notes drive with the MIDI source.
+            w.scene.settings = replace(w.scene.settings, drive='notes', source=MIDI_SOURCE); w.sync()
+            occlusion.ensure_compiled()
+            return ('hidden_live_midi (Live MIDI, dense animated model, a held four-note chord)'
+                    + (', Show (Hide off)' if self.args.show else ', Hide on' + (', Fade' if fade else '')))
         if name in ('q1_dense_automated', 'q1_audio_tracks'):
             # Q1 stress cases (planning/review-q1.md), generated by tools/q1_workloads.py at full size.
             import q1_workloads as q1
@@ -146,6 +300,16 @@ class Pacing:
             return (f'Composer, Q1 audio: {len(project.audio_tracks)} tracks, '
                     f'{sum(len(t.effects) for t in project.audio_tracks)} automated effects, pan and gain lanes, '
                     f'{len(project.audio_clips)} 16 s WAV clips, no scene, playhead 10 s')
+        if name in ('tracer_load', 'tracer_load_unpaced', 'tracer_track', 'tracer_bake', 'tracer_bake_thread', 'tracer_smart', 'tracer_smart_full'):
+            import threading
+            self.setup('composer_2k', w)
+            self.tracer_stop = threading.Event()
+            parts = {'tracer_track': ('track',), 'tracer_bake': ('bake',), 'tracer_bake_thread': ('bake',),
+                     'tracer_smart': ('smart',), 'tracer_smart_full': ('smart-full',)}.get(name, ('track', 'bake'))
+            self.tracer_done = tracer_load(w, self.tracer_stop, paced=name != 'tracer_load_unpaced', parts=parts,
+                                           child=name != 'tracer_bake_thread')
+            return ('Composer, 2000 notes in one cube clip, playhead 10 s, while a background thread tracks and bakes '
+                    f'90 frames of 360x202 video with brush masks ({"paced 2 ms a frame" if name != "tracer_load_unpaced" else "unpaced"}; {"+".join(parts)}; bake {"on its thread" if name == "tracer_bake_thread" else "in a child process"})')
         if name in ('composer_2k', 'composer_20k', 'audio_clips', 'audio_tracks', 'audio_effects'):
             count = 20000 if name == 'composer_20k' else 2000
             project = big_song(count)
@@ -223,8 +387,22 @@ class Pacing:
             diagnostics = PlaybackDiagnostics(w)
             readouts = {}
             def phase(label, seconds):
+                import gc, time
+                from phosphor.engine import occlusion
                 deferred = w.deferred_frames
-                diagnostics.begin(label); self.loop(seconds)
+                counter = getattr(occlusion, 'playback_misses', None)
+                before = counter() if counter else None
+                collections, started = [], []
+                def on_gc(step, info):
+                    if step == 'start':
+                        started.append(time.perf_counter())
+                    elif step == 'stop' and started:
+                        collections.append(((time.perf_counter() - started.pop()) * 1000., info['generation']))
+                gc.callbacks.append(on_gc)
+                try:
+                    diagnostics.begin(label); self.loop(seconds)
+                finally:
+                    gc.callbacks.remove(on_gc)
                 pace = pacing(w.swap_times, 'swaps', skip=0)
                 prep = pacing(w.frame_times, 'display_frame starts', skip=0)
                 diagnostics.end()
@@ -236,8 +414,13 @@ class Pacing:
                 readouts[label] = w.backend_label.text()  # The status-bar readout (last 1 s of new frames presented).
                 data['content_swap_pacing'] = pacing(w.content_swap_times, 'first swap after each display_frame', skip=0)
                 data['deferred_frames'] = w.deferred_frames - deferred  # Waits for a starving audio stream.
+                data['gc'] = dict(count=len(collections),
+                                  by_generation=[sum(1 for _, gen in collections if gen == i) for i in range(3)],
+                                  longest_ms=max((ms for ms, _ in collections), default=0.),
+                                  total_ms=sum(ms for ms, _ in collections))
+                data['hidden_misses'] = counter() - before if counter else None
             phase('stopped', self.args.stopped)
-            if name == 'live_midi':
+            if name in ('live_midi', 'hidden_live_midi'):
                 # As connecting a MIDI input does, without a port: start Live MIDI audio, hold a chord.
                 import mido
                 w.audio.start(replace(w.output_settings(), motion_time_offset=0.), w.scene.mode)
@@ -260,9 +443,13 @@ class Pacing:
                           display_rate=w.preferences['display_rate'], phosphor=w.preferences['phosphor'],
                           glow_size=w.preferences['glow_size'], crt_glow=w.preferences['crt_glow'],
                           workspace=w.workspace)
+            if getattr(self, 'tracer_done', None) is not None:
+                report['tracer_bakes'] = len(self.tracer_done)
             self.print(name, report)
             return report
         finally:
+            if getattr(self, 'tracer_stop', None) is not None:
+                self.tracer_stop.set(); self.tracer_stop = self.tracer_done = None
             w.shutdown_audio(); w.timer.stop()
             w.release_views(); w.force_close = True; w.close()
             self.app.processEvents()
@@ -275,13 +462,17 @@ class Pacing:
             swaps = data['swap_pacing']; frames = data['presentation']['intervals_ms']
             prep = data['sample_preparation_ms']
             synth = data['audio_synthesis_ms']; ratio = data['audio_realtime_ratio']
-            audio = (f"synthesis median {synth.get('median', 0):6.2f} p95 {synth.get('p95', 0):6.2f} ms, "
+            audio = (f"synthesis median {synth.get('median', 0):6.2f} p95 {synth.get('p95', 0):6.2f} "
+                     f"p99 {synth.get('p99', 0):6.2f} max {synth.get('maximum', 0):6.2f} ms, "
                      f"real time {ratio:.2f} | " if ratio is not None else '')
+            gcs = data.get('gc')
+            gc_text = f"gc {gcs['count']} (max {gcs['longest_ms']:.1f} ms)" if gcs else '-'
             print(f"{name:18s} {report['device_sample_rate']/1000:5.1f}k/{report['device_block_frames']:<4d} {label:8s} swaps {swaps.get('fps', 0):6.1f} fps  interval median "
                   f"{frames.get('median', 0):6.2f} p95 {frames.get('p95', 0):6.2f} p99 {frames.get('p99', 0):6.2f} "
                   f"max {frames.get('maximum', 0):7.2f} ms | prep starts {data['preparation_pacing'].get('fps', 0):6.1f} fps | "
                   f"prep median {prep.get('median', 0):6.2f} p95 {prep.get('p95', 0):6.2f} ms | "
                   f"{audio}underruns {data['audio_underruns']} | deferred {data.get('deferred_frames', 0)} | "
+                  f"{gc_text} | misses {data.get('hidden_misses')} | "
                   f"readout '{report['readouts'][label]}'", flush=True)
 
 
@@ -315,11 +506,16 @@ def main():
                         help='the output-rate signal preference (default: follow the device)')
     parser.add_argument('--no-pacing', action='store_true',
                         help='turn off display pacing for audio (qt_app.PACE_FOR_AUDIO), to compare')
+    parser.add_argument('--show', action='store_true',
+                        help='play the hidden_* scenarios with Hide off (the same scene on Show), to compare')
+    parser.add_argument('--fade', action='store_true',
+                        help='play the hidden_* scenarios with Hide and Change Fade, to compare with Instant')
     parser.add_argument('--glow-size', type=float, help='Glow size preference with GPU trace glow on (default: the app default)')
     parser.add_argument('--block-ms', type=float, help='playback block length in ms (default: the app value, 10), to compare')
     parser.add_argument('--repeat', type=int, default=1, help='runs per scenario (results keyed name, name#2…)')
     parser.add_argument('--json', type=Path)
     args = parser.parse_args()
+    if args.fade and args.show: parser.error('--fade cannot be combined with --show (--show turns Hide off)')
     try: sys.stdout.reconfigure(encoding='utf-8', errors='replace')
     except AttributeError: pass
     names = args.only.split(',') if args.only else list(SCENARIOS)

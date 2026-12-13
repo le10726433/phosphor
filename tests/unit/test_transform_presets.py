@@ -125,7 +125,7 @@ class TransformPresetFileTests(unittest.TestCase):
         self.assertEqual(read_transform_presets(path=self.path), {'Turn': preset})
         document = json.loads(self.path.read_text(encoding='utf-8'))
         self.assertEqual(document['format'], FORMAT)
-        self.assertEqual(document['version'], VERSION)
+        self.assertEqual(document['version'], 1)  # View-only presets retain the original file format.
         self.assertEqual(document['presets'][0]['preset'], preset.document())
 
     def test_stack_round_trip_append_and_replace(self):

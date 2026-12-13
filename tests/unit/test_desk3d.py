@@ -2,6 +2,7 @@
 import argparse
 import os
 import unittest
+from unittest import mock
 
 import numpy as np
 
@@ -9,6 +10,7 @@ os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 from PySide6.QtWidgets import QApplication
 
 from phosphor.display.phosphor import QUALITY_HIGH, QUALITY_LOW, QUALITY_MEDIUM, QUALITY_ULTRA
+from phosphor.editor import desk3d
 from phosphor.editor.desk3d import (
     CAMERA_PRESETS, LIGHTING_MODES, compute_crt_light_metrics,
 )
@@ -410,6 +412,167 @@ class Desk3DIntegrationTests(unittest.TestCase):
         finally:
             win.force_close = True
             win.close()
+
+
+class Desk3DQualityPolicyTests(unittest.TestCase):
+    """BS2: the bench's render policy per graphics quality tier and platform."""
+
+    def _controller(self, quality, platform, off=frozenset(), scale=None):
+        from types import SimpleNamespace
+        _app()
+        ctrl = desk3d.Desk3DController(SimpleNamespace(preferences={'graphics_quality': quality}))
+        ctrl._bench_off = frozenset(off)
+        ctrl._bench_scale = scale
+        patcher = mock.patch.object(desk3d, 'BENCH_PLATFORM', platform)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return ctrl
+
+    def test_windows_high_keeps_every_effect_and_the_mac_cuts_at_high(self):
+        full = desk3d.FULL_BENCH_QUALITY
+        win_high = desk3d.bench_quality(QUALITY_HIGH, 'win32')
+        self.assertEqual(win_high, full._replace(csm_splits=1, minor_shadows='lamp'))
+        self.assertEqual(desk3d.bench_quality(QUALITY_ULTRA, 'win32'), full)
+        self.assertEqual(desk3d.bench_quality(QUALITY_ULTRA, 'darwin'), full)
+        self.assertEqual(full.scale_cap, 0.0)
+        self.assertTrue(full.ssao and full.ssr and full.dof and full.glow and full.shadows)
+        mac_high = desk3d.bench_quality(QUALITY_HIGH, 'darwin')
+        self.assertEqual(mac_high.scale_cap, 1.5)
+        self.assertFalse(mac_high.ssao or mac_high.ssr or mac_high.dof or mac_high.glow)
+        self.assertGreater(mac_high.bounce_interval, 0.0)
+        self.assertTrue(mac_high.shadows)
+        for platform in ('win32', 'darwin'):
+            medium = desk3d.bench_quality(QUALITY_MEDIUM, platform)
+            low = desk3d.bench_quality(QUALITY_LOW, platform)
+            self.assertEqual(medium.scale_cap, 1.0)
+            self.assertFalse(medium.ssao or medium.ssr or medium.dof or medium.glow)
+            self.assertEqual(medium.minor_shadows, 'none')
+            self.assertTrue(medium.shadows)
+            self.assertFalse(low.shadows)
+        self.assertEqual(desk3d.bench_quality('bogus', 'darwin'), mac_high)
+
+    def test_render_scale_override_parses_a_bounded_number(self):
+        parse = desk3d.bench_scale_override
+        self.assertEqual(parse({'PHOSPHOR_BENCH_SCALE': '1.5'}), 1.5)
+        self.assertIsNone(parse({}))
+        self.assertIsNone(parse({'PHOSPHOR_BENCH_SCALE': ''}))
+        with mock.patch('sys.stderr'):
+            self.assertIsNone(parse({'PHOSPHOR_BENCH_SCALE': 'x'}))
+            self.assertIsNone(parse({'PHOSPHOR_BENCH_SCALE': '9'}))
+        self.assertIn('csm', desk3d.BENCH_SWITCH_NAMES)
+        self.assertIn('minor_shadows', desk3d.BENCH_SWITCH_NAMES)
+
+    def test_controller_properties_follow_the_tier_and_the_debug_switches(self):
+        ctrl = self._controller(QUALITY_HIGH, 'darwin')
+        self.assertEqual(ctrl.renderScaleCap, 1.5)
+        self.assertFalse(ctrl.aoOn or ctrl.ssrOn or ctrl.glowOn or ctrl.dofOn)
+        self.assertTrue(ctrl.shadowsOn and ctrl.minorShadows and ctrl.liveBounce)
+        ctrl = self._controller(QUALITY_HIGH, 'win32')
+        self.assertEqual(ctrl.renderScaleCap, 0.0)
+        self.assertTrue(ctrl.aoOn and ctrl.ssrOn and ctrl.glowOn and ctrl.dofOn)
+        self.assertEqual((ctrl.aoSampleRate, ctrl.overheadSplits), (3, 1))
+        self.assertTrue(ctrl.minorShadows)
+        ctrl._fluorescent_on = True
+        self.assertFalse(ctrl.minorShadows)  # High: no small-prop casters under the overhead light.
+        ctrl._fluorescent_on = False
+        ctrl.toggleRaytracing()
+        self.assertFalse(ctrl.aoOn)  # R still turns SSAO off.
+        ctrl = self._controller(QUALITY_ULTRA, 'win32', off={'retina', 'ssr', 'csm', 'minor_shadows', 'shadows'})
+        self.assertEqual(ctrl.renderScaleCap, 1.0)
+        self.assertFalse(ctrl.ssrOn or ctrl.minorShadows or ctrl.shadowsOn)
+        self.assertEqual(ctrl.overheadSplits, 0)
+        self.assertEqual(self._controller(QUALITY_ULTRA, 'darwin', scale=1.5).renderScaleCap, 1.5)
+        ctrl = self._controller(QUALITY_LOW, 'win32')
+        self.assertEqual(ctrl.renderScaleCap, 1.0)
+        self.assertFalse(ctrl.shadowsOn or ctrl.minorShadows)
+
+    def test_crt_bounce_light_updates_at_ten_hertz_below_full_quality(self):
+        ang = np.linspace(0.0, 2.0 * np.pi, 256, dtype=np.float32)
+        sig = np.column_stack([0.8 + 0.1 * np.cos(ang), 0.1 * np.sin(ang)])
+        ctrl = self._controller(QUALITY_HIGH, 'darwin')
+        start = ctrl.crtCentroidX
+        ctrl.update_crt_light(sig, elapsed=0.05)
+        self.assertEqual(ctrl.crtCentroidX, start)  # Not yet: 50 ms of a 100 ms interval.
+        ctrl.update_crt_light(sig, elapsed=0.05)
+        self.assertGreater(ctrl.crtCentroidX, start)
+        ctrl = self._controller(QUALITY_HIGH, 'win32')
+        ctrl.update_crt_light(sig, elapsed=0.05)
+        self.assertGreater(ctrl.crtCentroidX, start)  # Every frame at full quality.
+        ctrl = self._controller(QUALITY_ULTRA, 'win32', off={'bounce'})
+        ctrl.update_crt_light(sig, elapsed=0.5)
+        self.assertEqual(ctrl.crtCentroidX, start)  # The BS1 switch still freezes it.
+
+
+class Desk3DSsrDofTests(unittest.TestCase):
+    """The Scope and Controls cameras run SSR and depth of field as one effect (ssrDofEffect).
+
+    ExtendedSceneEnvironment's own DoF after a user effect, with glow on, frees and resizes an
+    effect texture mid-frame in Qt 6.10, which crashed Direct3D 11 (P3, 0.93.8-dev)."""
+
+    def test_qt_dof_shaders_are_present_once_the_helpers_load(self):
+        from PySide6.QtCore import QUrl
+        from PySide6.QtQml import QQmlComponent, QQmlEngine
+        _app()
+        engine = QQmlEngine()
+        component = QQmlComponent(engine)
+        component.setData(b'import QtQuick\nimport QtQuick3D\nimport QtQuick3D.Helpers\n'
+                          b'Item { ExtendedSceneEnvironment {} }\n', QUrl('ssr_dof_probe.qml'))
+        item = component.create()
+        self.addCleanup(engine.deleteLater)
+        self.assertIsNotNone(item, component.errors())
+        self.assertTrue(desk3d.qt_dof_shaders_available(), desk3d.QT_DOF_SHADERS)
+
+    def _bench(self):
+        from PySide6.QtCore import QObject, Q_RETURN_ARG, QMetaObject
+        from PySide6.QtQuick import QQuickItem
+        app = _app()
+        opts = argparse.Namespace(scene=None, ready_file=None, workspace='Sandbox', skip_recovery=True)
+        win = Window(opts)
+        self.addCleanup(win.close)
+        self.addCleanup(win.release_views)
+        self.addCleanup(win.set_desk3d, False)
+        win.apply_preferences(dict(win.preferences, graphics_quality=QUALITY_ULTRA))
+        win.set_desk3d(True)
+        app.processEvents()
+        host = win.desk3d_host
+        self.assertEqual(host.component.errors(), [])
+        view = host.root_item.findChild(QQuickItem, 'benchView3d')
+        env = host.root_item.findChild(QObject, 'benchEnvironment')
+        self.assertIsNotNone(env)
+
+        def state():
+            app.processEvents()
+            effects = QMetaObject.invokeMethod(host.root_item, 'benchEffects', Q_RETURN_ARG('QVariant'))
+            effects = effects.toVariant() if hasattr(effects, 'toVariant') else effects
+            return (tuple(effects), bool(env.property('depthOfFieldEnabled')))
+        return host.controller, state
+
+    def test_close_up_cameras_run_ssr_and_dof_as_one_effect(self):
+        ctrl, state = self._bench()
+        self.assertTrue(ctrl.ssrOn and ctrl.dofOn and ctrl.glowOn)
+        self.assertTrue(ctrl.ssrDofMerged)
+        self.assertEqual(state(), (('ssrEffect',), False))  # Desk: no depth of field at all.
+        for preset in (1, 2):  # Scope and Controls: DoF inside ssrDofEffect, none in the environment.
+            ctrl.setCameraPreset(preset)
+            self.assertEqual(state(), (('ssrDofEffect',), False))
+        ctrl.clickNotepad()
+        self.assertEqual(state(), (('ssrEffect',), False))  # The notepad close-up has no DoF.
+        ctrl.closeNotepad()
+        self.assertEqual(state(), (('ssrDofEffect',), False))
+        ctrl._bench_off = frozenset({'ssr'}); ctrl.stateChanged.emit()
+        self.assertEqual(state(), ((), True))  # No SSR: the environment's own DoF, which never crashed.
+        ctrl._bench_off = frozenset({'dof'}); ctrl.stateChanged.emit()
+        self.assertEqual(state(), (('ssrEffect',), False))
+        ctrl._bench_off = frozenset(); ctrl.stateChanged.emit()
+        self.assertEqual(state(), (('ssrDofEffect',), False))
+
+    def test_a_qt_without_the_dof_shaders_falls_back_to_the_environment_dof(self):
+        with mock.patch.object(desk3d, 'qt_dof_shaders_available', return_value=False):
+            ctrl, state = self._bench()
+            ctrl.setCameraPreset(1)
+            self.assertFalse(ctrl.ssrDofMerged)
+            self.assertEqual(state(), (('ssrEffect',), True))
+        self.assertTrue(ctrl.ssrDofMerged)  # A later read checks again (only True is cached).
 
 
 if __name__ == '__main__':

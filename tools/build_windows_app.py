@@ -125,6 +125,8 @@ def build():
         '--hidden-import', 'mido.backends.rtmidi',
         '--hidden-import', 'numba',
         '--hidden-import', 'scipy.signal',
+        # The Video Tracer imports OpenCV lazily (only when its window opens).
+        '--hidden-import', 'cv2',
         '--collect-data', 'soundfile', '--collect-binaries', 'soundfile',
         '--collect-data', '_soundfile_data', '--collect-binaries', '_soundfile_data',
         # Nothing uses Tk, and the macOS capture helper is not part of the Windows app.

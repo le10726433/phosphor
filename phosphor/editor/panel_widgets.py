@@ -1,10 +1,44 @@
 """Side panel widgets that stretch with the panel while text keeps one size (UI2)."""
-from PySide6.QtCore import Qt, QSize, QRect
+from PySide6.QtCore import Qt, QEvent, QSize, QRect
 from PySide6.QtGui import QPainter
 from PySide6.QtWidgets import QLabel, QLayout, QSizePolicy, QStyleOption
 
 from phosphor.editor.layout_metrics import CAPTION_WIDTH, CAPTION_MIN
 from phosphor.editor.paint_guard import guarded_paint
+
+
+class WrappedCaption(QLabel):
+    """A word-wrapped caption that keeps the height its lines need at its real width.
+
+    A layout that doesn't pass height-for-width down (a plain page in a tab or stacked widget) gives a
+    wrapped QLabel its size-hint height and clips the extra lines when the label is narrow or the font is
+    larger (macOS, scale 1.5). Raising the minimum height to heightForWidth on every resize makes any
+    layout keep the room (HF5: Preferences › Scroll & trackpad, Browser › Transforms).
+    """
+    def __init__(self, text='', parent=None):
+        super().__init__(text, parent)
+        self.setWordWrap(True)
+        policy = QSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        policy.setHeightForWidth(True)
+        self.setSizePolicy(policy)
+        self.setMinimumWidth(0)
+
+    def fit_height(self):
+        if self.width() <= 0: return
+        height = self.heightForWidth(self.width())
+        if height > 0 and height != self.minimumHeight(): self.setMinimumHeight(height)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.fit_height()
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() in (QEvent.Type.FontChange, QEvent.Type.StyleChange): self.fit_height()
+
+    def setText(self, text):
+        super().setText(text)
+        self.fit_height()
 
 
 class InlineCaption(QLabel):

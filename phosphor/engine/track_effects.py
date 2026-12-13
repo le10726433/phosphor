@@ -158,7 +158,7 @@ def _bound(effect, name, extreme):
     bound = min if extreme == 'low' else max
     values = [effect_value(effect, name)]
     field = _field(effect, name)
-    values.extend(from_lane(field, v) for _, v, _ in effect_lane(effect, name))
+    values.extend(from_lane(field, v) for p in effect_lane(effect, name) for v in (p[1], *p[3:]))
     return bound(values)
 
 
@@ -257,7 +257,7 @@ class _Processor:
     def delay_bucket(self):
         field = _field(self.effect, 'time')
         time = effect_value(self.effect, 'time')
-        lane_max = max((v for _, v, _ in effect_lane(self.effect, 'time')), default=0.)
+        lane_max = max((v for p in effect_lane(self.effect, 'time') for v in (p[1], *p[3:])), default=0.)
         # Compare each value in its own units so a log-lane round trip at 125 ms
         # cannot push the delay into the 250 ms bucket.
         return next(ms for ms in (62.5, 125, 250, 500, 1000, 2000)

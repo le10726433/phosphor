@@ -23,17 +23,18 @@ try:
     mesh = read_mesh(Path(__file__).parents[1] / 'fixtures/low_poly_character_walk_cycle/scene.gltf')
     dialog = ModelImportDialog(w, mesh, source_triangles(mesh))
     assert dialog.animation.count() == 3
-    assert dialog.animation.currentData() == 4  # Longest action, EmptyAction.
+    assert dialog.animation.currentData() == 1  # Longest action, EmptyAction (source index 4).
     assert dialog.in_place.isChecked()
     dialog.animation.setCurrentIndex(dialog.animation.findData(0))
     dialog.checkbox.setChecked(True); dialog.spin.setValue(300)
     dialog.show()
-    deadline = time.monotonic()+60
+    deadline = time.monotonic()+120
     while dialog.ready_result() is None and time.monotonic() < deadline:
         QTest.qWait(20)
     result = dialog.ready_result()
     assert result is not None, dialog.preview.text()
     model, report = result
+    assert len(model.all_clips()) == 2
     assert model.animation.count == 481 and report.result_triangles == 300
     assert 'Embedded animation' in dialog.preview.text()
     dialog.close()

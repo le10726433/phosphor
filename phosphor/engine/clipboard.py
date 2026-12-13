@@ -13,6 +13,14 @@ from phosphor.engine.automation import (
 )
 from phosphor.engine.audio_clips import MAX_AUDIO_CLIPS, MAX_AUDIO_TRACKS, resolve_audio_clip
 from phosphor.engine.audio_tracks import insert_tracks
+from phosphor.engine.audio_clips import _validate_lane, TRACK_LANE_SECONDS
+from phosphor.engine.track_effects import EFFECTS
+from phosphor.engine import switch_lane, beam_lanes
+
+
+def _validate_beam_nodes(points, space):
+    name = 'flash_color' if space == 'beam-color' else space.split(':', 1)[1]
+    beam_lanes.validate_beam(((name, beam_lanes.BeamLane(points)),))
 from phosphor.storage.app_files import scene_document, scene_from_document
 from phosphor.storage.project_files import (PROJECT_VERSION, TRACK_EFFECT_FIELDS, TRACK_MIX_FIELDS, audio_clip_document,
                                             audio_clip_from_document, track_from_document, track_mix_document)
@@ -37,9 +45,9 @@ def _keys(value, required, optional=()):
         raise ValueError('Missing or unsupported clipboard fields.')
 
 
-def _scene(value, notices=None):
+def _scene(value, notices=None, clip=True):
     try:
-        return scene_from_document(value, notices=notices)
+        return scene_from_document(value, notices=notices, clip=clip)
     except Exception as error:
         raise ValueError(f'Invalid clipboard scene: {error}') from error
 
@@ -55,19 +63,27 @@ def _lanes(item):
 
 
 def _validate(payload, kind=None, notices=None):
-    _keys(payload, ('format', 'version', 'kind'), ('notes', 'clips', 'nodes', 'tracks'))
+    _keys(payload, ('format', 'version', 'kind'), ('notes', 'clips', 'nodes', 'tracks', 'space'))
     selected = payload['kind']
     if (payload['format'] != FORMAT or type(payload['version']) is not int
             or payload['version'] != VERSION or selected not in ('notes', 'clips', 'nodes', 'tracks')
             or (kind is not None and selected != kind)):
         raise ValueError('Unsupported clipboard format, version or kind.')
-    _keys(payload, ('format', 'version', 'kind', selected))
+    _keys(payload, ('format', 'version', 'kind', selected), ('space',) if selected == 'nodes' else ())
     items = payload[selected]
     limit = {'notes': MAX_NOTES, 'clips': MAX_CLIPS, 'nodes': MAX_POINTS, 'tracks': MAX_AUDIO_TRACKS}[selected]
     if not isinstance(items, list) or not 0 < len(items) <= limit:
         raise ValueError('Invalid clipboard item count.')
     if selected == 'nodes':
-        read_points(items, 'Clipboard nodes')
+        space = payload.get('space', 'gain')
+        spaces = {'gain', 'switch', 'clip-gain', 'pan', 'phase', 'delay',
+                  'beam:intensity', 'beam:decay_time', 'beam-color'} | {
+            f'effect:{kind}.{field.name}' for kind, spec in EFFECTS.items() for field in spec.fields if field.low is not None}
+        if not isinstance(space, str) or space not in spaces: raise ValueError('Invalid node space.')
+        if space == 'switch': switch_lane.validate_switch(tuple(tuple(p) if isinstance(p, list) else p for p in items), 'Clipboard nodes')
+        elif space == 'gain': read_points(items, 'Clipboard nodes')
+        elif space.startswith('beam'): _validate_beam_nodes(tuple(tuple(p) if isinstance(p, list) else p for p in items), space)
+        else: _validate_lane(tuple(tuple(p) if isinstance(p, list) else p for p in items), 'Clipboard nodes')
         if items[0][0] != 0:
             raise ValueError('Clipboard nodes must begin at zero.')
     elif selected == 'tracks':
@@ -174,10 +190,15 @@ def paste_tracks(project, payload, at=None):
     return insert_tracks(project, tracks, tuple(resolved), at)
 
 
-def copy_nodes(points, indices):
-    validate_points(points, 'Clipboard nodes')
-    nodes = sorted(_selection(points, indices))
-    return _payload('nodes', [[p[0] - nodes[0][0], *p[1:]] for p in nodes])
+def copy_nodes(points, indices, space='gain'):
+    if space == 'switch': switch_lane.validate_switch(points, 'Clipboard nodes')
+    elif space == 'gain': validate_points(points, 'Clipboard nodes')
+    elif space.startswith('beam'): _validate_beam_nodes(points, space)
+    else: _validate_lane(points, 'Clipboard nodes')
+    nodes = sorted(_selection(points, indices), key=lambda p: p[0])
+    return _validate(dict(format=FORMAT, version=VERSION, kind='nodes',
+                          nodes=[[p[0] - nodes[0][0], *p[1:]] for p in nodes],
+                          **({'space': space} if space != 'gain' else {})))
 
 
 def to_text(payload):
@@ -256,6 +277,7 @@ def paste_clips(project, payload, beat):
 def paste_nodes(points, payload, beat, length):
     validate_points(points, 'Automation nodes')
     _validate(payload, 'nodes')
+    if payload.get('space', 'gain') != 'gain': raise ValueError('Expected gain nodes.')
     beat, length = _number(beat), _number(length)
     if not 0 <= length <= MAX_BEATS:
         raise ValueError('Invalid lane length.')
@@ -268,6 +290,56 @@ def paste_nodes(points, payload, beat, length):
     validate_points(result, 'Automation nodes')
     beats = {p[0] for p in pasted}
     return result, tuple(i for i, p in enumerate(result) if p[0] in beats)
+
+
+def paste_beam_nodes(points, payload, beat, length, space):
+    _validate(payload, 'nodes')
+    if payload.get('space') != space: raise ValueError('Incompatible beam nodes.')
+    if space not in ('beam:intensity', 'beam:decay_time', 'beam-color'): raise ValueError('Expected beam nodes.')
+    if points: _validate_beam_nodes(points, space)
+    beat, length = _number(beat), _number(length)
+    if not 0 <= length <= MAX_BEATS: raise ValueError('Invalid lane length.')
+    pasted = tuple((beat + p[0], *p[1:]) for p in payload['nodes'] if 0 <= beat + p[0] <= length)
+    if not pasted: raise ValueError('There is no room for the beam nodes there.')
+    first, last = pasted[0][0], pasted[-1][0]
+    result = tuple(sorted(tuple(p for p in points if not first - 1e-9 <= p[0] <= last + 1e-9) + pasted, key=lambda p: p[0]))
+    _validate_beam_nodes(result, space)
+    times = {p[0] for p in pasted}
+    return result, tuple(i for i, p in enumerate(result) if p[0] in times)
+
+
+def paste_audio_nodes(points, payload, seconds, limit):
+    _validate_lane(points, 'Audio lane')
+    _validate(payload, 'nodes')
+    if payload.get('space', 'gain') in ('gain', 'switch') or payload.get('space', '').startswith('beam'): raise ValueError('Expected audio nodes.')
+    seconds, limit = _number(seconds), _number(limit)
+    if not 0 <= limit <= TRACK_LANE_SECONDS: raise ValueError('Invalid lane length.')
+    pasted = tuple((seconds + p[0], *p[1:]) for p in payload['nodes'] if 0 <= seconds + p[0] <= limit)
+    if not pasted: raise ValueError('There is no room for the automation nodes there.')
+    first, last = pasted[0][0], pasted[-1][0]
+    result = tuple(sorted(tuple(p for p in points if not first - 1e-9 <= p[0] <= last + 1e-9) + pasted,
+                          key=lambda p: p[0]))
+    _validate_lane(result, 'Audio lane')
+    times = {p[0] for p in pasted}
+    return result, tuple(i for i, p in enumerate(result) if p[0] in times)
+
+
+def paste_switch_nodes(points, payload, beat, length):
+    """Paint states up to the final node's span marker; a lone node holds to the clip end."""
+    switch_lane.validate_switch(points, 'On/Off lane')
+    _validate(payload, 'nodes')
+    if payload.get('space', 'gain') != 'switch': raise ValueError('Expected On/Off nodes.')
+    beat, length = _number(beat), _number(length)
+    if not 0 <= beat < length <= MAX_BEATS: raise ValueError('The playhead is outside the clip.')
+    nodes = payload['nodes']
+    result = tuple(points)
+    for i, point in enumerate(nodes):
+        start = beat + point[0]
+        end = beat + nodes[i+1][0] if i+1 < len(nodes) else (length if len(nodes) == 1 else start)
+        if start < length and end > start:
+            result = switch_lane.paint(result, start, min(end, length), point[1] == 1)
+    switch_lane.validate_switch(result, 'On/Off lane')
+    return result
 
 
 def describe(payload):

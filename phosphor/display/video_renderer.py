@@ -7,7 +7,7 @@ from PySide6.QtQuick import QQuickWindow, QQuickRenderControl, QQuickRenderTarge
 from phosphor.display.crt_theme import PALETTES
 from phosphor.display.qt_scope import GpuScope
 from phosphor.display.qt_phosphor import PhosphorLayer
-from phosphor.display.frame_step import step_display
+from phosphor.display.frame_step import step_display, line_trace_values
 from phosphor.display.trace_interpolation import interpolate_trace
 from phosphor.engine.video_export import frame_ranges
 from phosphor.display.export_nv12 import Nv12Pass, nv12_possible
@@ -17,7 +17,8 @@ _closed_layers = []
 
 
 class VideoRenderer:
-    def __init__(self, preferences, width, height, fps, samples, rate=48000, nv12=False):
+    def __init__(self, preferences, width, height, fps, samples, rate=48000, nv12=False, beam_at=None):
+        self.beam_at = beam_at
         self.preferences = dict(preferences); self.width, self.height = width, height
         self.fps, self.samples = fps, np.asarray(samples)
         self.ranges = list(frame_ranges(len(samples), rate, fps)); self.next_frame = 0
@@ -60,7 +61,14 @@ class VideoRenderer:
         if k != self.next_frame: raise ValueError('Render frames in sample-clock order, starting at zero.')
         start, end = self.ranges[k]
         signal = interpolate_trace(self.samples[max(0, start-1):end], self.preferences['trace_interpolation'])
-        step_display(self, self.preferences, signal, end-start, 1/self.fps)
+        beam = self.beam_at(k / self.fps) if self.beam_at is not None else None
+        if self.beam_at is not None:
+            # Restore preferences at gaps and clip boundaries before this frame's overrides.
+            for key in ('glow_intensity', 'glow_decay'):
+                setattr(self.scope, key, self.preferences[key])
+            for key, value in line_trace_values(self.preferences, beam).items():
+                setattr(self.scope, key, value)
+        step_display(self, self.preferences, signal, end-start, 1/self.fps, beam=beam)
         self.scope.update()
         self.scope.frame_time = k / self.fps
 

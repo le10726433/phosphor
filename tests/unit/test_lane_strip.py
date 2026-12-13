@@ -2,10 +2,23 @@
 import unittest
 import phosphor  # noqa: F401
 from PySide6.QtCore import QRectF
-from phosphor.editor.lane_strip import LaneStrip, LaneItem, BLOCKS, LINE
+from phosphor.editor.lane_strip import LaneStrip, LaneItem, BLOCKS, LINE, segment_samples
 
 
 class LaneStripTests(unittest.TestCase):
+    def test_curve_sampling(self):
+        from phosphor.engine.audio_edit import lane_value
+        a = LaneItem(2., .1, curve=True, c1=.9, c2=.8)
+        b = LaneItem(5., .3)
+        samples = segment_samples(a, b)
+        self.assertEqual(len(samples), 25)
+        self.assertEqual(samples[0], (2., .1))
+        self.assertEqual(samples[-1], (5., .3))
+        points = ((2., .1, 'curve', .9, .8), (5., .3, 'linear'))
+        for seconds, value in samples:
+            self.assertAlmostEqual(value, lane_value(points, seconds))
+        self.assertGreater(samples[12][1], .6)
+
     def setUp(self):
         self.lane = LaneStrip(); self.lane.set_rect(QRectF(64, 100, 400, 60))
 

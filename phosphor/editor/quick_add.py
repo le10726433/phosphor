@@ -17,6 +17,7 @@ from phosphor.engine.transform_presets import BUILTIN_RECIPES
 from phosphor.engine.transforms import HELP as TRANSFORM_HELP, TRANSFORM_GROUPS
 from phosphor.engine.vector_text import TEXT_OBJECT
 from phosphor.engine.custom_shape import CUSTOM_OBJECT
+from phosphor.engine.video_trace import VIDEO_TRACE_OBJECT
 
 FILTER_ALL = 'All'
 FILTER_OBJECTS = 'Objects'
@@ -41,6 +42,7 @@ class QuickAddEntry:
 
 def collect_entries(function_panel=None, recurrence_panel=None, transform_panel=None):
     """Build the complete searchable catalog of objects, equation presets, transforms, and recipes."""
+    from phosphor.engine.script_object import SCRIPT_OBJECT
     entries = []
 
     # 1. Built-in 2D, 3D, Curves & Math/Generative Objects
@@ -57,9 +59,11 @@ def collect_entries(function_panel=None, recurrence_panel=None, transform_panel=
         (TEXT_OBJECT, 'Math & Generative · Vector Text', 'object', TEXT_OBJECT, 'text letters font'),
         (MATRIX_OBJECT, 'Math & Generative · Digital Rain', 'object', MATRIX_OBJECT, 'matrix rain glyphs animated'),
         (PARAMETRIC_OBJECT, 'Math & Generative · Blank x(t,s)', 'object', PARAMETRIC_OBJECT, 'parametric equation formula'),
+        (SCRIPT_OBJECT, 'Math & Generative · Script x(s,t,p)', 'object', SCRIPT_OBJECT, 'script python code program path function'),
         (RECURRENCE_OBJECT, 'Math & Generative · Blank x[n]', 'object', RECURRENCE_OBJECT, 'recurrence recursion attractor'),
         ('Custom shape…', 'Custom & Import · Shape Builder', 'object', CUSTOM_OBJECT, 'custom draw builder'),
         ('3D model…', 'Custom & Import · OBJ / STL / GLB', 'object', MODEL_OBJECT, 'import 3d mesh model'),
+        ('Video trace…', 'Custom & Import · Trace a video', 'object', VIDEO_TRACE_OBJECT, 'video trace movie outline animate'),
         ('SVG drawing…', 'Custom & Import · Vector SVG', 'svg', None, 'import svg vector'),
     ):
         entries.append(QuickAddEntry(label=name, badge=badge, bucket=FILTER_OBJECTS, action=action, payload=payload, keywords=kw, tooltip=badge))
@@ -107,14 +111,20 @@ def collect_entries(function_panel=None, recurrence_panel=None, transform_panel=
         ))
 
     # 3. Transforms, Built-in Recipes & User Saved Transforms
+    from phosphor.engine.transforms import SCENE_EXCLUDED
     for group_title, kinds in TRANSFORM_GROUPS:
         for kind in kinds:
+            # The object step comes first, so typing a kind and pressing Enter adds the object step.
             entries.append(QuickAddEntry(
                 label=kind, badge=f'Transform · {group_title}', bucket=FILTER_TRANSFORMS,
                 action='transform', payload=kind,
                 keywords=f'transform effect fx {group_title} {TRANSFORM_HELP.get(kind, "")}',
                 tooltip=TRANSFORM_HELP.get(kind, ''), needs_object=True,
             ))
+            if kind not in SCENE_EXCLUDED:
+                entries.append(QuickAddEntry(label=f'{kind} (scene)', badge='Scene transform', bucket=FILTER_TRANSFORMS,
+                                             action='scene_transform', payload=kind, keywords=f'scene transform {kind}',
+                                             tooltip=TRANSFORM_HELP.get(kind, '')))
     for name, preset in BUILTIN_RECIPES.items():
         chain = ' → '.join(t.kind for t in preset.transforms)
         entries.append(QuickAddEntry(

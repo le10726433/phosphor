@@ -27,9 +27,9 @@ def main():
         for name in ((args.scene,) if args.scene else SCENES):
             arrays.update({f'{name}__{key}': value for key, value in snapshot(name).items()})
         np.savez_compressed(GOLDEN, **arrays)
-        # Raised from 1.5 MB at 0.61.0 (14 scenes, 1.55 MB) and from 2 MB at 0.67.0 (19 scenes, 2.13 MB).
-        if GOLDEN.stat().st_size >= 3_000_000:
-            raise RuntimeError('Golden archive exceeds 3 MB')
+        # Raised from 1.5 MB at 0.61.0 (14 scenes, 1.55 MB), from 2 MB at 0.67.0 (19 scenes, 2.13 MB) and from 3 MB at 0.93.4 (26 scenes), and to 4.5 MB at 0.93.35 (HL1a hidden-line scenes), and to 5 MB at 0.93.40 (SC1a script template scenes).
+        if GOLDEN.stat().st_size >= 5_000_000:
+            raise RuntimeError('Golden archive exceeds 5 MB')
         print(f'Wrote {GOLDEN} ({GOLDEN.stat().st_size} bytes)')
         return 0
     if not GOLDEN.exists():

@@ -1,4 +1,5 @@
 """M2 On/Off lanes and clip mute: lane editing, evaluation, scene plan, files and exports."""
+from tests.unit.scene_versions import downgrade
 import json
 import math
 import tempfile
@@ -145,7 +146,7 @@ class ScenePlanTests(unittest.TestCase):
     def test_no_lanes_keep_the_exact_default_path(self):
         shapes = (self.a, replace(self.b, transforms=(new_transform('Rotate'),)))
         self.assertIs(posed_shapes(shapes, 1.)[1], shapes[1])
-        settings = Settings(source='Single tone', shapes=shapes)
+        settings = Settings(drive='frequency', shapes=shapes)
         times = np.arange(2400) / 48000
         on = replace(settings, shapes=(replace(self.a, lanes=(('on', sw.DEFAULT),), lane_clock=self.clock), shapes[1]))
         self.assertTrue(np.array_equal(render(times, settings)[2], render(times, on)[2]))
@@ -209,14 +210,14 @@ class FileTests(unittest.TestCase):
         self.assertIn('on', document['shapes'][0]['transforms'][0])
         self.assertNotIn('on', scene_document(Settings(shapes=(Shape(transforms=(new_transform('Mirror'),)),)), 'drawing', '')['shapes'][0]['transforms'][0])
         self.assertEqual(scene_from_document(document)[0].shapes, settings.shapes)
-        for older in (dict(document, version=20),):
+        for older in (downgrade(document, 20),):
             with self.assertRaises(ValueError): scene_from_document(older)
         bad = json.loads(json.dumps(document)); bad['shapes'][0]['lanes']['on'][1][1] = .5
         with self.assertRaises(ValueError): scene_from_document(bad)
 
     def test_older_scenes_open_with_everything_on(self):
         settings = Settings(shapes=(Shape(uid='a', transforms=(new_transform('Mirror'),)),))
-        document = json.loads(json.dumps(scene_document(settings, 'drawing', ''))); document['version'] = 20
+        document = json.loads(json.dumps(scene_document(settings, 'drawing', ''))); document = downgrade(document, 20)
         shapes = scene_from_document(document)[0].shapes
         self.assertEqual(shapes[0].lanes, ()); self.assertEqual(shapes[0].transforms[0].on, Param(1.))
 

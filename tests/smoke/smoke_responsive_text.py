@@ -10,6 +10,7 @@ from PySide6.QtTest import QTest
 from PySide6.QtCore import Qt, QPointF
 from dataclasses import replace
 from phosphor.editor import qt_app as q
+from phosphor.engine.frequency_drive import TONE_RANGE
 from phosphor.engine.audio_clips import AudioTrack
 from phosphor.engine.composition import COMPOSER
 from phosphor.engine.track_effects import EFFECTS, effect_value, new_effect, with_lane
@@ -59,20 +60,33 @@ def check_panels(style, mode):
                 check_fits(width,height,panel,name,section)
             if name==q.PANEL_INPUT:
                 with patch.object(w,'refresh_ports'):
-                    for source in (*q.SOURCES,q.MIDI_SOURCE):
+                    source_box=w.parameters['source']
+                    for source in (source_box.itemText(i) for i in range(source_box.count())):
                         w.edit('source',source);check_fits(width,height,panel,name,source)
                         assert w.tempo_panel.isVisible()==(source in (q.SCALE_NAME,q.MIDI_FILE_SOURCE)),source
-                        assert w.live_panel.isVisible()==(source==q.MIDI_SOURCE) and w.tone_note.isVisible()==(source==q.TONE_SOURCE) and not w.tone_panel.isVisible()
+                        assert w.live_panel.isVisible()==(source==q.MIDI_SOURCE) and w.tone_note.isVisible()==(source==q.FREQUENCY_SOURCE) and not w.tone_panel.isVisible()
                 w.edit('source',q.SCALE_NAME)
+    # Hidden lines and its approximation note fit every Objects panel size too.
+    w.add_object('Cube');w.transform_panel.add('Fourier');w.edit('hidden_lines',True)
+    w.show_panel(q.PANEL_SCENE);w.scene_sections.setCurrentIndex(0)
+    for width,height,panel in ((1000,700,PANEL_RANGE[0]),(1000,700,PANEL_DEFAULT),(1220,840,PANEL_DEFAULT),(1600,1000,PANEL_DEFAULT),(1600,1000,PANEL_RANGE[1])):
+        w.resize(width,height);QTest.qWait(50);w.set_panel_width(panel);QTest.qWait(50)
+        assert w.hidden_lines_panel.isVisible() and w.hidden_lines_note.isVisible()
+        assert w.hidden_change.isVisible() and w.hidden_change.isEnabled()
+        check_fits(width,height,panel,'Hidden lines')
+    w.shape_action('remove');QTest.qWait(30)  # Back to the circle, whose Map rows are checked below.
+    assert w.scene.shape.solid=='Tilting circle',w.scene.shape.solid
+    w.resize(1000,700);QTest.qWait(50);w.set_panel_width(PANEL_DEFAULT);QTest.qWait(50)  # The state the checks below start from.
     # UI1: the equation and recurrence help lines (and T5's Variables row) are never clipped.
-    for kind,panel in (('Parametric equation',w.function_panel),(q.RECURRENCE_OBJECT,w.recurrence_panel)):
+    for kind,panel in (('Parametric equation',w.function_panel),(q.RECURRENCE_OBJECT,w.recurrence_panel),(q.SCRIPT_OBJECT,w.script_panel)):
         w.resize(1000,700);w.show_panel(q.PANEL_SCENE);w.scene_sections.setCurrentIndex(0)
         next(a for a in w.add_button.menu().actions() if a.text()==kind).trigger();QTest.qWait(50)
         for width in (None,PANEL_RANGE[0],340,520,PANEL_RANGE[1]):  # The default, the narrowest, UI1's 340 (it scrolled sideways before UI2), wide, widest.
             if width:w.set_panel_width(width)
             check_fits(1000,700,kind,width)
             QTest.qWait(30)
-            check_label_fits(panel.findChild(QLabel,'function_help'),kind,width,viewport=w.panels[q.PANEL_SCENE].viewport())
+            label_name = 'script_help' if kind == q.SCRIPT_OBJECT else 'function_help'
+            check_label_fits(panel.findChild(QLabel,label_name),kind,width,viewport=w.panels[q.PANEL_SCENE].viewport())
         w.set_panel_width(PANEL_DEFAULT)
         w.scene_sections.setCurrentIndex(1);w.transform_panel.add_variable();QTest.qWait(50)
         check_fits(1000,700,kind,'Variables')
@@ -85,11 +99,11 @@ def check_panels(style, mode):
     w.resize(1000,700);w.show_panel(q.PANEL_SCENE);w.scene_sections.setCurrentIndex(1);QTest.qWait(50)
     assert w.transform_panel.editors['Map'][0].isVisible() and w.transform_panel.map_presets.isVisible();check_fits(1000,700,'Map')
     assert all(f.caption.width()>=f.caption.sizeHint().width() for f in w.transform_panel.editors['Map'][1])  # X′ Y′ Z′ unclipped.
-    w.edit('source',q.TONE_SOURCE);w.show_panel(q.PANEL_SCENE);w.scene_sections.setCurrentIndex(0)
-    assert w.tone_panel.isVisible() and w.parameters['tone_frequency'].isVisible()  # The scene's pitch lives with its objects.
-    tone=w.parameters['tone_frequency'];assert isinstance(tone,q.SliderInput)
-    tone.entry.setText('220');tone.typed();assert w.scene.settings.tone_frequency==220.
-    tone.slider.setValue(tone.slider.maximum());assert abs(w.scene.settings.tone_frequency-q.TONE_RANGE[1])<1e-6  # Log slider spans the range.
+    w.edit('source',q.FREQUENCY_SOURCE);w.show_panel(q.PANEL_SCENE);w.scene_sections.setCurrentIndex(0)
+    assert w.tone_panel.isVisible() and w.frequency_field.isVisible()  # The scene's pitch lives with its objects.
+    tone=w.frequency_field.slider;assert isinstance(tone,q.SliderInput)
+    tone.entry.setText('220');tone.typed();assert w.scene.settings.frequency.value==220.
+    tone.slider.setValue(tone.slider.maximum());assert abs(w.scene.settings.frequency.value-TONE_RANGE[1])<1e-6  # Log slider spans the range.
     assert w.shape_list.mapTo(w.sidebar,w.shape_list.rect().topLeft()).y()<w.tone_panel.mapTo(w.sidebar,w.tone_panel.rect().topLeft()).y()  # Object list stays on top.
     w.resize(1000,700);QTest.qWait(50);check_fits(1000,700,q.PANEL_SCENE,'tone')
     w.edit('source',q.SCALE_NAME);assert not w.tone_panel.isVisible()

@@ -51,6 +51,30 @@ with tempfile.TemporaryDirectory() as folder:
             view.scale, view.scroll = 40., 0.
             app.processEvents()
 
+            # Both button gestures open the same non-modal view menu; its look follows the lane.
+            view.set_audio_lane('gain'); app.processEvents()
+            assert view.audio_gain_button.text() == 'Gain ▾'
+            lane_width = view.audio_gain_button.width()
+            QTest.mouseClick(view.audio_gain_button, Qt.MouseButton.LeftButton); app.processEvents()
+            menu = view.audio_lane_menu
+            assert menu.isVisible() and view.audio_gain_button.isChecked()
+            assert [a.objectName() for a in menu.actions()] == ['audio_lane_gain', 'audio_lane_pan', 'audio_lane_phase']
+            assert [a.isChecked() for a in menu.actions()] == [True, False, False]
+            menu.actions()[1].trigger(); menu.hide(); app.processEvents()
+            assert view.roll_audio_lane == 'pan' and view.roll_audio_gain_lane
+            assert view.audio_gain_button.text() == 'Pan ▾' and view.audio_gain_button.width() == lane_width
+            view.audio_gain_button.customContextMenuRequested.emit(view.audio_gain_button.rect().center()); app.processEvents()
+            menu = view.audio_lane_menu
+            assert menu.isVisible() and [a.isChecked() for a in menu.actions()] == [False, True, False]
+            menu.actions()[2].trigger(); menu.hide(); app.processEvents()
+            assert view.audio_gain_button.text() == 'Phase ▾' and view.audio_gain_button.width() == lane_width
+            view.build_audio_lane_menu().actions()[2].trigger()
+            assert not view.roll_audio_gain_lane and not view.audio_gain_button.isChecked()
+            QTest.mouseClick(view.audio_gain_button, Qt.MouseButton.LeftButton); app.processEvents()
+            assert view.audio_lane_menu.isVisible() and not view.audio_gain_button.isChecked()
+            assert not any(a.isChecked() for a in view.audio_lane_menu.actions())
+            view.audio_lane_menu.hide()
+
             def steps(action, label=None):
                 view.setFocus(); w.commit_history(); size = w.history._index
                 action(); w.commit_history(); app.processEvents()
@@ -120,7 +144,7 @@ with tempfile.TemporaryDirectory() as folder:
             QTest.mousePress(view, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, node_at)
             QTest.mouseRelease(view, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, node_at)
             w.commit_history(); app.processEvents()
-            assert view.focus_kind == 'track-lane' and not view.track_picks
+            assert view.focus_kind == 'nodes' and not view.track_picks
             assert len(w.project.audio_tracks[0].pan_points) == 2, w.project.audio_tracks[0].pan_points
             steps(lambda: view.delete_selection(), 'Change audio track pan lane')
             assert len(w.project.audio_tracks) == 1 and len(w.project.audio_tracks[0].pan_points) == 1

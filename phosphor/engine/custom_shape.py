@@ -1,6 +1,7 @@
 """Immutable line/curve graphs and bounded deterministic stereo traversal."""
 from dataclasses import dataclass,replace
 from functools import lru_cache
+from collections import Counter
 import math
 import uuid
 import numpy as np
@@ -88,18 +89,34 @@ class Drawing:
             if math.dist(positions[edge[0]],positions[edge[1]])<1e-8:
                 raise ValueError('Line endpoints are too close together.')
         for curve in self.curves:
-            if not isinstance(curve,Curve) or not isinstance(curve.nodes,tuple) or curve.kind not in ('Arc','Semicircle','Spline','Circle') or type(curve.side) is not int or curve.side not in (-1,1):
+            if not isinstance(curve,Curve) or not isinstance(curve.nodes,tuple) or curve.kind not in ('Arc','Semicircle','Spline','Circle','Bezier') or type(curve.side) is not int or curve.side not in (-1,1):
                 raise ValueError('Invalid curve definition.')
             expected={'Arc':3,'Semicircle':2,'Circle':2}.get(curve.kind)
             if (expected is not None and len(curve.nodes)!=expected) or (curve.kind=='Spline' and not 2<=len(curve.nodes)<=MAX_NODES+1):
                 raise ValueError('Curve has an invalid number of defining points.')
             if any(type(i) is not int or i not in ids for i in curve.nodes):raise ValueError('Curve references a missing node.')
+            if curve.kind=='Bezier':
+                if curve.side!=1 or len(curve.nodes)<4 or (len(curve.nodes)-1)%3:
+                    raise ValueError('Invalid Bézier definition.')
+                anchors=curve.nodes[0::3];closed=anchors[0]==anchors[-1]
+                body=anchors[:-1] if closed else anchors
+                if (closed and len(anchors)<3) or len(set(body))!=len(body) or any(a==b for a,b in zip(anchors,anchors[1:])):
+                    raise ValueError('Bézier anchors must be distinct except at closure.')
+                for j in range(0,len(curve.nodes)-1,3):
+                    control=[positions[i] for i in curve.nodes[j:j+4]]
+                    if max(math.dist(a,b) for a in control for b in control)<1e-8:
+                        raise ValueError('Bézier segment is too small.')
+                continue
             if curve.kind in ('Arc','Semicircle','Circle') and len(set(curve.nodes))!=len(curve.nodes):raise ValueError('Curve defining points must be different.')
             for a,b in zip(curve.nodes,curve.nodes[1:]):
                 if math.dist(positions[a],positions[b])<1e-8:raise ValueError('Curve points are too close together.')
             if curve.kind=='Spline' and curve.nodes[0]==curve.nodes[-1] and len(curve.nodes)<4:
                 raise ValueError('A closed spline needs at least three different points.')
             if curve.kind=='Arc':arc_parameters([positions[i] for i in curve.nodes])
+        if any(c.kind=='Bezier' for c in self.curves):
+            uses=Counter(i for segment in self.segments for i in segment)
+            if any(uses[i]!=1 for i in bezier_handles(self)):
+                raise ValueError('Bézier handles must belong to exactly one segment.')
         if playable and not self.playable: raise ValueError('Draw at least one segment, then finish the stroke.')
         if self.guides or self.attachments:validate_metadata(self)
         if not isinstance(self.styles,tuple):raise ValueError('Drawing snapshots must use immutable tuples.')
@@ -124,6 +141,8 @@ class Drawing:
         except (TypeError,KeyError) as error: raise ValueError('Malformed custom shape data.') from error
 
     def move(self,node,x,y,join=None):
+        if join is not None and bezier_handles(self).intersection((node,join)):
+            raise ValueError('Bézier handles cannot be joined to other points.')
         if join is not None and join!=node:
             edges=[]
             for a,b in self.edges:
@@ -136,17 +155,31 @@ class Drawing:
         return replace(self,nodes=tuple((i,float(x),float(y)) if i==node else (i,a,b) for i,a,b in self.nodes)).validate()
 
     def delete(self,node):
-        curves=[]
+        if node in bezier_handles(self):raise ValueError('Delete the anchor point, not its handle.')
+        curves=[];removed={node}
         for c in self.curves:
             if node not in c.nodes:curves.append(c)
+            elif c.kind=='Bezier':
+                old_handles={i for j,i in enumerate(c.nodes) if j%3}
+                n=c.nodes;k=(len(n)-1)//3;i=n[0::3].index(node)
+                if n[0]==n[-1]:
+                    n=(*n[3*i:-1],*n[:3*i],node)
+                    remaining=(*n[3:-2],n[2],n[3]) if k>2 else ()
+                elif i==0:remaining=n[3:]
+                elif i==k:remaining=n[:-3]
+                else:remaining=(*n[:3*i-1],*n[3*i+2:])
+                if len(remaining)>=4:curves.append(replace(c,nodes=remaining))
+                kept_handles={v for j,v in enumerate(remaining) if j%3} if len(remaining)>=4 else set()
+                removed.update(old_handles-kept_handles)
             elif c.kind=='Spline':
                 closed=c.nodes[0]==c.nodes[-1]
                 body=c.nodes[:-1] if closed else c.nodes
                 body=tuple(i for i in body if i!=node)
                 if len(body)>=(3 if closed else 2):curves.append(replace(c,nodes=(*body,body[0]) if closed else body))
-        return replace(self,nodes=tuple(n for n in self.nodes if n[0]!=node),edges=tuple(e for e in self.edges if node not in e),curves=tuple(curves))
+        return replace(self,nodes=tuple(n for n in self.nodes if n[0] not in removed),edges=tuple(e for e in self.edges if node not in e),curves=tuple(curves))
 
     def detach(self,node,edge_index):
+        if node in bezier_handles(self):raise ValueError('Select an anchor point.')
         edge=self.segments[edge_index]
         if node not in edge: raise ValueError('Select an incident line.')
         fresh=max((n[0] for n in self.nodes),default=-1)+1
@@ -227,6 +260,10 @@ class Drawing:
         if not 0<=index<len(self.curves) or self.curves[index].kind!='Semicircle':raise ValueError('Select a semicircle to flip.')
         curves=list(self.curves);curves[index]=replace(curves[index],side=-curves[index].side)
         return replace(self,curves=tuple(curves))
+
+def bezier_handles(drawing):
+    """Stable IDs of controls that are not part of the traced anchor graph."""
+    return frozenset(i for c in drawing.curves if c.kind=='Bezier' for j,i in enumerate(c.nodes) if j%3)
 
 @lru_cache(maxsize=256)
 def paths(drawing):
@@ -346,7 +383,7 @@ def compiled(drawing):
     straight return trips; stereo cannot blank these moves.
     """
     drawing.validate(playable=True)
-    used={i for e in drawing.edges for i in e}|{i for c in drawing.curves for i in (c.nodes[1:] if c.kind=='Circle' else c.nodes)}
+    used={i for e in drawing.edges for i in e}|{i for c in drawing.curves for i in (c.nodes[1:] if c.kind=='Circle' else c.nodes[0::3] if c.kind=='Bezier' else c.nodes)}
     nodes=[n for n in drawing.nodes if n[0] in used]
     index={n[0]:i for i,n in enumerate(nodes)}
     vertices=[(x,y,0.) for _,x,y in nodes]
@@ -355,7 +392,8 @@ def compiled(drawing):
     paths(drawing) # validates the global tessellation budget before allocating
     for curve in drawing.curves:
         spans=curve_spans(curve.kind,tuple(positions[i] for i in curve.nodes),curve.side)
-        pairs=((curve.nodes[1],curve.nodes[1]),) if curve.kind=='Circle' else zip(curve.nodes,curve.nodes[1:])
+        anchors=curve.nodes[0::3] if curve.kind=='Bezier' else curve.nodes
+        pairs=((curve.nodes[1],curve.nodes[1]),) if curve.kind=='Circle' else zip(anchors,anchors[1:])
         for (a,b),points in zip(pairs,spans):
             previous=index[a]
             for x,y in points[1:-1]:

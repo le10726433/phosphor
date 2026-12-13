@@ -100,7 +100,7 @@ def complex_project(quick, automation='static', beats=96.):
                               transform_variables=(Variable('warp', .18, 0., 1., points=points() if automated else ()),),
                               plot=plot, path_start=start, path_trace=trace,
                               lanes=(('shape_size', points()),) if automated else ()))
-    settings = Settings(shapes=tuple(shapes), source='Single tone', tone_frequency=55.)
+    settings = Settings(shapes=tuple(shapes), drive='frequency', frequency=Param(55.))
     gains = tuple((key, points()) for key in ('drawing_gain', 'music_gain')) if automated else ()
     tempo = tuple((round(beats * f, 3), bpm) for f, bpm in ((.08, 100.), (.25, 144.), (.5, 108.), (.83, 120.)))
     return Project(notes=(Note(0., beats, 55),), clips=(Clip(0., beats, settings, lanes=gains),),

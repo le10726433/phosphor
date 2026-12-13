@@ -49,8 +49,8 @@ class MidiFileSourceTests(unittest.TestCase):
         self.folder.cleanup()
 
     def test_no_music_is_bundled(self):
-        from phosphor.audio.score_source import SCORE_FOLDER, TONE_SOURCE
-        self.assertEqual(SOURCES, (SCALE_NAME, MIDI_FILE_SOURCE, TONE_SOURCE))
+        from phosphor.audio.score_source import SCORE_FOLDER
+        self.assertEqual(SOURCES, (SCALE_NAME, MIDI_FILE_SOURCE))
         self.assertEqual(list(SCORE_FOLDER.glob('*.mid')), [])
 
     def test_file_tempo_gives_original_speed(self):

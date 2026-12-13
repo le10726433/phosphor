@@ -6,11 +6,12 @@ MAX_CYCLE_FRACTION = .25
 MIN_TURN_DEGREES = 30.
 
 
-def corner_positions(local, centers, cumulative):
+def corner_positions(local, centers, cumulative, hidden=None):
     points = local+centers
     delta = np.diff(points,axis=0)
     lengths = np.linalg.norm(delta,axis=1)
     edges = np.flatnonzero(lengths>1e-12)
+    if hidden is not None: edges = edges[~hidden[edges] & (np.diff(cumulative)[edges] > 0)]
     if len(edges)<2 or cumulative[-1]<=0: return np.empty(0)
     directions = delta[edges]/lengths[edges,None]
     cosines = np.sum(directions*np.roll(directions,1,axis=0),axis=1)

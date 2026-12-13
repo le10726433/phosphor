@@ -2,7 +2,7 @@
 model_object.model_from_mesh does the shared welding, crease reduction and normalizing.
 """
 import base64
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import binascii
 import json
 from pathlib import Path, PureWindowsPath
@@ -49,10 +49,13 @@ def up_axis_vertices(vertices, up_axis):
     return np.column_stack((points[:, 0], points[:, 2], -points[:, 1]))
 
 
-def model_from_source(mesh, simplify_to=None, progress=None, up_axis=None, animation=None, in_place=True):
+def model_from_source(mesh, simplify_to=None, progress=None, up_axis=None, animation=None, in_place=True, clips=None, fps=30.):
+    if clips:
+        return mesh.animation_source.clips_model(clips, animation, simplify_to, progress,
+                                                mesh.up_axis if up_axis is None else up_axis, in_place, fps)
     if animation is not None:
         return mesh.animation_source.model(animation, simplify_to, progress,
-                                           mesh.up_axis if up_axis is None else up_axis, in_place)
+                                           mesh.up_axis if up_axis is None else up_axis, in_place, fps=fps)
     vertices = up_axis_vertices(mesh.vertices, mesh.up_axis if up_axis is None else up_axis)
     return model_object.model_from_mesh(vertices, mesh.faces, mesh.lines,
                                         mesh.name, mesh.label, simplify_to, progress)
@@ -490,29 +493,122 @@ class AnimationSource:
             output.append(placed)
         return np.concatenate(output)
 
-    def bake(self, animation, in_place=True, up_axis='Y', duration=None):
+    def bake(self, animation, in_place=True, up_axis='Y', duration=None, *, fps=30.):
         from phosphor.engine.model_animation import MAX_FRAMES
         duration = self.animations[animation].duration if duration is None else duration
-        count = int(np.ceil(duration*30)) + 1
+        count = int(np.ceil(duration*fps)) + 1
         # The full mesh is import-only; still bound its allocation before baking.
         if count > MAX_FRAMES or count * sum(len(p) for _, p, _ in self.primitives) * 24 > 256*1024*1024:
             raise ValueError('Animation is too large to bake; shorten it before importing.')
-        return np.asarray([self.positions(animation, min(i/30., duration), in_place, up_axis)
+        return np.asarray([self.positions(animation, min(i/fps, duration), in_place, up_axis)
                            for i in range(count)])
 
-    def model(self, animation, simplify_to=None, progress=None, up_axis='Y', in_place=True, duration=None):
-        from dataclasses import replace
+    @staticmethod
+    def _fit_occluder(model, report, rest, frames, wireframes):
+        """Keep one surface topology within every clip's combined position budget."""
+        from phosphor.engine.model_animation import MAX_FRAME_BYTES
+        if not model.has_occluder: return model, report, [None]*len(frames)
+        note = report.occluder_note
+        if any(np.any(np.abs(f) > model_object.OCCLUDER_BOUND) for f in [rest, *frames]):
+            note = 'bounds'
+        else:
+            budget = min(MAX_FRAME_BYTES//(len(f)*6)-f.shape[1] for f in wireframes)
+            faces = model.occluder_faces
+            for attempt in range(3):
+                if len(rest) <= budget or not len(faces): break
+                if budget < 3: break
+                from phosphor.engine import mesh_simplify
+                target = min(len(faces)-1, 2*budget, max(4, len(faces)//(2**attempt)))
+                if target < 4: break
+                result = mesh_simplify.simplify(rest, faces, target, relax=True)
+                rest, faces = rest[result.kept_vertex_indices], result.faces
+                frames = [f[:, result.kept_vertex_indices] for f in frames]
+                note = 'simplified'
+            if 3 <= len(rest) <= budget and len(faces):
+                vertices, triangles = model_object.Model.encode_occluder(rest, faces)
+                return (replace(model, occluder_vertices=vertices, occluder_triangles=triangles),
+                        replace(report, occluder_triangles=len(faces), occluder_note=note), frames)
+            note = 'animation'
+        return (replace(model, occluder_vertices=b'', occluder_triangles=b''),
+                replace(report, occluder_triangles=0, occluder_note=note), [None]*len(frames))
+
+    def model(self, animation, simplify_to=None, progress=None, up_axis='Y', in_place=True, duration=None, *, fps=30.):
         from phosphor.engine.model_animation import ModelAnimation
-        frames = self.bake(animation, in_place, up_axis, duration)
-        used = []
+        frames = self.bake(animation, in_place, up_axis, duration, fps=fps)
+        used, occ = [], []
         model, report = model_object.model_from_mesh(frames[0], self.faces, self.lines,
-                                                    self.name, self.label, simplify_to, progress, used)
+                                                    self.name, self.label, simplify_to, progress, used, occ)
+        occ_frames = frames[:, occ]
         frames = frames[:, used]
         low, high = frames.min(axis=(0, 1)), frames.max(axis=(0, 1))
-        frames = frames - (low+high)/2
+        centre = (low+high)/2
+        frames = frames - centre
         radius = np.linalg.norm(frames, axis=2).max()
-        payload = ModelAnimation.from_frames(frames/radius, 30.,
-                         self.animations[animation].duration if duration is None else duration)
+        occ_frames = (occ_frames-centre)/radius
+        model, report, surfaces = self._fit_occluder(model, report, occ_frames[0], [occ_frames], [frames])
+        payload = ModelAnimation.from_frames(frames/radius, fps,
+                         self.animations[animation].duration if duration is None else duration,
+                         occluder_frames=surfaces[0])
+        payload = replace(payload, name=self.clip_name(animation))
+        if model.has_occluder:
+            vertices, triangles = model_object.Model.encode_occluder(payload.occluder.frames[0], model.occluder_faces)
+            model = replace(model, occluder_vertices=vertices, occluder_triangles=triangles)
         model = replace(model, vertices=tuple(tuple(float(x) for x in p) for p in payload.frames[0]), animation=payload)
+        model.validate()
+        return model, report
+
+    def clip_name(self, index):
+        """The stored clip name: the file's action name, at most 64 characters."""
+        return str(self.animations[index].name).strip()[:64]
+
+    def clips_model(self, indices, active, simplify_to=None, progress=None, up_axis='Y', in_place=True, fps=30.):
+        """Bake choices with shared rest-pose topology and one normalization frame."""
+        from phosphor.engine.model_animation import ModelAnimation, MAX_FRAME_BYTES
+        if not 1 <= len(indices) <= model_object.MAX_MODEL_CLIPS:
+            raise ValueError('Invalid model animation choices.')
+        if active is not None and (type(active) is not int or not 0 <= active < len(indices)):
+            raise ValueError('Invalid active model animation.')
+        if len(indices) == 1:
+            try:
+                model, report = self.model(indices[0], simplify_to, progress, up_axis, in_place, fps=fps)
+            except ValueError as error:
+                if '16 MB' not in str(error): raise
+                raise ValueError(f'Animation "{self.animations[indices[0]].name}" is too large to embed; choose fewer animations or a lower frame rate.') from error
+            return (model.with_active(None) if active is None else model), report
+        rest = self.positions(None, 0., False, up_axis)
+        used, occ = [], []
+        model, report = model_object.model_from_mesh(rest, self.faces, self.lines,
+                                                    self.name, self.label, simplify_to, progress,
+                                                    vertex_indices=used, occluder_indices=occ)
+        rest_occ = rest[occ]
+        rest = rest[used]
+        frames, occ_frames = [], []
+        for i in indices:
+            if (int(np.ceil(self.animations[i].duration*fps))+1)*len(used)*6 > MAX_FRAME_BYTES:
+                raise ValueError(f'Animation "{self.animations[i].name}" is too large to embed; choose fewer animations or a lower frame rate.')
+            if progress is not None:
+                progress.stage, progress.state = f'Baking animation {len(frames)+1} of {len(indices)}…', None
+            full = self.bake(i, in_place, up_axis, fps=fps)
+            occ_frames.append(full[:, occ])
+            frames.append(full[:, used])
+        low = np.minimum.reduce([rest.min(axis=0)] + [f.min(axis=(0, 1)) for f in frames])
+        high = np.maximum.reduce([rest.max(axis=0)] + [f.max(axis=(0, 1)) for f in frames])
+        centre = (low+high)/2
+        radius = max(np.linalg.norm(rest-centre, axis=1).max(),
+                     *(np.linalg.norm(f-centre, axis=2).max() for f in frames))
+        model, report, occ_frames = self._fit_occluder(model, report, (rest_occ-centre)/radius,
+                                      [(f-centre)/radius for f in occ_frames], frames)
+        clips = []
+        for i, f, surface in zip(indices, frames, occ_frames):
+            try:
+                clip = ModelAnimation.from_frames((f-centre)/radius, fps, self.animations[i].duration,
+                                                  occluder_frames=surface)
+            except ValueError as error:
+                if '16 MB' not in str(error): raise
+                raise ValueError(f'Animation "{self.animations[i].name}" is too large to embed; choose fewer animations or a lower frame rate.') from error
+            clips.append(replace(clip, name=self.clip_name(i)))
+        clips = tuple(clips)
+        model = replace(model, vertices=tuple(tuple(float(x) for x in p) for p in (rest-centre)/radius),
+                        clips=clips, animation=None if active is None else clips[active])
         model.validate()
         return model, report

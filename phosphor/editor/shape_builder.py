@@ -7,12 +7,13 @@ import numpy as np
 from PySide6.QtCore import Qt, Signal, QEvent, QMimeData, QPoint, QSignalBlocker
 from PySide6.QtGui import QColor, QKeySequence, QInputDevice
 from PySide6.QtWidgets import (QWidget,QVBoxLayout,QHBoxLayout,QLabel,QPushButton,
-    QLineEdit,QCheckBox,QDoubleSpinBox,QComboBox,QFileDialog,QApplication,QMenu,QMessageBox)
+    QLineEdit,QCheckBox,QDoubleSpinBox,QComboBox,QFileDialog,QApplication,QMenu,QMessageBox,QInputDialog)
 from PySide6.QtQuick import QQuickWindow,QSGNode
-from phosphor.engine.custom_shape import Drawing,Curve,compiled,paths,text_drawing,bold_preview,MAX_NODES,MAX_EDGES,CUSTOM_OBJECT
+from phosphor.engine.custom_shape import Drawing,Curve,compiled,paths,text_drawing,bold_preview,bezier_handles,MAX_NODES,MAX_EDGES,CUSTOM_OBJECT
 from phosphor.engine.stroke_style import set_style,style_of,MAX_BOLD,MAX_DEPTH
 from phosphor.engine.route_plan import ROUTE_OFF
-from phosphor.engine.curve_geometry import curve_spans
+from phosphor.engine.curve_geometry import curve_spans,pen_controls
+from phosphor.engine.drawing_edit import ALIGN_MODES,groups,align,distribute,fillet,chamfer,simplify_stroke
 from phosphor.display.qt_scope import GpuScope
 from phosphor.display.qt_geometry import stroke_triangles
 from phosphor.storage.app_files import atomic_json
@@ -28,6 +29,7 @@ BOX_WIDTH=DRAW_WIDTH/2
 TOOL_SHORTCUTS = {
     Qt.Key.Key_V: 'Select', Qt.Key.Key_L: 'Line', Qt.Key.Key_P: 'Polyline',
     Qt.Key.Key_A: 'Arc', Qt.Key.Key_S: 'Semicircle', Qt.Key.Key_B: 'Spline',
+    Qt.Key.Key_N: 'Pen', Qt.Key.Key_D: 'Freehand',
     Qt.Key.Key_C: 'Circle', Qt.Key.Key_T: 'Text',
 }
 TOOL_KEYS = {tool: QKeySequence(key).toString() for key, tool in TOOL_SHORTCUTS.items()}
@@ -127,6 +129,7 @@ class ConstructionCanvas(GpuScope):
         e=self.editor;drawing=e.drag_drawing or e.drawing
         nodes={i:(x,y) for i,x,y in drawing.nodes}
         nodes.update((i,(x,y)) for i,x,y in e.pending)
+        nodes.update((i,(x,y)) for i,x,y,out in e.pen)
         def lines_mesh(lines,width=1.):
             values=[stroke_triangles(line,width) for line in lines]
             return np.concatenate(values) if values else np.empty((0,2),dtype=np.float32)
@@ -183,6 +186,11 @@ class ConstructionCanvas(GpuScope):
         if selected:highlight_mesh=np.concatenate((highlight_mesh,*selected))
         self.upload(3,highlight_mesh,QColor(self.colors['accent']))
         ghost=[edges[k] for k in bold_indices if k<len(edges)]
+        for curve in drawing.curves:
+            if curve.kind=='Bezier':
+                for j in range(0,len(curve.nodes)-1,3):
+                    a,h,k,b=curve.nodes[j:j+4]
+                    ghost.extend((self.pixel([nodes[a],nodes[h]]),self.pixel([nodes[b],nodes[k]])))
         for k in guide_indices:
             if k<len(edges):ghost.extend(dashed_lines(edges[k]))
         points=[n[1:] for n in e.pending]
@@ -194,6 +202,18 @@ class ConstructionCanvas(GpuScope):
                     ghost.extend(self.pixel(p) for p in curve_spans(e.tool,tuple(tuple(p) for p in points)))
                 else:ghost.append(self.pixel(np.asarray(points)))
             except ValueError:ghost.append(self.pixel(np.asarray(points)))
+        if e.pen:
+            points=[(x,y) for i,x,y,out in e.pen];outs=[out for i,x,y,out in e.pen]
+            if e.hover_point is not None and np.linalg.norm(np.asarray(points[-1])-e.hover_point)>1e-8:
+                points.append(e.hover_point);outs.append(None)
+            try:
+                controls=pen_controls(points,outs,False)
+                ghost.extend(self.pixel(p) for p in curve_spans('Bezier',tuple(controls)))
+            except ValueError:ghost.append(self.pixel(np.asarray(points)))
+            if e.pen_drag is not None:
+                _,x,y,out=e.pen[e.pen_drag]
+                if out is not None:ghost.append(self.pixel([np.array((x,y))-out,np.array((x,y))+out]))
+        if e.freehand:ghost.append(self.pixel(np.asarray(e.freehand)))
         # Dashed connectors disclose stereo travel between disconnected strokes.
         if drawing.playable:
             try:
@@ -224,6 +244,8 @@ class ShapeBuilder(QWidget):
         self.alt_wheel_filter = _AltWheelFilter(self) if sys.platform != 'darwin' else None
         self.drawing=Drawing();self.last_applied=self.drawing
         self.past=[];self.future=[];self.pending=[];self.hover_point=None
+        self.pen=[];self.pen_drag=None;self.freehand=[]
+        self.ask_number=lambda title,label,value,low,high,decimals:QInputDialog.getDouble(self,title,label,value,low,high,decimals)
         self.selected=None;self.selected_edge=None;self.snap_target=None
         self.selected_segments=frozenset();self.box=None;self.box_base=frozenset()
         self.drag_segments=frozenset();self.drag_start=None;self.axis_lock=None
@@ -241,8 +263,8 @@ class ShapeBuilder(QWidget):
         self.live=QCheckBox('Live audition');self.live.setToolTip('Completed edits update the scene. Unfinished strokes and drags stay local.')
         self.live.toggled.connect(self.audition_changed);bar.addWidget(self.live)
         self.apply_button=QPushButton('Apply to scene');self.apply_button.clicked.connect(self.apply);bar.addWidget(self.apply_button)
-        tools=QHBoxLayout();outer.addLayout(tools);self.tools={}
-        for name in ('Select','Line','Polyline','Arc','Semicircle','Spline','Circle','Text'):
+        tools=QHBoxLayout();tools.setSpacing(4);outer.addLayout(tools);self.tools={}
+        for name in ('Select','Line','Polyline','Arc','Semicircle','Spline','Pen','Freehand','Circle','Text'):
             button=QPushButton(name);button.setCheckable(True);button.clicked.connect(lambda checked=False,n=name:self.set_tool(n))
             if name in TOOL_KEYS: button.setToolTip(f'{name} ({TOOL_KEYS[name]})')
             self.tools[name]=button;tools.addWidget(button)
@@ -330,7 +352,10 @@ class ShapeBuilder(QWidget):
         self.set_tool('Polyline');self.name.setText(drawing.name);self.refresh();self.fit()
 
     @property
-    def unapplied(self):return self.drawing!=self.last_applied or bool(self.pending) or self.drag_drawing is not None
+    def unfinished(self):return bool(self.pending or self.pen or self.freehand)
+
+    @property
+    def unapplied(self):return self.drawing!=self.last_applied or self.unfinished or self.drag_drawing is not None
 
     def set_colors(self,colors):
         self.canvas.colors=colors;self.view.setColor(QColor(colors['background']));self.canvas.update()
@@ -351,15 +376,15 @@ class ShapeBuilder(QWidget):
         self._refreshing=True;self.name.setText(self.drawing.name)
         self.undo_button.setEnabled(bool(self.past));self.redo_button.setEnabled(bool(self.future))
         minimum=3 if self.tool=='Arc' else 2
-        self.finish_button.setEnabled(len(self.pending)>=minimum);self.apply_button.setEnabled(self.drawing.playable and not self.pending and self.drag_drawing is None)
+        self.finish_button.setEnabled(len(self.pen)>=2 if self.tool=='Pen' else len(self.pending)>=minimum);self.apply_button.setEnabled(self.drawing.playable and not self.unfinished and self.drag_drawing is None)
         selected_kind=self.segment_kind(self.selected_edge)
         nodes=self.drawing.node_ids(self.selected_segments)
         matching=[g for g in self.drawing.guides if g.enabled and nodes.intersection(g.nodes)]
         single=bool(self.selected_segments) and self.drawing.connected((min(self.selected_segments),))==self.selected_segments
         blocker=QSignalBlocker(self.motion_role)
         self.motion_role.setChecked(bool(matching) or self.drawing.motion_path)
-        self.motion_role.setEnabled(single and not self.pending)
-        self.assign_button.setEnabled(bool(nodes) and not matching and not self.pending)
+        self.motion_role.setEnabled(single and not self.unfinished)
+        self.assign_button.setEnabled(bool(nodes) and not matching and not self.unfinished)
         self.radius_panel.setVisible(selected_kind=='Circle' and self.selected_edge is not None)
         if selected_kind=='Circle' and self.selected_edge is not None:
             curve=self.drawing.curves[self.selected_edge-len(self.drawing.edges)]
@@ -375,12 +400,12 @@ class ShapeBuilder(QWidget):
             if self.selected in segment:self.incident.addItem(f'{self.segment_kind(k)} {k+1}: {segment[0]} → {segment[-1]}',k)
         self.detach_button.setEnabled(self.incident.count()>1)
         self.flip_button.setEnabled(self.selected_edge is not None and selected_kind=='Semicircle' and self.selected is None)
-        self.delete_button.setEnabled(self.selected is not None or bool(self.selected_segments))
+        self.delete_button.setEnabled((self.selected is not None or bool(self.selected_segments)) and self.selected not in bezier_handles(self.drawing))
         style=style_of(self.drawing,self.selected_segments) if self.selected_segments else None
         self.style_panel.setVisible(bool(self.selected_segments))
         self.node_panel.setVisible(self.selected is not None or not self.selected_segments)
         for key,spin in self.style_spins.items():
-            spin.setEnabled(bool(self.selected_segments) and not self.pending)
+            spin.setEnabled(bool(self.selected_segments) and not self.unfinished)
             blocker=QSignalBlocker(spin);spin.setValue(getattr(style,key) if style is not None else 0.)
         self.text_panel.setVisible(self.tool=='Text')
         self.info.setText(f'{len(self.drawing.nodes)}/{MAX_NODES} nodes · {len(self.drawing.segments)}/{MAX_EDGES} segments\n'+('Live audition on' if self.live.isChecked() else 'Live audition off · Apply to hear edits'))
@@ -390,6 +415,8 @@ class ShapeBuilder(QWidget):
             'Semicircle':'Click the two diameter endpoints. Select the semicircle and use Flip side to reverse its bulge.',
             'Circle':'Click the center, then a point on the circumference. Select the circle to edit its radius.',
             'Spline':'Click the points the smooth curve passes through. Enter finishes; click the first point to close.',
+            'Pen':'Click to place corner points, or press and drag to pull out smooth handles. Enter finishes; click the first point to close.',
+            'Freehand':'Drag to draw. The stroke becomes a smooth curve when you let go; end near its start to close it.',
             'Text':'Type text and set its size, then click to place it. Letters become ordinary strokes: select them to move, bold or extrude.'}
         self.hint.setText(hints[self.tool])
         if self.tool=='Select' and matching and any(i not in {n for g in matching for n in g.nodes} for i in nodes):
@@ -416,7 +443,7 @@ class ShapeBuilder(QWidget):
 
     def apply(self):
         try:
-            if self.pending or self.drag_drawing is not None:raise ValueError('Finish or cancel the current gesture before applying.')
+            if self.unfinished or self.drag_drawing is not None:raise ValueError('Finish or cancel the current gesture before applying.')
             if not self.drawing.playable:raise ValueError('No playable segments. The scene keeps its last applied shape until you Apply a completed drawing.')
             compiled(self.drawing) # bounded compilation on the GUI thread, cached for audio
         except ValueError as error:self.notice.setText(str(error));return
@@ -426,7 +453,7 @@ class ShapeBuilder(QWidget):
         self.notice.setText('Applied to scene. Play audio or use Live MIDI to audition.')
 
     def audition_changed(self,enabled):
-        if enabled and self.drawing.playable and not self.pending:self.apply()
+        if enabled and self.drawing.playable and not self.unfinished:self.apply()
         self.refresh()
 
     def undo(self):
@@ -445,9 +472,11 @@ class ShapeBuilder(QWidget):
 
     def nearest(self,p,modifiers,exclude=None):
         if not self.snap.isChecked() or modifiers & Qt.KeyboardModifier.AltModifier:return None
-        candidates=[(float(np.linalg.norm(self.canvas.pixel((x,y))-p)),i) for i,x,y in self.drawing.nodes if i!=exclude]
+        handles=bezier_handles(self.drawing)
+        candidates=[(float(np.linalg.norm(self.canvas.pixel((x,y))-p)),i) for i,x,y in self.drawing.nodes if i!=exclude and i not in handles]
         # Include provisional polyline vertices, so closing a stroke is natural.
         candidates.extend((float(np.linalg.norm(self.canvas.pixel(n[1:])-p)),n[0]) for n in self.pending if n[0]!=exclude)
+        candidates.extend((float(np.linalg.norm(self.canvas.pixel(n[1:3])-p)),n[0]) for n in self.pen if n[0]!=exclude)
         if not candidates:return None
         distance,node=min(candidates)
         return node if distance<=12 else None
@@ -464,9 +493,9 @@ class ShapeBuilder(QWidget):
         position=self.canvas.world(p)
         locked=anchor is not None and bool(modifiers & Qt.KeyboardModifier.ShiftModifier)
         if anchor is not None:position=self.constrained(position,np.asarray(anchor),modifiers)
-        node=self.nearest(self.canvas.pixel(position),modifiers,exclude)
+        node=None if self.drag_origin is not None and self.selected in bezier_handles(self.drawing) else self.nearest(self.canvas.pixel(position),modifiers,exclude)
         if node is not None:
-            target=np.array(next(n[1:] for n in (*self.drawing.nodes,*self.pending) if n[0]==node))
+            target=np.array(next(n[1:3] for n in (*self.drawing.nodes,*self.pending,*self.pen) if n[0]==node))
             axis=self.axis_lock if self.axis_lock is not None else (1 if abs(position[0]-anchor[0])>=abs(position[1]-anchor[1]) else 0) if locked else None
             if not locked or abs(target[axis]-anchor[axis])<1e-9:position=target
             else:node=None
@@ -502,11 +531,25 @@ class ShapeBuilder(QWidget):
                     self.selected_segments=self.box_base;self.box=(p.copy(),p.copy())
             self.refresh();return
         if self.tool=='Text':self.place_text(self.canvas.world(p));return
+        if self.tool=='Freehand':
+            self.freehand=[self.canvas.world(p)];self.snap_target=None;self.refresh();return
+        if self.tool=='Pen':
+            node,position=self.point(p,modifiers,anchor=self.pen[-1][1:3] if self.pen else None)
+            if len(self.pen)>=3 and node==self.pen[0][0]:self.finish_pen(True);return
+            if node is not None and any(node==n[0] for n in self.pen):
+                self.notice.setText('That point is already on this curve.');return
+            if self.pen and (node==self.pen[-1][0] or np.linalg.norm(position-np.array(self.pen[-1][1:3]))<1e-8):return
+            if node is None:
+                if len({n[0] for n in (*self.drawing.nodes,*self.pending,*self.pen)})>=MAX_NODES:
+                    self.notice.setText(f'Limit reached: {MAX_NODES} nodes. Finish or simplify this shape.');return
+                node=max((n[0] for n in (*self.drawing.nodes,*self.pending,*self.pen)),default=-1)+1
+            self.pen.append([node,float(position[0]),float(position[1]),None]);self.pen_drag=len(self.pen)-1
+            self.axis_lock=None;self.hover_point=None;self.refresh();return
         node,position=self.point(p,modifiers,anchor=self.pending[-1][1:] if self.pending else None)
         if node is None:
-            if len({n[0] for n in (*self.drawing.nodes,*self.pending)})>=MAX_NODES:
+            if len({n[0] for n in (*self.drawing.nodes,*self.pending,*self.pen)})>=MAX_NODES:
                 self.notice.setText(f'Limit reached: {MAX_NODES} nodes. Finish or simplify this shape.');return
-            node=max((n[0] for n in (*self.drawing.nodes,*self.pending)),default=-1)+1
+            node=max((n[0] for n in (*self.drawing.nodes,*self.pending,*self.pen)),default=-1)+1
         needed=len(self.pending) if self.tool=='Polyline' else 1
         if needed+len(self.drawing.segments)>MAX_EDGES:
             self.notice.setText(f'Limit reached: {MAX_EDGES} segments. Finish or simplify this shape.');return
@@ -521,9 +564,21 @@ class ShapeBuilder(QWidget):
 
     def hover(self,p,modifiers):
         if self.drag_origin is None:
-            _,self.hover_point=self.point(p,modifiers,anchor=self.pending[-1][1:] if self.pending else None);self.canvas.update()
+            if self.tool in ('Line','Polyline','Arc','Semicircle','Spline','Circle','Pen'):
+                anchor=self.pen[-1][1:3] if self.pen else self.pending[-1][1:] if self.pending else None
+                _,self.hover_point=self.point(p,modifiers,anchor=anchor)
+            else:self.hover_point=self.canvas.world(p);self.snap_target=None
+            self.canvas.update()
 
     def move(self,p,modifiers):
+        if self.pen_drag is not None:
+            anchor=self.pen[self.pen_drag];out=self.canvas.world(p)-anchor[1:3]
+            anchor[3]=out if np.linalg.norm(out)*self.canvas.scale>=3 else None
+            self.canvas.update();return
+        if self.freehand:
+            point=self.canvas.world(p)
+            if np.linalg.norm(point-self.freehand[-1])*self.canvas.scale>=2:self.freehand.append(point)
+            self.canvas.update();return
         if self.box is not None:
             self.box=(self.box[0],p.copy())
             hits={k for k,path in enumerate(paths(self.drawing)) if intersects_box(self.canvas.pixel(path),*self.box)}
@@ -541,6 +596,8 @@ class ShapeBuilder(QWidget):
         self.canvas.update()
 
     def release(self):
+        if self.pen_drag is not None:self.pen_drag=None;self.refresh();return
+        if self.freehand:self.finish_freehand();return
         if self.box is not None:self.box=None;self.refresh();return
         if self.drag_origin is None:return
         result=self.drag_drawing;self.drag_drawing=None;self.drag_origin=None
@@ -551,6 +608,7 @@ class ShapeBuilder(QWidget):
         self.snap_target=None;self.canvas.update()
 
     def finish_stroke(self):
+        if self.tool=='Pen':return self.finish_pen()
         minimum=3 if self.tool=='Arc' else 2
         if len(self.pending)<minimum:return False
         nodes={n[0]:n for n in self.drawing.nodes};nodes.update((n[0],n) for n in self.pending)
@@ -571,6 +629,41 @@ class ShapeBuilder(QWidget):
             self.selected_segments=self.drawing.connected((self.selected_edge,)) if self.selected_edge is not None else frozenset()
             self.refresh();return True
         self.pending=pending;self.refresh();return False
+
+    def finish_pen(self,closed=False):
+        if len(self.pen)<(3 if closed else 2):return False
+        try:
+            controls=pen_controls([n[1:3] for n in self.pen],[n[3] for n in self.pen],closed)
+            nodes={n[0]:n for n in self.drawing.nodes};nodes.update((i,(i,x,y)) for i,x,y,out in self.pen)
+            next_id=max(nodes,default=-1)+1;ids=[]
+            for j,(x,y) in enumerate(controls):
+                if j%3==0:ids.append(self.pen[(j//3)%len(self.pen)][0])
+                else:ids.append(next_id);nodes[next_id]=(next_id,x,y);next_id+=1
+            drawing=replace(self.drawing,nodes=tuple(nodes.values()),curves=(*self.drawing.curves,Curve('Bezier',tuple(ids))))
+        except ValueError as error:self.notice.setText(str(error));return False
+        pen=self.pen;self.pen=[];self.pen_drag=None
+        if self.commit(drawing):
+            self.hover_point=None;self.snap_target=None;self.selected=None;self.selected_edge=len(drawing.segments)-1
+            self.selected_segments=self.drawing.connected((self.selected_edge,));self.refresh();return True
+        self.pen=pen;self.refresh();return False
+
+    def finish_freehand(self):
+        stroke=self.freehand;self.freehand=[];self.hover_point=None;self.snap_target=None
+        try:
+            points=simplify_stroke(stroke,tolerance=2/self.canvas.scale,max_points=256)
+            closed=len(points)>=4 and np.linalg.norm(points[-1]-points[0])*self.canvas.scale<=12
+            if closed:points=points[:-1]
+            first=max((n[0] for n in self.drawing.nodes),default=-1)+1;ids=tuple(range(first,first+len(points)))
+            nodes=self.drawing.nodes+tuple((i,float(x),float(y)) for i,(x,y) in zip(ids,points))
+            if len(points)==2:
+                drawing=replace(self.drawing,nodes=nodes,edges=(*self.drawing.edges,ids));index=len(self.drawing.edges)
+            else:
+                curve=Curve('Spline',ids+(ids[:1] if closed else ()))
+                drawing=replace(self.drawing,nodes=nodes,curves=(*self.drawing.curves,curve));index=len(drawing.segments)-1
+        except ValueError as error:self.notice.setText(str(error));self.refresh();return False
+        if self.commit(drawing):
+            self.selected=None;self.selected_edge=index;self.selected_segments=self.drawing.connected((index,));self.refresh();return True
+        self.refresh();return False
 
     def place_text(self,position):
         """Add the typed text, centred on position, as a new selected group of strokes."""
@@ -595,6 +688,7 @@ class ShapeBuilder(QWidget):
         if self.box is not None:self.selected_segments=self.box_base
         self.box=None;self.drag_segments=frozenset();self.drag_start=None;self.axis_lock=None
         self.pending=[];self.hover_point=None;self.snap_target=None;self.drag_drawing=None;self.drag_origin=None
+        self.pen=[];self.pen_drag=None;self.freehand=[]
         self.refresh()
 
     def numeric_move(self):
@@ -631,12 +725,13 @@ class ShapeBuilder(QWidget):
 
     def delete_selection(self):
         self.cancel_gesture()
-        if self.selected is not None:
-            drawing=self.drawing.delete(self.selected);self.selected=None
-        elif self.selected_segments:
-            drawing=self.drawing.without(self.selected_segments);self.selected_edge=None;self.selected_segments=frozenset()
-        else:return
-        self.commit(drawing)
+        try:
+            if self.selected is not None:drawing=self.drawing.delete(self.selected)
+            elif self.selected_segments:drawing=self.drawing.without(self.selected_segments)
+            else:return
+        except ValueError as error:self.notice.setText(str(error));self.refresh();return
+        if self.commit(drawing):
+            self.selected=None;self.selected_edge=None;self.selected_segments=frozenset();self.refresh()
 
     def clipboard_drawing(self):
         mime=QApplication.clipboard().mimeData()
@@ -663,7 +758,7 @@ class ShapeBuilder(QWidget):
     def paste_selection(self,position=None):
         drawing=self.clipboard_drawing()
         if drawing is None:self.notice.setText('The clipboard has no phosphor geometry.');return
-        if self.pending or self.drag_origin is not None or self.box is not None:self.notice.setText('Finish or cancel the gesture before pasting.');return
+        if self.unfinished or self.drag_origin is not None or self.box is not None:self.notice.setText('Finish or cancel the gesture before pasting.');return
         points=np.array([n[1:] for n in drawing.nodes])
         delta=np.array([.12,-.12])*(self.paste_count+1) if position is None else np.asarray(position)-(points.min(axis=0)+points.max(axis=0))/2
         try:result,selection=self.drawing.paste(drawing,delta)
@@ -671,19 +766,72 @@ class ShapeBuilder(QWidget):
         if self.commit(result):
             self.paste_count+=1;self.selected=None;self.selected_edge=None;self.selected_segments=selection;self.refresh()
 
+    def align_selection(self,mode):
+        selection=self.selected_segments
+        try:drawing=align(self.drawing,selection,mode)
+        except ValueError as error:self.notice.setText(str(error));return False
+        if self.commit(drawing):self.selected_segments=selection;self.refresh();return True
+        return False
+
+    def distribute_selection(self,axis):
+        selection=self.selected_segments
+        try:drawing=distribute(self.drawing,selection,axis)
+        except ValueError as error:self.notice.setText(str(error));return False
+        if self.commit(drawing):self.selected_segments=selection;self.refresh();return True
+        return False
+
+    def corner_length(self,node):
+        incident=[edge for edge in self.drawing.edges if node in edge]
+        if len(incident)!=2 or any(node in c.nodes for c in self.drawing.curves):return None
+        coords={i:np.array((x,y)) for i,x,y in self.drawing.nodes}
+        if node not in coords:return None
+        vectors=[coords[next(i for i in edge if i!=node)]-coords[node] for edge in incident]
+        lengths=[np.linalg.norm(v) for v in vectors]
+        if min(lengths)<.0001:return None
+        theta=math.acos(float(np.clip(np.dot(*vectors)/math.prod(lengths),-1,1)))
+        return float(min(lengths)) if theta>0 and abs(math.pi-theta)>=1e-6 else None
+
+    def round_corner(self,node,rounded):
+        length=self.corner_length(node)
+        if length is None:self.notice.setText('Select a corner where two straight lines meet.');return False
+        title='Fillet corner' if rounded else 'Chamfer corner';label='Radius' if rounded else 'Distance'
+        value,ok=self.ask_number(title,label,.15*length,.0001,length,4)
+        if not ok:return False
+        try:drawing=(fillet if rounded else chamfer)(self.drawing,node,value)
+        except ValueError as error:self.notice.setText(str(error));return False
+        if self.commit(drawing):
+            self.selected=None;self.selected_edge=None;self.selected_segments=frozenset();self.refresh();return True
+        return False
+
     def context_menu(self,p):
         if self.tool!='Select':return
-        if self.pending or self.drag_origin is not None or self.box is not None:self.cancel_gesture()
-        hit=self.pick_segment(p)
-        if hit is not None and hit not in self.selected_segments:
-            self.selected_segments=self.drawing.connected((hit,));self.selected_edge=hit
-        self.selected=None;self.refresh()
+        if self.unfinished or self.drag_origin is not None or self.box is not None:self.cancel_gesture()
         menu=QMenu(self);actions={}
-        for text,key,callback,enabled in (
-            ('Copy','copy',self.copy_selection,bool(self.selected_segments)),
-            ('Cut','cut',self.cut_selection,bool(self.selected_segments)),
-            ('Paste','paste',lambda:self.paste_selection(self.canvas.world(p)),self.clipboard_drawing() is not None)):
-            action=menu.addAction(text);action.setShortcuts(key_sequences(key));action.setProperty('shortcut_id',key);action.setEnabled(enabled);actions[action]=callback
+        candidates=[(float(np.linalg.norm(self.canvas.pixel((x,y))-p)),i) for i,x,y in self.drawing.nodes]
+        distance,node=min(candidates) if candidates else (100,None)
+        if distance<=10:
+            self.selected=node;self.selected_edge=None;self.selected_segments=frozenset()
+            enabled=self.corner_length(node) is not None
+            for text,rounded in (('Fillet corner…',True),('Chamfer corner…',False)):
+                action=menu.addAction(text);action.setEnabled(enabled);actions[action]=lambda r=rounded:self.round_corner(node,r)
+        else:
+            hit=self.pick_segment(p)
+            if hit is not None and hit not in self.selected_segments:
+                self.selected_segments=self.drawing.connected((hit,));self.selected_edge=hit
+            self.selected=None
+            for text,key,callback,enabled in (
+                ('Copy','copy',self.copy_selection,bool(self.selected_segments)),
+                ('Cut','cut',self.cut_selection,bool(self.selected_segments)),
+                ('Paste','paste',lambda:self.paste_selection(self.canvas.world(p)),self.clipboard_drawing() is not None)):
+                action=menu.addAction(text);action.setShortcuts(key_sequences(key));action.setProperty('shortcut_id',key);action.setEnabled(enabled);actions[action]=callback
+            menu.addSeparator();count=len(groups(self.drawing,self.selected_segments))
+            submenu=menu.addMenu('Align');submenu.setEnabled(count>=2)
+            for text,mode in zip(('Left','Center','Right','Top','Middle','Bottom'),ALIGN_MODES):
+                action=submenu.addAction(text);actions[action]=lambda m=mode:self.align_selection(m)
+            submenu=menu.addMenu('Distribute');submenu.setEnabled(count>=3)
+            for text,axis in (('Horizontally','x'),('Vertically','y')):
+                action=submenu.addAction(text);actions[action]=lambda a=axis:self.distribute_selection(a)
+        self.refresh()
         self.context_popup=menu
         try:chosen=menu.exec(self.view.mapToGlobal(QPoint(*map(round,p))))
         finally:self.context_popup=None;menu.deleteLater()
@@ -698,11 +846,11 @@ class ShapeBuilder(QWidget):
         self.canvas.update()
 
     def save_shape(self):
-        if self.pending:self.notice.setText('Finish or cancel the stroke before saving.');return
+        if self.unfinished:self.notice.setText('Finish or cancel the stroke before saving.');return
         path,_=QFileDialog.getSaveFileName(self,'Save reusable shape',self.drawing.name+'.shape.json','Shape JSON (*.json)')
         if not path:return
         if not path.lower().endswith('.json'):path+='.shape.json'
-        try:atomic_json(path,dict(format='phosphor-line-shape',version=5 if self.drawing.styles else 4 if self.drawing.guides or self.drawing.attachments else 3 if self.drawing.motion_path or any(c.kind=='Circle' for c in self.drawing.curves) else 2 if self.drawing.curves else 1,drawing=self.drawing.document()))
+        try:atomic_json(path,dict(format='phosphor-line-shape',version=6 if any(c.kind=='Bezier' for c in self.drawing.curves) else 5 if self.drawing.styles else 4 if self.drawing.guides or self.drawing.attachments else 3 if self.drawing.motion_path or any(c.kind=='Circle' for c in self.drawing.curves) else 2 if self.drawing.curves else 1,drawing=self.drawing.document()))
         except (OSError,ValueError) as error:self.notice.setText(str(error))
 
     def load_shape(self):
@@ -711,7 +859,7 @@ class ShapeBuilder(QWidget):
         try:
             if Path(path).stat().st_size>200000:raise ValueError('Shape file is too large.')
             value=json.loads(Path(path).read_text())
-            if value.get('format')!='phosphor-line-shape' or type(value.get('version')) is not int or value.get('version') not in (1,2,3,4,5):raise ValueError('Unsupported shape file.')
+            if value.get('format')!='phosphor-line-shape' or type(value.get('version')) is not int or value.get('version') not in (1,2,3,4,5,6):raise ValueError('Unsupported shape file.')
             drawing=Drawing.read(value['drawing'])
             self.cancel_gesture();self.selected=None;self.selected_edge=None;self.selected_segments=frozenset()
             if self.commit(drawing):self.fit()

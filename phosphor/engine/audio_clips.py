@@ -24,7 +24,7 @@ TRACK_NAME_LIMIT = 64
 MAX_AUDIO_SECONDS = 6 * 3600.
 GAIN_RANGE = (0., 2.)
 AUDIO_FILE_TYPES = ('.wav', '.flac', '.ogg', '.mp3', '.aif', '.aiff')
-GAIN_LANE_SHAPES = ('linear', 'hold')
+GAIN_LANE_SHAPES = ('linear', 'hold', 'curve')
 LANE_CLOCK = (1., 0.)  # gain_at reads the lane in seconds from the clip start.
 PEAK_BLOCK = 256  # Samples per waveform peak.
 
@@ -50,20 +50,22 @@ TRACK_LANE_SECONDS = 300000.  # MAX_BEATS at the slowest tempo (20 BPM): any son
 
 
 def _validate_lane(points, label):
-    """A track lane (AW2): (song seconds, value 0..1, 'linear'|'hold') points, in time order."""
+    """(Seconds, value 0..1, shape[, c1, c2]) points in time order."""
     if not isinstance(points, tuple) or len(points) > MAX_POINTS:
         raise ValueError(f'{label}: use at most {MAX_POINTS} nodes.')
     previous, same = -1., 0
     for point in points:
-        if not isinstance(point, tuple) or len(point) != 3 or point[2] not in GAIN_LANE_SHAPES:
-            raise ValueError(f'{label} nodes need seconds, a value and a linear or hold segment.')
+        if (not isinstance(point, tuple) or len(point) not in (3, 5) or point[2] not in GAIN_LANE_SHAPES
+                or len(point) != (5 if point[2] == 'curve' else 3)):
+            raise ValueError(f'{label} nodes need seconds, a value and a segment; curves need two handles.')
         seconds, value = point[:2]
-        if not all(type(n) is int or (type(n) is float and math.isfinite(n)) for n in (seconds, value)):
+        if not all(type(n) is int or (type(n) is float and math.isfinite(n)) for n in (seconds, value, *point[3:])):
             raise ValueError(f'{label} nodes need finite numbers.')
         same = same + 1 if seconds == previous else 1
         if not 0 <= seconds <= TRACK_LANE_SECONDS or seconds < previous or same > 2:
             raise ValueError(f'{label}: node times must not decrease within 0–{TRACK_LANE_SECONDS:g} s; at most two at one time.')
         if not 0 <= value <= 1: raise ValueError(f'{label} node values must be 0–1.')
+        if any(not 0 <= h <= 1 for h in point[3:]): raise ValueError(f'{label} handles must be 0–1.')
         previous = seconds
 
 
@@ -104,7 +106,7 @@ class AudioClip:
     fade_out: float = 0.
     routing: str = 'stereo'
     missing: bool = False  # Runtime only: never saved.
-    gain_points: tuple = ()  # Gain lane (seconds from the clip start, 0..1, 'linear'|'hold'); () = 1.
+    gain_points: tuple = ()  # (Clip seconds, value 0..1, shape[, c1, c2]); () = 1.
     source_duration: float | None = None  # Seconds in the file; None = offset + duration (older projects).
     muted: bool = False  # Saved (project version 9): silent, like a muted scene clip.
     track: int = 0

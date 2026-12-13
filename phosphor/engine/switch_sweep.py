@@ -28,16 +28,20 @@ SWEEP_STEPS = 4  # Trace levels per object sweep: keys at 0, 1/4, 1/2, 3/4 and 1
 ALL = ('all',)  # Event target: every object (a muted clip's boundary).
 
 
-def signature(shapes):
+def signature(shapes, scene_stack=()):
     """The static on/off state of a scene's objects and steps (Mute, Solo copies, bypass, power)."""
-    return tuple((shape.uid, shape.muted, shape.stack_bypassed, tuple(step.enabled for step in shape.transforms))
-                 for shape in shapes)
+    return (tuple((shape.uid, shape.muted, shape.stack_bypassed, tuple(step.enabled for step in shape.transforms))
+                  for shape in shapes), tuple(step.kind for step in scene_stack if step.enabled))
 
 
 def project_signature(project):
     """signature() for every clip of a Composer project, with clip mute and audio clip mute."""
-    return (tuple((clip.muted, signature(clip.settings.shapes)) for clip in project.clips),
-            tuple(clip.muted for clip in project.audio_clips), tuple(t.muted for t in project.audio_tracks))
+    return (tuple((clip.muted, signature(clip.settings.shapes, clip.settings.scene_stack)) for clip in project.clips),
+            tuple(clip.muted for clip in project.audio_clips), tuple(t.muted for t in project.audio_tracks),
+            # The effects that play: power toggles, and an active effect added, removed, replaced or
+            # moved (its chain re-primes), never parameter edits or changes to bypassed effects.
+            tuple(() if t.effects_bypass else tuple(e.kind for e in t.effects if not e.bypass)
+                  for t in project.audio_tracks))
 
 
 def switching(shapes):

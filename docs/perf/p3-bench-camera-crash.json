@@ -1,0 +1,428 @@
+{
+ "note": "P3 Windows bench camera crash, 0.93.8-dev: before = 35412c8 (0.93.7-dev), after = the fix; native D3D11, 10 s per case",
+ "before": {
+  "header": {
+   "version": "0.93.7-dev",
+   "commit": "35412c8",
+   "platform": "Windows-11-10.0.26300-SP0",
+   "machine": "AMD64",
+   "processor": "AMD64 Family 25 Model 33 Stepping 0, AuthenticAMD",
+   "cpu_count": 32,
+   "python": "3.12.4",
+   "numpy": "1.26.4",
+   "pyside6": "6.10.3",
+   "seconds": 10.0,
+   "screen": {
+    "size": [
+     2560,
+     1440
+    ],
+    "dpr": 1.0,
+    "refresh_hz": 144.0,
+    "count": 2
+   }
+  },
+  "cases": {
+   "all_on": {
+    "name": "all_on",
+    "off": [],
+    "lighting": "Dark Ambient",
+    "camera": "Desk",
+    "music": true,
+    "quality": "Ultra",
+    "note": "Ultra, every rendering switch on, Dark Ambient, Desk camera, music playing",
+    "frames": 1168,
+    "fps": 116.72323113088524,
+    "median_ms": 7.2855,
+    "p99_ms": 15.232949999999999,
+    "max_ms": 15.492,
+    "render_ms": 5.74,
+    "prepare_ms": 4.931,
+    "sync_ms": 0.017,
+    "draw_calls": 565,
+    "render_passes": 20,
+    "physics_ms_per_tick": 0.0079072,
+    "crt_light_ms_per_call": 0.3546099537037037,
+    "underruns": 0,
+    "window": [
+     1400,
+     848
+    ],
+    "dpr": 1.25,
+    "render_scale": 1.0,
+    "texture_tier": "2k",
+    "playing": true
+   },
+   "scope_camera": {
+    "name": "scope_camera",
+    "off": [],
+    "lighting": 1,
+    "camera": 1,
+    "music": true,
+    "quality": "Ultra",
+    "note": "Scope camera",
+    "error": "exit 3221225477",
+    "stderr": ""
+   },
+   "controls_camera": {
+    "name": "controls_camera",
+    "off": [],
+    "lighting": 1,
+    "camera": 2,
+    "music": true,
+    "quality": "Ultra",
+    "note": "Controls camera",
+    "error": "exit 3221225477",
+    "stderr": ""
+   },
+   "off:dof": {
+    "name": "off:dof",
+    "off": [
+     "dof"
+    ],
+    "lighting": "Dark Ambient",
+    "camera": "Scope",
+    "music": true,
+    "quality": "Ultra",
+    "note": "dof off; the Scope camera, because depth of field only runs outside Desk (compare with scope_camera)",
+    "frames": 1105,
+    "fps": 110.46788698525339,
+    "median_ms": 7.427,
+    "p99_ms": 15.4308,
+    "max_ms": 17.601,
+    "render_ms": 5.866,
+    "prepare_ms": 4.999499999999999,
+    "sync_ms": 0.020999999999999998,
+    "draw_calls": 565,
+    "render_passes": 20,
+    "physics_ms_per_tick": 0.0080576,
+    "crt_light_ms_per_call": 0.3620552631578947,
+    "underruns": 0,
+    "window": [
+     1400,
+     848
+    ],
+    "dpr": 1.25,
+    "render_scale": 1.0,
+    "texture_tier": "2k",
+    "playing": true
+   },
+   "off:ssr": {
+    "name": "off:ssr",
+    "off": [
+     "ssr"
+    ],
+    "lighting": "Dark Ambient",
+    "camera": "Desk",
+    "music": true,
+    "quality": "Ultra",
+    "note": "ssr off",
+    "frames": 1142,
+    "fps": 114.13403053035346,
+    "median_ms": 7.4045000000000005,
+    "p99_ms": 15.389729999999997,
+    "max_ms": 16.298,
+    "render_ms": 5.6045,
+    "prepare_ms": 4.7985,
+    "sync_ms": 0.018,
+    "draw_calls": 564,
+    "render_passes": 19,
+    "physics_ms_per_tick": 0.0081008,
+    "crt_light_ms_per_call": 0.3525721271393643,
+    "underruns": 0,
+    "window": [
+     1400,
+     848
+    ],
+    "dpr": 1.25,
+    "render_scale": 1.0,
+    "texture_tier": "2k",
+    "playing": true
+   },
+   "off:glow": {
+    "name": "off:glow",
+    "off": [
+     "glow"
+    ],
+    "lighting": "Dark Ambient",
+    "camera": "Desk",
+    "music": true,
+    "quality": "Ultra",
+    "note": "glow off",
+    "frames": 1259,
+    "fps": 125.99114199211708,
+    "median_ms": 7.139,
+    "p99_ms": 14.76688,
+    "max_ms": 15.62,
+    "render_ms": 5.201499999999999,
+    "prepare_ms": 4.6815,
+    "sync_ms": 0.0185,
+    "draw_calls": 551,
+    "render_passes": 6,
+    "physics_ms_per_tick": 0.0079312,
+    "crt_light_ms_per_call": 0.3508055822906641,
+    "underruns": 0,
+    "window": [
+     1400,
+     848
+    ],
+    "dpr": 1.25,
+    "render_scale": 1.0,
+    "texture_tier": "2k",
+    "playing": true
+   },
+   "high_scope": {
+    "name": "high_scope",
+    "off": [],
+    "lighting": 1,
+    "camera": 1,
+    "music": true,
+    "quality": "High",
+    "note": "High, Scope camera",
+    "error": "exit 3221225477",
+    "stderr": ""
+   }
+  }
+ },
+ "after": {
+  "header": {
+   "version": "0.93.7-dev",
+   "commit": "35412c8",
+   "platform": "Windows-11-10.0.26300-SP0",
+   "machine": "AMD64",
+   "processor": "AMD64 Family 25 Model 33 Stepping 0, AuthenticAMD",
+   "cpu_count": 32,
+   "python": "3.12.4",
+   "numpy": "1.26.4",
+   "pyside6": "6.10.3",
+   "seconds": 10.0,
+   "screen": {
+    "size": [
+     2560,
+     1440
+    ],
+    "dpr": 1.0,
+    "refresh_hz": 144.0,
+    "count": 2
+   }
+  },
+  "cases": {
+   "all_on": {
+    "name": "all_on",
+    "off": [],
+    "lighting": "Dark Ambient",
+    "camera": "Desk",
+    "music": true,
+    "quality": "Ultra",
+    "note": "Ultra, every rendering switch on, Dark Ambient, Desk camera, music playing",
+    "frames": 1325,
+    "fps": 132.52191912542332,
+    "median_ms": 7.032,
+    "p99_ms": 14.43852,
+    "max_ms": 15.288,
+    "render_ms": 5.0280000000000005,
+    "prepare_ms": 4.3505,
+    "sync_ms": 0.016,
+    "draw_calls": 565,
+    "render_passes": 20,
+    "physics_ms_per_tick": 0.006771200000000001,
+    "crt_light_ms_per_call": 0.32908699324324325,
+    "underruns": 0,
+    "window": [
+     1400,
+     848
+    ],
+    "dpr": 1.25,
+    "render_scale": 1.0,
+    "texture_tier": "2k",
+    "playing": true
+   },
+   "scope_camera": {
+    "name": "scope_camera",
+    "off": [],
+    "lighting": "Dark Ambient",
+    "camera": "Scope",
+    "music": true,
+    "quality": "Ultra",
+    "note": "Scope camera",
+    "frames": 1254,
+    "fps": 125.38392578071493,
+    "median_ms": 7.1125,
+    "p99_ms": 15.15934,
+    "max_ms": 16.18,
+    "render_ms": 5.261,
+    "prepare_ms": 4.431,
+    "sync_ms": 0.0155,
+    "draw_calls": 567,
+    "render_passes": 22,
+    "physics_ms_per_tick": 0.0069088000000000005,
+    "crt_light_ms_per_call": 0.3375535197685632,
+    "underruns": 0,
+    "window": [
+     1400,
+     848
+    ],
+    "dpr": 1.25,
+    "render_scale": 1.0,
+    "texture_tier": "2k",
+    "playing": true
+   },
+   "controls_camera": {
+    "name": "controls_camera",
+    "off": [],
+    "lighting": "Dark Ambient",
+    "camera": "Controls",
+    "music": true,
+    "quality": "Ultra",
+    "note": "Controls camera",
+    "frames": 1279,
+    "fps": 128.01586716136774,
+    "median_ms": 7.098,
+    "p99_ms": 14.752520000000002,
+    "max_ms": 16.167,
+    "render_ms": 5.093,
+    "prepare_ms": 4.359,
+    "sync_ms": 0.016,
+    "draw_calls": 567,
+    "render_passes": 22,
+    "physics_ms_per_tick": 0.0069104,
+    "crt_light_ms_per_call": 0.33052952029520294,
+    "underruns": 0,
+    "window": [
+     1400,
+     848
+    ],
+    "dpr": 1.25,
+    "render_scale": 1.0,
+    "texture_tier": "2k",
+    "playing": true
+   },
+   "off:dof": {
+    "name": "off:dof",
+    "off": [
+     "dof"
+    ],
+    "lighting": "Dark Ambient",
+    "camera": "Scope",
+    "music": true,
+    "quality": "Ultra",
+    "note": "dof off; the Scope camera, because depth of field only runs outside Desk (compare with scope_camera)",
+    "frames": 1309,
+    "fps": 130.8198989758571,
+    "median_ms": 7.049,
+    "p99_ms": 14.734920000000006,
+    "max_ms": 15.668,
+    "render_ms": 4.9655000000000005,
+    "prepare_ms": 4.2575,
+    "sync_ms": 0.0155,
+    "draw_calls": 565,
+    "render_passes": 20,
+    "physics_ms_per_tick": 0.0070079999999999995,
+    "crt_light_ms_per_call": 0.33025389948006934,
+    "underruns": 0,
+    "window": [
+     1400,
+     848
+    ],
+    "dpr": 1.25,
+    "render_scale": 1.0,
+    "texture_tier": "2k",
+    "playing": true
+   },
+   "off:ssr": {
+    "name": "off:ssr",
+    "off": [
+     "ssr"
+    ],
+    "lighting": "Dark Ambient",
+    "camera": "Desk",
+    "music": true,
+    "quality": "Ultra",
+    "note": "ssr off",
+    "frames": 1278,
+    "fps": 127.71746897155059,
+    "median_ms": 7.077500000000001,
+    "p99_ms": 15.025590000000001,
+    "max_ms": 16.178,
+    "render_ms": 5.1955,
+    "prepare_ms": 4.4945,
+    "sync_ms": 0.0165,
+    "draw_calls": 564,
+    "render_passes": 19,
+    "physics_ms_per_tick": 0.006992,
+    "crt_light_ms_per_call": 0.3338189338235294,
+    "underruns": 0,
+    "window": [
+     1400,
+     848
+    ],
+    "dpr": 1.25,
+    "render_scale": 1.0,
+    "texture_tier": "2k",
+    "playing": true
+   },
+   "off:glow": {
+    "name": "off:glow",
+    "off": [
+     "glow"
+    ],
+    "lighting": "Dark Ambient",
+    "camera": "Desk",
+    "music": true,
+    "quality": "Ultra",
+    "note": "glow off",
+    "frames": 1339,
+    "fps": 133.92243200736124,
+    "median_ms": 7.007,
+    "p99_ms": 14.541739999999997,
+    "max_ms": 15.835,
+    "render_ms": 5.051,
+    "prepare_ms": 4.43,
+    "sync_ms": 0.014499999999999999,
+    "draw_calls": 551,
+    "render_passes": 6,
+    "physics_ms_per_tick": 0.0066528,
+    "crt_light_ms_per_call": 0.32133663366336634,
+    "underruns": 0,
+    "window": [
+     1400,
+     848
+    ],
+    "dpr": 1.25,
+    "render_scale": 1.0,
+    "texture_tier": "2k",
+    "playing": true
+   },
+   "high_scope": {
+    "name": "high_scope",
+    "off": [],
+    "lighting": "Dark Ambient",
+    "camera": "Scope",
+    "music": true,
+    "quality": "High",
+    "note": "High, Scope camera",
+    "frames": 1330,
+    "fps": 132.93138082122007,
+    "median_ms": 7.042,
+    "p99_ms": 14.44865,
+    "max_ms": 15.769,
+    "render_ms": 4.960000000000001,
+    "prepare_ms": 4.208,
+    "sync_ms": 0.014,
+    "draw_calls": 567,
+    "render_passes": 22,
+    "physics_ms_per_tick": 0.006767999999999999,
+    "crt_light_ms_per_call": 0.32749957446808514,
+    "underruns": 0,
+    "window": [
+     1400,
+     848
+    ],
+    "dpr": 1.25,
+    "render_scale": 1.0,
+    "texture_tier": "2k",
+    "playing": true
+   }
+  }
+ }
+}

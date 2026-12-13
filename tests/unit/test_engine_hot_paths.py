@@ -123,7 +123,7 @@ class RoutePositionTests(unittest.TestCase):
         model = model_from_obj(dense_mesh_obj(), 'Dense')[0]
         scale = new_transform(SCALE).with_param('x', Param(1., '1 + 0.1*sin(tau*(t + s))'))
         settings = Settings(shapes=(Shape(solid=MODEL_OBJECT, model=model, transforms=(spin(), scale)),),
-                            source='Single tone', tone_frequency=55.)
+                            drive='frequency', frequency=Param(55.))
         scene_plan.cache_clear()
         cached = render(TIMES, settings)[2]
         scene_plan.cache_clear()
@@ -160,7 +160,7 @@ class DrawingHashTests(unittest.TestCase):
 
     def test_lookups_find_equal_drawings(self):
         self.assertEqual({self.drawing(): 1}[self.drawing()], 1)
-        settings = Settings(shapes=(Shape(solid=CUSTOM_OBJECT, custom=self.drawing()),), source='Single tone')
+        settings = Settings(shapes=(Shape(solid=CUSTOM_OBJECT, custom=self.drawing()),), drive='frequency')
         self.assertTrue(np.array_equal(render(TIMES, settings)[2],
                                        render(TIMES, replace(settings, shapes=(Shape(solid=CUSTOM_OBJECT, custom=self.drawing()),)))[2]))
 
@@ -220,7 +220,7 @@ CURVE = ((20., 0.), (700., -5.), (20000., -40.))
 
 def wobble_settings(curve=CURVE):
     step = replace(new_transform(NOISE), noise=NoiseOptions('Custom', 'Wobble', curve=curve)).with_param('intensity', Param(.05))
-    return Settings(shapes=(Shape(transforms=(spin(), step)),), source='Single tone', tone_frequency=110.)
+    return Settings(shapes=(Shape(transforms=(spin(), step)),), drive='frequency', frequency=Param(110.))
 
 
 class RealtimeWobbleTests(unittest.TestCase):
@@ -295,7 +295,7 @@ def window_namespace(settings, **values):
 class EditorCacheTests(unittest.TestCase):
     def test_output_settings_warms_routes_once_per_settings(self):
         from phosphor.editor import qt_app
-        settings = Settings(shapes=(Shape(), Shape(solid='Tetrahedron')), source='Single tone')
+        settings = Settings(shapes=(Shape(), Shape(solid='Tetrahedron')), drive='frequency')
         Window, w = window_namespace(settings)
         with patch.object(qt_app, 'shape_geometry', wraps=qt_app.shape_geometry) as warm:
             first = Window.output_settings(w)
@@ -310,10 +310,10 @@ class EditorCacheTests(unittest.TestCase):
 
     def test_output_settings_keeps_the_redraw_notice(self):
         from phosphor.editor import qt_app
-        settings = Settings(shapes=(Shape(), Shape(solid='Tetrahedron')), source='Single tone')
+        settings = Settings(shapes=(Shape(), Shape(solid='Tetrahedron')), drive='frequency')
         Window, w = window_namespace(settings)
         w.signal_preferences['shape_redraw'] = True
-        def refuse(*args): raise ValueError('budget')
+        def refuse(*args, **kwargs): raise ValueError('budget')
         with patch.object(qt_app, 'planned_path', refuse):
             for _ in range(3):
                 self.assertEqual(Window.output_settings(w).shape_redraw_count, 1)
@@ -326,7 +326,7 @@ class EditorCacheTests(unittest.TestCase):
         from phosphor.editor import qt_app
         from phosphor.engine.composition import Project, Clip, COMPOSER
         def project(frequency):
-            return Project(clips=(Clip(0., 4., Settings(shapes=(Shape(uid='a'), Shape(uid='b')), tone_frequency=frequency)),))
+            return Project(clips=(Clip(0., 4., Settings(shapes=(Shape(uid='a'), Shape(uid='b')), frequency=Param(frequency))),))
         Window, w = window_namespace(None, workspace=COMPOSER, solo_ids={'a'}, transform_solos={}, audio_solos=set(), track_solos=set(), clip_index=0)
         # The old code keyed the copy by id(project): a new project at a freed project's address
         # got the old copy. Giving every object the same id makes that reuse certain.
@@ -334,10 +334,10 @@ class EditorCacheTests(unittest.TestCase):
             w.project = project(220.)
             old = Window.output_project(w)
             self.assertIs(Window.output_project(w), old)
-            self.assertEqual(old.clips[0].settings.tone_frequency, 220.)
+            self.assertEqual(old.clips[0].settings.frequency.value, 220.)
             w.project = project(330.)
             new = Window.output_project(w)
-        self.assertEqual(new.clips[0].settings.tone_frequency, 330.)
+        self.assertEqual(new.clips[0].settings.frequency.value, 330.)
         self.assertTrue(new.clips[0].settings.shapes[1].muted)
         self.assertIs(Window.output_project(w), new)
 

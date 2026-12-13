@@ -34,19 +34,19 @@ import numpy as np
 from phosphor.engine.signal_engine import Settings, Shape, render, scene_plan
 from phosphor.engine.model_object import model_from_obj, model_route, MODEL_OBJECT
 from phosphor.engine.transforms import (new_transform, SPIN, PERSPECTIVE, MOTION_PATH, NOISE, SCALE, MAP, Param, NoiseOptions,
-                                        curve_of, with_map_preset)
+                                        GRIDIFY, ECHO, SUBDIVIDE, FOURIER, curve_of, with_map_preset, fourier_cache_clear)
 from phosphor.engine import noise_loops
 from phosphor.engine.function_plot import PRESETS as PLOTS, Variable, PARAMETRIC_OBJECT
 from phosphor.engine.recurrence import PRESETS, RecurrencePlot, compiled_recurrence, RECURRENCE_OBJECT
 from phosphor.engine import recurrence_jit
-from tests.fixtures.dense_mesh import dense_mesh_obj
+from tests.fixtures.dense_mesh import dense_mesh_obj, animated_dense_model
 from tests.unit.golden_scenes import dynamic_lorenz, spin
 
 SCENARIOS = ('model_simplify', 'model_import', 'model_engine', 'editor_model', 'audio_under_edit',
-             'recurrence', 'song_audio', 'composer_chords', 'noise', 'map', 'motion_path_dense', 'scene_plan_memory', 'drawing_16k', 'wobble_eviction', 'output_settings',
+             'recurrence', 'script', 'song_audio', 'composer_chords', 'noise', 'map', 'fourier', 'motion_path_dense', 'scene_plan_memory', 'drawing_16k', 'wobble_eviction', 'output_settings',
              'song_20k', 'roll_repaint', 'muted_outline', 'stopped_composer', 'audio_clip_decode',
              'recovery_write_20k', 'q1_complex_scene', 'q1_automated_scene', 'q1_path_window', 'q1_audio_tracks',
-             'export_render', 'export_encode', 'export_end_to_end')
+             'export_render', 'export_encode', 'export_end_to_end', 'topology', 'video_trace', 'rx2_scene_stack', 'hf5_bake_landing', 'hidden_lines')
 RESOLUTIONS = ((1920, 1080), (3840, 2160))
 RATE = 48000
 
@@ -116,7 +116,7 @@ class Benchmark:
         if stack is None:
             stack = (spin(), new_transform(PERSPECTIVE))
         return Settings(shapes=(Shape(solid=MODEL_OBJECT, model=self.model(), transforms=stack),),
-                        source='Single tone', tone_frequency=55.)
+                        drive='frequency', frequency=Param(55.))
 
     def qt(self):
         if self.app is None:
@@ -171,7 +171,7 @@ class Benchmark:
 
     def load_editor(self, w):
         from phosphor.editor import qt_app as q
-        w.scene.settings = replace(w.scene.settings, source='Single tone', tone_frequency=55.)
+        w.scene.settings = replace(w.scene.settings, drive='frequency', frequency=Param(55.))
         def fail(message):
             raise RuntimeError(str(message))
         messages = SimpleNamespace(information=lambda parent, title, text: None)
@@ -265,6 +265,79 @@ class Benchmark:
             scene_plan.cache_clear()
             _, seconds = elapsed(lambda: render(np.arange(RATE) / RATE, settings))
             self.row('model_engine', f'{label}_render_1s', seconds * 1000, 'ms')
+
+    def hidden_lines(self):
+        from phosphor.engine import occlusion
+        from phosphor.engine.transforms import ROTATE
+        ready = occlusion.ensure_compiled()
+        self.row('hidden_lines', 'kernel_ready', int(ready))
+        before = occlusion.fallback_calls()
+        tilt = new_transform(ROTATE).with_param('x', Param(25.))
+        model = model_from_obj(dense_mesh_obj(50, 50), 'Dense benchmark')[0]
+        wobble = replace(new_transform(NOISE), noise=NoiseOptions(rate='Wobble'))
+        cases = (('cube_spin', Shape(solid='Cube', transforms=(spin(), tilt))),
+                 # HF6: Wobble with Hide poses the object a second time without the Wobble step.
+                 ('cube_wobble', Shape(solid='Cube', transforms=(tilt, wobble))),
+                 ('dense_static', Shape(solid=MODEL_OBJECT, model=model, transforms=(tilt,))),
+                 ('dense_spin', Shape(solid=MODEL_OBJECT, model=model, transforms=(spin(),))),
+                 ('dense_animated', Shape(solid=MODEL_OBJECT, model=animated_dense_model(), transforms=(spin(),))))
+        n = 10 if self.args.quick else 40
+        repeats = 2 if self.args.quick else 5
+        for case, shape in cases:
+            if shape.model is not None:
+                model_route(shape.model)
+            for hide in (False, True):
+                settings = Settings(shapes=(replace(shape, hidden_lines=hide),))
+                label = f'{case}_{"on" if hide else "off"}'
+                timings = []
+                for _ in range(repeats):
+                    scene_plan.cache_clear()
+                    occlusion.cache_clear()
+                    timings.append(elapsed(lambda: [scene_plan(k, 60., settings.shapes, 'No changes', 8.)
+                                                     for k in range(n)])[1])
+                self.row('hidden_lines', f'{label}_scene_plan_per_frame', float(np.median(timings)) * 1000 / n, 'ms')
+                scene_plan.cache_clear()
+                occlusion.cache_clear()
+                _, seconds = elapsed(lambda: render(np.arange(RATE) / RATE, settings))
+                self.row('hidden_lines', f'{label}_render_1s', seconds * 1000, 'ms')
+                if hide:
+                    self.row('hidden_lines', f'{case}_triangles', len(shape.model.occluder_faces) if shape.model else 12)
+                    self.row('hidden_lines', f'{case}_edges', len(shape.model.edges) if shape.model else 12)
+                    visibility_times = []
+                    visibility = occlusion.visibility
+
+                    # Time visibility directly on the posed arrays supplied by a planner miss.
+                    def measured_visibility(*args, **kwargs):
+                        result, seconds = elapsed(lambda: visibility(*args, **kwargs))
+                        visibility_times.append(seconds)
+                        return result
+
+                    with patch.object(occlusion, 'visibility', measured_visibility):
+                        for _ in range(repeats):
+                            scene_plan.cache_clear()
+                            occlusion.cache_clear()
+                            scene_plan(0, 60., settings.shapes, 'No changes', 8.)
+                    self.row('hidden_lines', f'{case}_visibility_call', float(np.median(visibility_times)) * 1000, 'ms')
+            if case in ('cube_spin', 'dense_spin', 'dense_animated'):
+                settings = Settings(shapes=(replace(shape, hidden_lines=True, hidden_change='Fade'),))
+                timings = []
+                for _ in range(repeats):
+                    scene_plan.cache_clear()
+                    occlusion.cache_clear()
+                    timings.append(elapsed(lambda: [scene_plan(k, 60., settings.shapes, 'No changes', 8.)
+                                                     for k in range(n)])[1])
+                self.row('hidden_lines', f'{case}_fade_scene_plan_per_frame', float(np.median(timings)) * 1000 / n, 'ms')
+                timings = []
+                for _ in range(repeats):
+                    scene_plan.cache_clear()
+                    occlusion.cache_clear()
+                    timings.append(elapsed(lambda: scene_plan(30, 60., settings.shapes, 'No changes', 8.))[1])
+                self.row('hidden_lines', f'{case}_fade_cold_frame', float(np.median(timings)) * 1000, 'ms')
+                scene_plan.cache_clear()
+                occlusion.cache_clear()
+                _, seconds = elapsed(lambda: render(np.arange(RATE) / RATE, settings))
+                self.row('hidden_lines', f'{case}_fade_render_1s', seconds * 1000, 'ms')
+        self.row('hidden_lines', 'fallback_calls_during_bench', occlusion.fallback_calls() - before)
 
     def editor_model(self):
         with self.window() as w:
@@ -385,9 +458,39 @@ class Benchmark:
             rc._static_sequence.cache_clear()
             scene_plan.cache_clear()
             settings = Settings(shapes=(Shape(solid=RECURRENCE_OBJECT, recurrence=plot),),
-                                source='Single tone', tone_frequency=55.)
+                                drive='frequency', frequency=Param(55.))
             _, seconds = elapsed(lambda: render(np.arange(RATE) / RATE, settings))
             self.row('recurrence', f'{label}_render_1s', seconds * 1000, 'ms')
+
+    def script(self):
+        from phosphor.engine import script_object as sc
+        from tests.fixtures.script_limits import limits_script
+        from tests.fixtures.script_limits import calibration_scripts
+        cases = [('limits', limits_script())]
+        # One kind of work each, near its budget: what one operation and one unit of array work cost here.
+        cases.extend((f'calibrate_{name}', code) for name, (code, _) in calibration_scripts().items())
+        cases.extend((name.lower().replace(' (loop)', '').replace(' ', '_'), sc.template_script(name))
+                     for name, source, detail in sc.TEMPLATES)
+        for label, code in cases:
+            source = code.source + f'\n# benchmark {time.perf_counter_ns()}\n'
+            _, seconds = elapsed(lambda: sc.check_script(source))
+            self.row('script', f'{label}_check', seconds * 1000, 'ms')
+            positions = np.arange(code.detail) / (code.detail - 1)
+            n = 5 if self.args.quick else 20
+            _, seconds = elapsed(lambda: [sc.evaluate(code, positions, k / 60, 120.) for k in range(n)])
+            self.row('script', f'{label}_evaluate_per_pose', seconds * 1000 / n, 'ms')
+            settings = Settings(shapes=(Shape(solid=sc.SCRIPT_OBJECT, script=code),),
+                                drive='frequency', frequency=Param(55.))
+            scene_plan.cache_clear()
+            sc._script_points.cache_clear()
+            _, seconds = elapsed(lambda: render(np.arange(RATE) / RATE, settings))
+            self.row('script', f'{label}_render_1s', seconds * 1000, 'ms')
+            if label == 'limits':
+                settings = replace(settings, drawing_hz=240.)
+                scene_plan.cache_clear()
+                sc._script_points.cache_clear()
+                _, seconds = elapsed(lambda: render(np.arange(RATE) / RATE, settings))
+                self.row('script', 'limits_render_1s_240hz', seconds * 1000, 'ms')
 
     def song_settings(self):
         if self._song is None:
@@ -471,6 +574,48 @@ class Benchmark:
             if label != 'none':
                 self.row('noise', f'{label}_extra_per_512_block', (costs[label] - costs['none']) * 1000 / len(blocks), 'ms')
 
+    def topology(self):
+        """Copy-heavy topology stacks (audit D9): Gridify 4x4x4 on text, Echo x8 on the dense model and a
+        Subdivide + Gridify stack near the vertex limit; 10 ms playback blocks at 48 and 96 kHz against
+        the block budget."""
+        from phosphor.audio.audio_preview import playback_block_frames
+
+        def gridify(count_x=4., count_y=4., count_z=4.):
+            return (new_transform(GRIDIFY).with_param('count_x', Param(count_x))
+                    .with_param('count_y', Param(count_y)).with_param('count_z', Param(count_z)))
+
+        model = model_from_obj(dense_mesh_obj(), 'Dense benchmark')[0]
+        e = new_transform(ECHO).with_param('copies', Param(8.))
+        s = new_transform(SUBDIVIDE).with_param('pieces', Param(16.))
+        cases = {
+            'baseline_text': Shape(solid='Text', text='HELLO'),
+            'gridify_444_text': Shape(solid='Text', text='HELLO', transforms=(gridify(),)),
+            'echo8_dense': Shape(solid=MODEL_OBJECT, model=model, transforms=(spin(), e)),
+        }
+        try:
+            cases['near_limit'] = Shape(transforms=(spin(), s, gridify(8., 8., 2.)))
+        except ValueError as error:
+            self.row('topology', 'near_limit_error', str(error))
+        if self.args.quick:
+            cases = {label: cases[label] for label in ('baseline_text', 'gridify_444_text')}
+        for case, shape in cases.items():
+            for rate in (48000, 96000):
+                block = playback_block_frames(rate)
+                blocks = [np.arange(start, start + block) / rate for start in range(0, rate, block)]
+                settings = Settings(shapes=(shape,), sample_rate=rate)
+                try:
+                    render(blocks[0], settings)  # Warm-up outside the timing.
+                    scene_plan.cache_clear()
+                    seconds = [elapsed(lambda t=t: render(t, settings))[1] for t in blocks]
+                except ValueError as error:
+                    self.row('topology', 'near_limit_error', str(error))
+                    continue
+                label = f'{case}_{rate // 1000}k'
+                self.stats('topology', f'{label}_block', seconds, maximum=True)
+                self.row('topology', f'{label}_p99_ms', float(np.percentile(seconds, 99)) * 1000, 'ms')
+                self.row('topology', f'{label}_over_budget_blocks', sum(value > block / rate for value in seconds))
+                self.row('topology', f'{label}_per_audio_second', float(sum(seconds)), 's/s')
+
     def map(self):
         """Map on the dense model, per pose frame, against a three-axis Scale expression."""
         scale = new_transform(SCALE)
@@ -490,6 +635,143 @@ class Benchmark:
                 scene_plan.cache_clear()
                 timings.append(elapsed(lambda: [scene_plan(k, 60., settings.shapes, 'No changes', 8.) for k in range(frames)])[1])
             self.row('map', f'{label}_scene_plan_per_frame', float(np.median(timings)) * 1000 / frames, 'ms')
+
+    def fourier(self):
+        """Fourier on text and a dense model, timed through a full plan miss per pose frame (F2).
+
+        Static rows are steady state: the Fourier caches are filled by one plan outside the timed
+        frames, as after an object's first pose frame; {label}_first_frame times that cold frame."""
+        text27 = Shape(solid='Text', text='PHOSPHOR OSCILLOSCOPE MUSIC')
+        text54 = Shape(solid='Text', text='THE QUICK BROWN FOX JUMPS OVER THE LAZY DOG 0123456789')
+        dense = Shape(solid=MODEL_OBJECT, model=model_from_obj(dense_mesh_obj(), 'Dense')[0])
+        model_route(dense.model)
+        frames = 10 if self.args.quick else 40
+        repeats = 2 if self.args.quick else 5
+
+        def measure(label, stack, warm=False):
+            shapes = (replace(shape, transforms=stack),)
+            try:
+                timings = []
+                if warm:
+                    cold = []
+                    for _ in range(repeats):
+                        scene_plan.cache_clear(); fourier_cache_clear()
+                        cold.append(elapsed(lambda: scene_plan(10**6, 60., shapes, 'No changes', 8.))[1])
+                    self.row('fourier', f'{label}_first_frame', float(np.median(cold)) * 1000, 'ms')
+                for _ in range(repeats):
+                    scene_plan.cache_clear()
+                    if not warm: fourier_cache_clear()
+                    timings.append(elapsed(lambda: [scene_plan(k, 60., shapes, 'No changes', 8.) for k in range(frames)])[1])
+                value = float(np.median(timings)) * 1000 / frames
+                self.row('fourier', f'{label}_scene_plan_per_frame', value, 'ms')
+                return value
+            except ValueError as error:
+                self.row('fourier', f'{label}_error', str(error))
+                return None
+
+        def path_points(label, stack):
+            shapes = (replace(shape, transforms=stack),)
+            try:
+                scene_plan.cache_clear()
+                fourier_cache_clear()
+                points = len(scene_plan(0, 60., shapes, 'No changes', 8.)[0]) - 1
+                self.row('fourier', label, points)
+                return points
+            except ValueError as error:
+                self.row('fourier', f'{label}_error', str(error))
+                return None
+
+        for name, shape in (('text27', text27), ('text54', text54), ('dense', dense)):
+            base = measure(f'{name}_base', ())
+            spin_base = measure(f'{name}_spin_base', (spin(),))
+            path_points(f'{name}_input_points', ())
+            for harmonics in (8, 32, 64):
+                fourier = new_transform(FOURIER).with_param('harmonics', Param(harmonics))
+                automated = new_transform(FOURIER).with_param(
+                    'harmonics', Param(float(harmonics), points=((0., .5, 'linear'), (4., 1., 'linear')), clock=(.5, 0.)))
+                static = measure(f'{name}_h{harmonics}_static', (fourier,), warm=True)
+                spin_before = measure(f'{name}_h{harmonics}_spin_before', (spin(), fourier))
+                measure(f'{name}_h{harmonics}_automated', (automated,))
+                if static is not None and base is not None:
+                    self.row('fourier', f'{name}_h{harmonics}_static_over_base', static - base, 'ms')
+                if spin_before is not None and spin_base is not None:
+                    self.row('fourier', f'{name}_h{harmonics}_refit_over_spin', spin_before - spin_base, 'ms')
+                path_points(f'{name}_h{harmonics}_path_points', (fourier,))
+            whole = (new_transform(FOURIER).with_param('harmonics', Param(8)).with_param('whole', Param(1.)),)
+            measure(f'{name}_h8_whole_static', whole, warm=True)
+
+    def hf5_bake_landing(self):
+        """HF5 (vt1-04): GUI-thread work when a Video Tracer bake lands, for smoke_hc_vt1's 60 s, 30 fps,
+        1,550-point trace. frames_decode is ModelAnimation.frames (zlib, cumsum, float64) on a fresh
+        animation, which the GUI thread used to pay on its first plan and the bake worker now pays."""
+        import copy
+        from phosphor.engine.trace_geometry import TraceSettings, bake_frames
+        from phosphor.engine.video_trace import VIDEO_TRACE_OBJECT, make_trace
+        from tests.fixtures.video_frames import moving_shapes
+        scenario = 'hf5_bake_landing'
+        seconds = 10. if self.args.quick else 60.
+        count = int(seconds * 30) + 1
+        settings = TraceSettings(points=1550, max_strokes=2)
+        model = bake_frames(moving_shapes(count, 96, 64), 30., settings)
+        trace = make_trace('', 'bench.avi', 0, '', 0., seconds, 30., settings, model)
+        self.row(scenario, 'frames', count)
+        decodes = []
+        for _ in range(5):
+            fresh = copy.copy(trace.model.animation); fresh.__dict__.pop('frames', None)
+            decodes.append(elapsed(lambda: fresh.frames)[1])
+        self.stats(scenario, 'frames_decode', decodes)
+
+    def video_trace(self):
+        """VT1: a one-minute 30 fps Video trace (synthetic frames) against the same Model played as an
+        animated 3D model: bake time, bake load, per pose frame plan cost, 10 ms playback blocks of a
+        Composer song with 3-note chords at 48 and 96 kHz, 8-voice chord cost, and stopped-Composer
+        display frames (Qt). Smoothness target (planning/video-trace.md): a trace costs no more per
+        frame and per block than the animated model with the same points."""
+        from phosphor.engine.composition import Project, Note, Clip, render_song
+        from phosphor.engine.model_animation import Playback
+        from phosphor.engine.trace_geometry import TraceSettings, bake_frames, trace_route
+        from phosphor.engine.video_trace import VIDEO_TRACE_OBJECT, make_trace, write_bake, read_bake, clear_cache
+        from tests.fixtures.video_frames import moving_shapes
+        seconds = 10. if self.args.quick else 60.
+        count = int(seconds * 30) + 1
+        frames = moving_shapes(count, 192, 128)
+        for points in (600, 1500):
+            label = f'p{points}'
+            settings = TraceSettings(points=points, max_strokes=2)
+            model, bake = elapsed(lambda: bake_frames(frames, 30., settings))
+            self.row('video_trace', f'{label}_bake', bake, 's')
+            trace = make_trace('', 'bench.mp4', 0, '', 0., seconds, 30., settings, model)
+            self.row('video_trace', f'{label}_payload', len(trace.model.animation.data) / 1024, 'KiB')
+            self.row('video_trace', f'{label}_frames_memory', trace.model.animation.frames.nbytes / 2**20, 'MiB')
+            with tempfile.TemporaryDirectory() as folder:
+                key = write_bake(folder, trace.model); clear_cache()
+                self.row('video_trace', f'{label}_load_bake', elapsed(lambda: read_bake(Path(folder) / f'{key}.phtrace', key).validate())[1], 's')
+            shapes = dict(trace=Shape(solid=VIDEO_TRACE_OBJECT, trace=trace),
+                          model=Shape(solid=MODEL_OBJECT, model=trace.model))
+            trace_route(trace.model); model_route(trace.model)
+            frames_timed = range(600, 600 + (10 if self.args.quick else 60))
+            for kind, shape in shapes.items():
+                for stack_label, stack in (('', ()), ('_spin', (spin(),)), ('_echo', (new_transform(ECHO),))):
+                    posed = (replace(shape, transforms=stack),)
+                    scene_plan.cache_clear()
+                    timings = [elapsed(lambda k=k: scene_plan(k, 60., posed, 'No changes', 8.))[1] for k in frames_timed]
+                    self.stats('video_trace', f'{label}_{kind}{stack_label}_scene_plan_per_frame', timings, maximum=True)
+                notes = tuple(Note(b * 2., 2., pitch) for b in range(int(seconds) // 1) for pitch in (48 + b % 5, 52 + b % 5, 55 + b % 5))
+                project = Project(notes=notes, clips=(Clip(0., seconds * 2., Settings(shapes=(replace(shape, animation=Playback()),)), 'drawing'),),
+                                  chords=True)
+                for rate in (48000, 96000):
+                    scene_plan.cache_clear()
+                    self.playback_blocks('video_trace', f'{label}_{kind}_chords3_block_{rate // 1000}k', project, rate, start=5.)
+                if points == 600:
+                    eight = Project(notes=tuple(Note(0., 8., p) for p in (48, 52, 55, 60, 64, 67, 72, 76)),
+                                    clips=(Clip(0., 8., Settings(shapes=(shape,)), 'drawing'),), chords=True)
+                    scene_plan.cache_clear()
+                    times = np.arange(RATE) / RATE + 2.
+                    self.row('video_trace', f'{label}_{kind}_8_voice_compute_per_audio_second',
+                             float(np.median([elapsed(lambda: render_song(times, eight, Settings()))[1] for _ in range(1 if self.args.quick else 3)])), 's/s')
+                    if kind == 'trace':
+                        scene_plan.cache_clear()
+                        self.composer_frames('video_trace', f'{label}_trace_', project)
 
     # Audit stage P7b (planning/agent_recommendations.md P4, P5, P6, P8, P10).
     def motion_path_dense(self):
@@ -518,7 +800,7 @@ class Benchmark:
         import tracemalloc
         model = model_from_obj(dense_mesh_obj(120, 120), 'Dense 120')[0]
         settings = Settings(shapes=(Shape(solid=MODEL_OBJECT, model=model, transforms=(spin(),)),),
-                            source='Single tone', tone_frequency=55.)
+                            drive='frequency', frequency=Param(55.))
         render(np.arange(512) / RATE, settings)  # Route, validation and imports outside the trace.
         self.row('scene_plan_memory', 'model_edges', len(model.edges))
         scene_plan.cache_clear(); gc.collect()
@@ -554,7 +836,7 @@ class Benchmark:
             self.row('drawing_16k', f'{count}_hash', float(np.median([elapsed(lambda: hash(drawing))[1]
                                                                       for _ in range(repeats)])) * 1000, 'ms')
             settings = Settings(shapes=(Shape(solid=CUSTOM_OBJECT, custom=drawing, transforms=(spin(),)),),
-                                source='Single tone', tone_frequency=55.)
+                                drive='frequency', frequency=Param(55.))
             render(np.arange(512) / RATE, settings)
             self.row('drawing_16k', f'{count}_validate', float(np.median([elapsed(lambda: validate(settings))[1]
                                                                           for _ in range(repeats)])) * 1000, 'ms')
@@ -699,7 +981,7 @@ class Benchmark:
         planned = scene_shapes(settings)
         def plan(k):
             return scene_plan(k, settings.drawing_hz, planned, settings.travel_mode, settings.travel_speed,
-                              settings.motion_time_offset, settings.shape_redraw_count, settings.route_mode, settings.tempo)
+                              settings.motion_time_offset, settings.shape_redraw_count, settings.route_mode, settings.tempo, scene_stack=settings.scene_stack)
         frames = range(600, 600 + (10 if self.args.quick else 60))  # From 10 s at 60 Hz.
         scene_plan.cache_clear()
         self.stats(scenario, 'scene_plan_cold', [elapsed(lambda k=k: plan(k))[1] for k in frames], maximum=True)
@@ -715,6 +997,48 @@ class Benchmark:
     def q1_complex_scene(self):
         """Q1 complex scene, nothing automated."""
         self.q1_scene('q1_complex_scene', 'static')
+
+    def rx2_scene_stack(self):
+        """Cold Q1 pose plans, with the scene call also measured on its exact batched inputs."""
+        import q1_workloads as q1
+        from unittest.mock import patch
+        from phosphor.engine import signal_engine as se
+        from phosphor.engine.composition import clip_settings
+        from phosphor.engine.transforms import new_transform, ROTATE, PERSPECTIVE, OBJECT_AXES, Param
+        project = q1.complex_project(self.args.quick, 'static')
+        settings = clip_settings(project.clips[0], Settings(), project)
+        steps = (new_transform(ROTATE, axes=OBJECT_AXES).with_param('y', Param(0., '30*t')),
+                 new_transform(PERSPECTIVE).with_param('distance', Param(4.)))
+        scenario = 'rx2_scene_stack'
+        timings, calls = [], []
+        original = se.apply_scene_stack
+        self.row(scenario, 'objects', len(settings.shapes))
+        def plan(k, stack):
+            return se.scene_plan(k, settings.drawing_hz, settings.shapes, settings.travel_mode, settings.travel_speed,
+                                 settings.motion_time_offset, settings.shape_redraw_count, settings.route_mode,
+                                 settings.tempo, scene_stack=stack)
+        # Paired per frame (each frame's two cold plans back to back), so machine drift cancels.
+        plain, staged = [], []
+        for _ in range(3):
+            for k in range(600, 660):
+                for stack, values in (((), plain), (steps, staged)):
+                    se.scene_plan.cache_clear()
+                    values.append(elapsed(lambda: plan(k, stack))[1])
+        self.stats(scenario, 'object_stack_only', plain)
+        self.stats(scenario, 'with_scene_stack', staged)
+        timings.extend((0., float(np.median(np.subtract(staged, plain)))))
+        for k in range(600, 660):
+            captured = []
+            def capture(points, stack, *args, **kwargs):
+                if stack == steps: captured.append((points, stack, args, kwargs))
+                return original(points, stack, *args, **kwargs)
+            se.scene_plan.cache_clear()
+            with patch.object(se, 'apply_scene_stack', capture): plan(k, steps)
+            if len(captured) != 1: raise RuntimeError('Expected one batched scene call per pose')
+            points, stack, args, kwargs = captured[0]
+            calls.append(elapsed(lambda: original(points, stack, *args, **kwargs))[1])
+        self.row(scenario, 'scene_stack_added_ms', (timings[1] - timings[0])*1000., 'ms')
+        self.row(scenario, 'scene_stack_call_ms', float(np.median(calls))*1000., 'ms')
 
     def q1_automated_scene(self):
         """Q1 complex scene with every object variable, transform number, Path Start/Trace, size and
@@ -997,6 +1321,28 @@ class Benchmark:
                     ticks.append(elapsed(w.autosave_now)[1])
                     if w.recovery_writer is not None: w.recovery_writer.flush(30.)
                 self.stats('recovery_write_20k', 'window_tick', ticks, maximum=True)
+                # HF4 (p12-01): the longest GUI event-loop gap from an autosave tick until the
+                # worker is idle, as the hand check's StallProbe measures it (a 5 ms precise timer,
+                # so 5 ms is no stall). Target: under 30 ms.
+                from PySide6.QtCore import QEventLoop, QTimer, Qt
+                stalls = []
+                for k in range(repeats):
+                    w.set_project(replace(project, bpm=150. + k)); w.commit_history()
+                    self.loop(60)
+                    probe = dict(last=time.perf_counter(), longest=0.)
+
+                    def tick():
+                        now = time.perf_counter()
+                        probe['longest'] = max(probe['longest'], now - probe['last']); probe['last'] = now
+                    loop, timer, poll = QEventLoop(), QTimer(), QTimer()
+                    timer.setTimerType(Qt.TimerType.PreciseTimer); timer.timeout.connect(tick)
+                    poll.timeout.connect(lambda: loop.quit() if not w.recovery_writer.busy() else None)
+                    probe['last'] = time.perf_counter(); timer.start(5)
+                    w.autosave_now(); poll.start(5)
+                    loop.exec(); self.loop(15); tick()
+                    timer.stop(); poll.stop()
+                    stalls.append(probe['longest'])
+                self.stats('recovery_write_20k', 'gui_stall_during_autosave', stalls, maximum=True)
                 w.autosave_enabled = False
 
     @contextmanager

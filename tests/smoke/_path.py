@@ -21,6 +21,10 @@ def check_guarded_paints():
         os._exit(1)  # Raising from atexit would leave a successful exit code.
 
 
+os.environ.setdefault('PHOSPHOR_AI_MODELS', str(
+    (Path(os.environ['PHOSPHOR_USER_DIR']).expanduser().resolve()
+     if os.environ.get('PHOSPHOR_USER_DIR') else Path(__file__).resolve().parents[2]/'.user')/'ai-models'))
+
 if not os.environ.get('PHOSPHOR_USER_DIR'):
     _user = tempfile.mkdtemp(prefix='phosphor-smoke-user-')
     os.environ['PHOSPHOR_USER_DIR'] = _user

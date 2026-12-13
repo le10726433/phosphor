@@ -16,8 +16,8 @@ from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushB
 
 from phosphor.engine import cycle_inspection as ci
 from phosphor.engine.composition import COMPOSER, NoteSource, clip_settings
-from phosphor.engine.signal_engine import source_frequency
-from phosphor.audio.midi_synth import MIDI_SOURCE
+from phosphor.engine.signal_engine import source_frequency, live_midi
+from phosphor.engine.frequency_drive import FrequencySource
 from phosphor.display.qt_geometry import stroke_edges, stroke_triangles
 from phosphor.editor.panel_widgets import InlineCaption
 
@@ -54,12 +54,15 @@ def dashes(a, b, dash=6., gap=4.):
     return _pairs(a[segment] + delta[segment] * (start * scale)[:, None], a[segment] + delta[segment] * (end * scale)[:, None])
 
 
-def route_strokes(points, travel, width, dashed=True):
-    """Triangles for a route: drawing segments solid, travel dashed (or left out)."""
+def route_strokes(points, travel, width, dashed=True, hidden=None):
+    """Triangles for a route: drawing solid, travel dashed, hidden dotted."""
     if len(points) < 2: return np.empty((0, 2), dtype=np.float32)
     a, b = points[:-1], points[1:]
-    pieces = [stroke_edges(*_pairs(a[~travel], b[~travel]), width)]
+    hidden = np.zeros(len(travel), dtype=bool) if hidden is None else np.asarray(hidden)
+    drawing = ~travel & ~hidden
+    pieces = [stroke_edges(*_pairs(a[drawing], b[drawing]), width)]
     if dashed and travel.any(): pieces.append(stroke_edges(*dashes(a[travel], b[travel]), width))
+    if hidden.any(): pieces.append(stroke_edges(*dashes(a[hidden], b[hidden], dash=2., gap=4.), width))
     return np.concatenate(pieces)
 
 
@@ -68,7 +71,7 @@ def _ring(center, radius, width, sides=20):
     return stroke_triangles(center + np.column_stack((np.cos(angles), np.sin(angles))) * radius, width)
 
 
-def _chevrons(points, travel, size=6.):
+def _chevrons(points, travel, size=6., hidden=None):
     """Direction marks: a small arrowhead every ARROW_SPACING pixels of route."""
     a, b = points[:-1], points[1:]
     delta = b - a; length = np.linalg.norm(delta, axis=1)
@@ -78,6 +81,7 @@ def _chevrons(points, travel, size=6.):
     marks = np.arange(spacing / 2, arc[-1], spacing)
     segment = np.clip(np.searchsorted(arc, marks, side='right') - 1, 0, len(a) - 1)
     keep = length[segment] > 1e-6
+    if hidden is not None: keep &= ~hidden[segment]
     segment, marks = segment[keep], marks[keep]
     unit = delta[segment] / length[segment, None]
     tip = a[segment] + unit * (marks - arc[segment])[:, None]
@@ -97,16 +101,18 @@ def overlay_layers(inspection, reference, index, w, h, scale, palette, samples=T
     layers = []
     if reference is not None and show_reference:
         points = _screen(reference.points, w, h, scale)
-        layers.append((route_strokes(points, np.asarray(reference.travel), 1.6), faded(muted, .85)))
+        layers.append((route_strokes(points, np.asarray(reference.travel), 1.6, hidden=getattr(reference, 'hidden', None)), faded(muted, .85)))
     else: layers.append((empty, QColor('transparent')))
     if inspection is None:
         return layers + [(empty, QColor('transparent'))] * (LAYERS - 1)
     points = _screen(inspection.points, w, h, scale); travel = np.asarray(inspection.travel)
-    layers.append((route_strokes(points, travel, 1.), faded(accent, .55)))
+    hidden = getattr(inspection, 'hidden', None)
+    hidden = np.zeros(len(travel), dtype=bool) if hidden is None else np.asarray(hidden)
+    layers.append((route_strokes(points, travel, 1., hidden=hidden), faded(accent, .55)))
     info = ci.sample_info(inspection, index)
     focus = []
     if info.shape >= 0 and not info.travel:
-        mine = (inspection.point_shape[:-1] == info.shape) & ~travel
+        mine = (inspection.point_shape[:-1] == info.shape) & ~travel & ~hidden
         a, b = points[:-1][mine], points[1:][mine]
         focus.append(stroke_edges(*_pairs(a, b), 2.2))
     current = points[[info.segment, info.segment + 1]]
@@ -117,7 +123,7 @@ def overlay_layers(inspection, reference, index, w, h, scale, palette, samples=T
         square = np.array([[-1.3, -1.3], [1.3, -1.3], [1.3, 1.3], [-1.3, -1.3], [1.3, 1.3], [-1.3, 1.3]])
         layers.append(((beam[:, None, :] + square[None]).reshape(-1, 2).astype(np.float32), faded(fg, .7)))
     else: layers.append((empty, QColor('transparent')))
-    marks = [_chevrons(points, travel)]
+    marks = [_chevrons(points, travel, hidden=hidden)]
     start = beam[0]
     marks.append(stroke_triangles(start + np.array([[-6, -6], [6, -6], [6, 6], [-6, 6], [-6, -6]]), 1.6))
     if len(inspection.corners):
@@ -149,7 +155,7 @@ class CycleInspectorPanel(QWidget):
         self.close_button.clicked.connect(lambda checked=False: self.window.close_inspector())
         layout.addWidget(self.close_button)
         intro = QLabel('Freezes the pose and shows one drawing cycle: solid lines draw, dashed lines travel, '
-                       'arrows give the direction. Display only: the audio never changes.')
+                        'arrows give the direction. Dotted lines are hidden (Hidden lines) and take no time. Display only: the audio never changes.')
         intro.setWordWrap(True); layout.addWidget(intro)
         row = QHBoxLayout(); layout.addLayout(row)
         self.inspect_button = QPushButton('Inspect'); self.inspect_button.setObjectName('inspect_cycle')
@@ -293,10 +299,11 @@ class CycleInspectorPanel(QWidget):
             project = w.output_project(); clip = project.clips[clip_index]
             settings = clip_settings(clip, machine, project)
             offset = float(project.seconds(clip.start - clip.time_offset)) if clip.local_time else 0.
-            pitch = float(NoteSource(project, offset).frequency_at(np.array([pose]))[0])
+            source = FrequencySource(settings) if settings.drive == 'frequency' else NoteSource(project, offset)
+            pitch = float(source.frequency_at(np.array([pose]))[0])
             return settings, pose, pitch
         settings = replace(machine, motion_time_offset=motion)
-        pitch = 0. if settings.source == MIDI_SOURCE else float(source_frequency(np.array([pose]), settings)[0])
+        pitch = 0. if live_midi(settings) else float(source_frequency(np.array([pose]), settings)[0])
         return settings, pose, pitch
 
     def use_source_pitch(self, update=True):

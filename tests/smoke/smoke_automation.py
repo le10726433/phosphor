@@ -55,18 +55,18 @@ with patch.object(project_files, 'WORKSPACE_PATH', root / 'workspace.json'), pat
     QTest.mouseMove(view, at(8., -1.)); QTest.mouseRelease(view, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, at(8., -1.))
     points = get_points(w.project.clips[0], key)
     assert len(points) == 3 and points[1][0] == 8. and abs(points[1][1] + 1.) < .08, points
-    # Shift-drag changes only the gain; the beat stays.
+    # Shift-drag locks to the first direction moved (here the gain); the beat stays (AN2).
     QTest.mousePress(view, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.ShiftModifier, at(8., points[1][1]))
-    target = at(10., .5)  # QTest.mouseMove carries no modifiers; send the move with Shift held.
+    target = at(8.6, .5)  # QTest.mouseMove carries no modifiers; send the move with Shift held.
     app.sendEvent(view, QMouseEvent(QEvent.Type.MouseMove, QPointF(target), QPointF(view.mapToGlobal(target)), Qt.MouseButton.NoButton,
                                     Qt.MouseButton.LeftButton, Qt.KeyboardModifier.ShiftModifier))
-    QTest.mouseRelease(view, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.ShiftModifier, at(10., .5))
+    QTest.mouseRelease(view, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.ShiftModifier, at(8.6, .5))
     points = get_points(w.project.clips[0], key)
     assert points[1][0] == 8. and abs(points[1][1] - .5) < .08, points
     assert w.scene.selected == 0 and w.scene.shape.transforms[0].param('z').points == points  # The clip scene follows.
 
     # Rendered samples follow the lane: at beat 8 Rotate Z is 80 × gain.
-    machine = replace(w.output_settings(), source='Single tone')
+    machine = replace(w.output_settings(), drive='notes', source=q.SCALE_NAME)
     project = w.project; plain = replace(project, clips=(replace(project.clips[0], settings=replace(project.clips[0].settings,
         shapes=(replace(project.clips[0].settings.shapes[0], transforms=(project.clips[0].settings.shapes[0].transforms[0].with_param('z',
             replace(project.clips[0].settings.shapes[0].transforms[0].param('z'), value=80. * points[1][1], points=())),)),))),))

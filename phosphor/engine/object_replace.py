@@ -3,6 +3,9 @@
 Pure functions on frozen Shapes; the editor's Objects-list menu (qt_app.replace_objects) calls
 them inside one Undo step.
 
+Replacing an asset with the same type changes only its drawing, model or trace and fits
+playback to the new animation; an absent or equal asset leaves the Shape itself unchanged.
+
 - Carried over unchanged: uid, list position, placement (position, size, rotation, spin),
   Path Start/Trace, motion binding, mute, Bypass all, the transform stack, and the placement,
   path, transform and On/Off lanes, and the object's variables (T5, Shape.transform_variables,
@@ -30,16 +33,21 @@ from phosphor.engine.automation import PARKED_LANE, parked_lane, parked_lanes, w
 from phosphor.engine.custom_shape import CUSTOM_OBJECT
 from phosphor.engine.function_plot import PARAMETRIC_OBJECT, FunctionPlot
 from phosphor.engine.model_object import MODEL_OBJECT
+from phosphor.engine.model_animation import Playback
+from phosphor.engine.video_trace import VIDEO_TRACE_OBJECT
 from phosphor.engine.recurrence import RECURRENCE_OBJECT, RecurrencePlot
+from phosphor.engine.script_object import SCRIPT_OBJECT, ScriptCode, DEFAULT_SOURCE, synced_variables, renamed_source
 from phosphor.engine.vector_text import TEXT_OBJECT, DEFAULT_TEXT
 from phosphor.engine.matrix_rain import MATRIX_OBJECT, MatrixConfig
 from phosphor.engine.solids import PARAMETRIC_SOLIDS
 
 ADD_TEXT = 'HELLO'  # Text of a new Text object (Add object › Text).
-EQUATIONS = {PARAMETRIC_OBJECT: 'plot', RECURRENCE_OBJECT: 'recurrence'}
-TYPE_FIELDS = ('text', 'custom', 'model', 'plot', 'recurrence', 'matrix', 'shape_params')
+SAME_TYPE_KINDS = frozenset({CUSTOM_OBJECT, MODEL_OBJECT, VIDEO_TRACE_OBJECT})
+EQUATIONS = {PARAMETRIC_OBJECT: 'plot', RECURRENCE_OBJECT: 'recurrence', SCRIPT_OBJECT: 'script'}
+TYPE_FIELDS = ('text', 'custom', 'model', 'plot', 'recurrence', 'matrix', 'shape_params', 'trace', 'script')
 FIELD_TYPES = {'text': TEXT_OBJECT, 'custom': CUSTOM_OBJECT, 'model': MODEL_OBJECT,
-               'plot': PARAMETRIC_OBJECT, 'recurrence': RECURRENCE_OBJECT, 'matrix': MATRIX_OBJECT}
+               'plot': PARAMETRIC_OBJECT, 'recurrence': RECURRENCE_OBJECT, 'matrix': MATRIX_OBJECT,
+               'trace': VIDEO_TRACE_OBJECT, 'script': SCRIPT_OBJECT}
 
 
 def new_shape(solid):
@@ -49,13 +57,15 @@ def new_shape(solid):
     if solid == MATRIX_OBJECT: return Shape(solid=MATRIX_OBJECT, matrix=MatrixConfig())
     if solid == PARAMETRIC_OBJECT: return Shape(solid=PARAMETRIC_OBJECT, plot=FunctionPlot())
     if solid == RECURRENCE_OBJECT: return Shape(solid=RECURRENCE_OBJECT, recurrence=RecurrencePlot())
+    if solid == SCRIPT_OBJECT:
+        return Shape(solid=SCRIPT_OBJECT, script=ScriptCode(DEFAULT_SOURCE, variables=synced_variables(DEFAULT_SOURCE, ())))
     return Shape(solid=solid)
 
 
 def type_field(solid):
     """The Shape field that holds solid's own data, or None for the built-in solids."""
     if solid in PARAMETRIC_SOLIDS: return 'shape_params'
-    return {TEXT_OBJECT: 'text', CUSTOM_OBJECT: 'custom', MODEL_OBJECT: 'model', MATRIX_OBJECT: 'matrix', **EQUATIONS}.get(solid)
+    return {TEXT_OBJECT: 'text', CUSTOM_OBJECT: 'custom', MODEL_OBJECT: 'model', MATRIX_OBJECT: 'matrix', VIDEO_TRACE_OBJECT: 'trace', **EQUATIONS}.get(solid)
 
 
 def parked_fields(shape):
@@ -90,7 +100,7 @@ def declaring_type(shape, name):
 def equation_variables(shape):
     """{name: what declares it} for the variables of shape's equations, active and parked; an
     object variable (T5) cannot take these names (user decision, November 21, 2026)."""
-    labels = {PARAMETRIC_OBJECT: 'Parametric equations', RECURRENCE_OBJECT: 'Recurrence equations'}
+    labels = {PARAMETRIC_OBJECT: 'Parametric equations', RECURRENCE_OBJECT: 'Recurrence equations', SCRIPT_OBJECT: 'Script'}
     result = {}
     for solid, field in EQUATIONS.items():
         equation = getattr(shape, field)
@@ -106,12 +116,22 @@ def renamed_clashes(equation, taken, notices=None):
     from phosphor.engine.transforms import renamed_expression
     if equation is None or not any(v.name in taken for v in equation.variables): return equation
     used = {v.name for v in equation.variables} | set(taken)
+    if isinstance(equation, ScriptCode):
+        import ast
+        from phosphor.engine.script_object import check_script, reserved_names
+        check_script(equation.source)
+        used.update(reserved_names())
+        for node in ast.walk(ast.parse(equation.source)):
+            if isinstance(node, ast.Name): used.add(node.id)
+            elif isinstance(node, ast.arg): used.add(node.arg)
+            elif isinstance(node, ast.FunctionDef): used.add(node.name)
     for variable in equation.variables:
         if variable.name not in taken: continue
         suffix = 2
         while f'{variable.name}_{suffix}' in used: suffix += 1
         new = f'{variable.name}_{suffix}'; used.add(new)
-        formulas = {axis: renamed_expression(getattr(equation, axis), variable.name, new) for axis in ('x', 'y', 'z')}
+        formulas = (dict(source=renamed_source(equation.source, variable.name, new)) if isinstance(equation, ScriptCode)
+                    else {axis: renamed_expression(getattr(equation, axis), variable.name, new) for axis in ('x', 'y', 'z')})
         equation = replace(equation, variables=tuple(replace(v, name=new) if v.name == variable.name else v
                                                      for v in equation.variables), **formulas)
         if notices is not None:
@@ -121,7 +141,8 @@ def renamed_clashes(equation, taken, notices=None):
 
 def needs_input(shape, solid):
     """Whether replacing shape with solid needs a new drawing or model (none is parked)."""
-    return (solid == CUSTOM_OBJECT and shape.custom is None) or (solid == MODEL_OBJECT and shape.model is None)
+    return ((solid == CUSTOM_OBJECT and shape.custom is None) or (solid == MODEL_OBJECT and shape.model is None)
+            or (solid == VIDEO_TRACE_OBJECT and shape.trace is None))
 
 
 def _reclaim(lanes, equation):
@@ -163,11 +184,30 @@ def _without_points(equation):
     return replace(equation, variables=tuple(replace(v, points=()) for v in equation.variables))
 
 
-def replaced(shape, solid, custom=None, model=None, notices=None):
+def fitted_playback(playback, animation):
+    """Keep playback timing with trims fitted to animation; static assets reset playback."""
+    if animation is None: return Playback()
+    trim_in = min(max(0., playback.trim_in), animation.duration)
+    trim_out = None if playback.trim_out is None else min(playback.trim_out, animation.duration)
+    if trim_out is not None and trim_out <= trim_in: trim_in, trim_out = 0., None
+    return replace(playback, trim_in=trim_in, trim_out=trim_out)
+
+
+def replaced(shape, solid, custom=None, model=None, notices=None, trace=None):
     """shape as a solid object. A parked drawing or model comes back before custom or model
     (the new one the editor asked for); ValueError if neither exists (needs_input). An
-    incoming equation variable named like an object variable is renamed (renamed_clashes)."""
-    if solid == shape.solid: return shape
+    incoming equation variable named like an object variable is renamed (renamed_clashes).
+
+    Same-type assets replace only a different supplied drawing, model or trace, fitting
+    playback to a new animation. An absent or equal asset, or any other type, keeps shape."""
+    if solid == shape.solid:
+        if solid == CUSTOM_OBJECT and custom is not None and custom != shape.custom:
+            return replace(shape, custom=custom)
+        if solid == MODEL_OBJECT and model is not None and model != shape.model:
+            return replace(shape, model=model, animation=fitted_playback(shape.animation, model.animation))
+        if solid == VIDEO_TRACE_OBJECT and trace is not None and trace != shape.trace:
+            return replace(shape, trace=trace, animation=fitted_playback(shape.animation, trace.model.animation))
+        return shape
     values = dict(solid=solid)
     outgoing = active_equation(shape)
     field = EQUATIONS.get(shape.solid)
@@ -187,6 +227,12 @@ def replaced(shape, solid, custom=None, model=None, notices=None):
         elif solid == MODEL_OBJECT and shape.model is None:
             if model is None: raise ValueError('Choose a 3D model first.')
             values['model'] = model
+        elif solid == VIDEO_TRACE_OBJECT:
+            if shape.trace is not None: values['trace'] = shape.trace
+            elif trace is not None: values['trace'] = trace
+            else: raise ValueError('Trace a video first.')
+    if {shape.solid, solid} == {MODEL_OBJECT, VIDEO_TRACE_OBJECT}:
+        values['animation'] = Playback()  # A model's trim must not apply to a trace, or back.
     return replace(shape, lanes=lanes, **values)
 
 

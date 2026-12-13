@@ -14,6 +14,7 @@ import sys
 import threading
 import time
 import uuid
+import weakref
 
 import numpy as np
 from PySide6.QtCore import Qt, QTimer, QSignalBlocker, Signal, Slot, QPoint, QPointF, QEvent, QSize, QUrl
@@ -35,7 +36,7 @@ from phosphor.storage.transform_presets import TRANSFORM_PRESETS_PATH
 from phosphor.engine.transform_presets import (STEP as TRANSFORM_STEP, STACK as TRANSFORM_STACK,
                                                APPEND as TRANSFORM_APPEND, REPLACE as TRANSFORM_REPLACE)
 from phosphor.storage.app_files import (read_preferences, DEFAULT_PREFERENCES, validated_preferences,
-                       PREFERENCES_PATH, atomic_json, read_scene)
+                       PREFERENCES_PATH, atomic_json, read_scene, keep_unreadable)
 from phosphor.engine.signal_engine import render, select_signal, source_duration, export_wav, projected_solid, posed_object, shape_geometry, planned_components, Shape,posed_shapes,is_motion_guide,world_motion_route,validate,planned_path,scene_shapes,MAX_SPIN
 from phosphor.engine.custom_shape import Drawing, CUSTOM_OBJECT, compiled
 from phosphor.engine.model_object import MODEL_OBJECT, MAX_MODEL_EDGES
@@ -43,7 +44,7 @@ from phosphor.engine.mesh_formats import load_model, read_mesh, source_triangles
 from phosphor.editor.model_import_dialog import ModelImportDialog, run_with_progress, tradeoff_notes
 from phosphor.engine.svg_import import load_svg
 from phosphor.audio.midi_synth import MIDI_SOURCE, NOTE_DECAYS
-from phosphor.audio.score_source import (SOURCES, MIDI_FILE_SOURCE, SCALE_NAME, TONE_SOURCE, SCALE_TYPES, NOTE_RANGE, TONE_RANGE,
+from phosphor.audio.score_source import (SOURCES, MIDI_FILE_SOURCE, SCALE_NAME, SCALE_TYPES, NOTE_RANGE,
     SCORE_FOLDER, file_tempo, note_name, scale_ladder, score_arrays)
 from phosphor.engine.solids import (
     SOLIDS, PLATONIC_SOLIDS, EXTRA_SOLIDS, POLYGONS, EXTRA_2D, CURVES, EXTRA_CURVES,
@@ -60,35 +61,45 @@ from phosphor.display import theme as themes
 from phosphor.display.branding import APP_NAME, logo_path
 from phosphor.editor.qt_scene import Scene
 from phosphor.editor.text_undo import TextUndoKeys, text_target, text_history
-from phosphor.engine.signal_engine import audition_shapes, object_id, object_stack, shape_connectors, cached_route_positions, _final_pose
+from phosphor.engine.signal_engine import audition_shapes, object_id, object_stack, shape_connectors, cached_route_positions, _final_pose, object_model, object_frame
+from phosphor.engine import video_trace, beam_lanes, frequency_drive
+from phosphor.engine.signal_engine import live_midi, without_anchor
+from phosphor.engine.composition import prefill_frequencies
+from phosphor.engine.transforms import Field
+from phosphor.engine.video_trace import VIDEO_TRACE_OBJECT
 from phosphor.display.qt_scope import GpuScope
 from phosphor.engine.automation import lane_points
 from phosphor.engine.lane_access import get_points, set_points, default_points
 from phosphor.engine.object_replace import replaced, needs_input, equation_variables
-from phosphor.editor.transform_panel import TransformPanel, ParamField, AUTOMATED, automation_actions, switch_action
+from phosphor.editor.transform_panel import TransformPanel, ParamField, AUTOMATED, automation_actions, switch_action, _Message
 from phosphor.editor.composer_view import ComposerPanel, position_text, AUDIO_TRACK
+from phosphor.editor.bars_dialog import BarsDialog
 from phosphor.editor.lane_strip import LANE_HEIGHT
 from phosphor.engine.tempo_map import Meter
-from phosphor.engine.composition import (COMPOSER, SANDBOX, WORKSPACES, BEATS_PER_BAR, DEFAULT_CLIP_BEATS, MAX_BEATS, new_project,
+from phosphor.engine.composition import (COMPOSER, SANDBOX, WORKSPACES, BEATS_PER_BAR, DEFAULT_CLIP_BEATS, MAX_BEATS, MAX_CLIPS, new_project,
     render_song, song_cycle, song_seconds, export_song, add_clip, remove_clip, fit_clip, with_clip, duplicated_clip_named, validate_project, clip_settings)
 from phosphor.engine.track_chain import ChainState
-from phosphor.storage.project_files import read_project, save_project, project_document, read_workspace, write_workspace, PROJECT_SUFFIX
-from phosphor.engine.audio_clips import audio_clip_from_file, audio_clip_end_beats, decoded, alias_decoded, matches, processing_tail
+from phosphor.storage.project_files import read_project, save_project, save_project_bakes, project_document, read_workspace, write_workspace, PROJECT_SUFFIX
+from phosphor.engine.audio_clips import audio_clip_from_file, audio_clip_end_beats, decoded, alias_decoded, matches, processing_tail, fingerprint
 from phosphor.engine import audio_clips
 from phosphor.engine import audio_edit, audio_media, audio_tracks
+from phosphor.engine import song_edit
 from phosphor.editor.composer_view import track_layout
 from phosphor.engine.transforms import START_FIELD, TRACE_FIELD, PATH_HELP, PATH_EXPRESSION_HELP, path_expression, stack_varies_with_time
-from phosphor.engine.transforms import apply_topology_stack, has_topology, uses_position, variable_values
+from phosphor.engine.transforms import apply_topology_stack, has_topology, uses_position, variable_values, variable_names
 from phosphor.editor.function_panel import FunctionPanel
-from phosphor.editor.browser_panel import BrowserPanel, LeftPanel
+from phosphor.editor.browser_panel import BrowserPanel, LeftPanel, library_payload
 from phosphor.editor.quick_add import QuickAddDialog, collect_entries, FILTER_ALL, FILTER_TRANSFORMS
 from phosphor.editor.track_effects_window import TrackEffectsPanel
 from phosphor.editor.recurrence_panel import RecurrencePanel
+from phosphor.editor.script_panel import ScriptPanel
+from phosphor.engine.script_object import SCRIPT_OBJECT
 from phosphor.engine.recurrence import RECURRENCE_OBJECT, RECURRENCE_GROUPS
 from phosphor.editor.video_player import VideoPanel, VideoPlayer, LINE_WIDTH, field_gain, clock
 from phosphor.engine.function_plot import PARAMETRIC_OBJECT, PARAMETRIC_GROUPS
 from phosphor.engine.transform_presets import BUILTIN_RECIPES
 from phosphor.editor.preference_panels import AppearanceEditor, SignalOutputEditor
+from phosphor.editor.scene_colour_panel import SceneColourPanel
 from phosphor.display.time_sweep import DEFAULT_WINDOW_MS, EDGES, EDGE_RISING, SEPARATION_RANGE, TRIGGERS, TRIGGER_BOTH, TRIGGER_X, WINDOW_RANGE_MS, DualSweep
 from phosphor.storage.signal_preferences import (SIGNAL_PREFERENCES_PATH, DEFAULT_SIGNAL_PREFERENCES,
     validated_signal_preferences,read_signal_preferences,MAX_REDRAWS)
@@ -103,6 +114,8 @@ from phosphor.editor.audio_help import AUDIO_TROUBLESHOOTING, MACOS_AUDIO_TROUBL
 from phosphor.display.qt_geometry import stroke_triangles, stroke_edges
 from phosphor.editor import monitor_window
 from phosphor.editor.manual_view import ManualWindow
+from phosphor.editor.performance_hud import PerformanceHud
+from phosphor.editor.performance_stats import hud_rows
 from phosphor.editor.monitor_window import exit_key
 from phosphor.editor.shortcuts import key_sequences, default_key_sequences, set_overrides as set_shortcut_overrides
 from phosphor.storage.shortcut_bindings import (SCOPES as SHORTCUT_SCOPES, ShortcutBindings, read_bindings, write_bindings,
@@ -122,10 +135,12 @@ from phosphor.editor.layout_metrics import (ENTRY_WIDTH, ENTRY_MIN, SLIDER_STRET
 PANEL_INPUT, PANEL_SCENE, PANEL_MIX, PANEL_APPEARANCE, PANEL_SIGNAL = 'Input', 'Scene', 'Mix', 'Appearance', 'Signal output'
 PANELS = (PANEL_INPUT, PANEL_SCENE, PANEL_MIX, PANEL_APPEARANCE, PANEL_SIGNAL)
 BROWSER = 'Browser'  # The bar button that shows the browser panel (AW4); not a side panel.
+EFFECTS = 'Effects'
 PANEL_INSPECT = 'Inspect cycle'  # No bar button: View › Inspect one cycle and the Objects list menu open it.
 MONITOR_INPUTS = ('Generated scene / MIDI', 'System audio (visualization)', 'Video file (phosphor CRT)')
 MONITOR_GENERATED, MONITOR_SYSTEM, MONITOR_VIDEO = range(3)
 NO_MIDI_DEVICE = 'None'
+FREQUENCY_SOURCE = 'Frequency'
 # Viewport handles (UI1): shown while the pointer moves over the scope and for HANDLE_HOLD
 # seconds after it last moved, then faded out over HANDLE_FADE; always shown during a drag.
 # HANDLE_DIM is their opacity at full show (a dimmed accent); AXIS_OPACITY the XYZ key's.
@@ -136,7 +151,8 @@ _HANDLE_RING = stroke_triangles(np.column_stack([np.cos(_HANDLE_ANGLES), np.sin(
 _CORNER_BOX = stroke_triangles(np.array([[-6,-6],[6,-6],[6,6],[-6,6],[-6,-6]], dtype=np.float32), 1.5)
 _AXIS_GLYPHS = tuple(
     np.concatenate([stroke_triangles(np.array(line, dtype=np.float32), 1.5) for line in lines])
-    for lines in (([[0,0],[6,8]], [[6,0],[0,8]]), ([[0,0],[3,4],[6,0]], [[3,4],[3,8]]), ([[0,0],[6,0],[0,8],[6,8]],))
+    for lines in (([[0,0],[6,8]], [[6,0],[0,8]]), ([[0,0],[3,4],[6,0]], [[3,4],[3,8]]), ([[0,0],[6,0],[0,8],[6,8]],),
+                  ([[6,0],[0,0],[0,4],[6,4],[6,8],[0,8]],), ([[0,0],[6,0],[6,8],[0,8],[0,0]],))
 )
 
 def _outline_geometry(seconds, shape):
@@ -147,28 +163,42 @@ def _outline_geometry(seconds, shape):
     raw, edges, route = shape_geometry(shape)
     stack = object_stack(shape)
     if not stack or not has_topology(stack):
-        return posed_object(seconds, shape, vertices=raw)[0], edges
+        return posed_object(seconds, shape, vertices=raw, include_depth=True)[0], edges
     values = variable_values(shape.transform_variables, seconds)
     connectors = shape_connectors(shape)
     s = cached_route_positions(raw, route) if uses_position(stack, tuple(values)) else None
+    model = object_model(shape)
+    if model is not None and model.animation is not None:
+        raw = model.animation.at(seconds, shape.animation)
+        if s is not None: s = cached_route_positions(raw, route)
+    frame = []
     posed, route, edges, _, _ = apply_topology_stack(
         np.asarray(raw, dtype=float), route, edges, connectors[0] if connectors else np.empty((0, 2), dtype=int),
-        stack, seconds, s, values=values)
-    return _final_pose(seconds, shape, posed)[:, :2], edges
+        stack, seconds, s, values=values, frame_out=frame)
+    return _final_pose(seconds, shape, posed, frame=frame), edges
 
 
-def muted_outline(cache, seconds, shape, w, h, scale):
+def muted_outline(cache, seconds, shape, w, h, scale, scene_stack=(), tempo=120.):
     """Stroke triangles of a muted or switched-off object's faint outline in a w x h view.
     shape is posed from the audition copy (posed_shapes(audition_shapes(...))); the outline and
     its cache decision use the same bypass-aware, On/Off-resolved stack. cache: a dict, at most
     256 entries; a static outline is reused across poses."""
     pose_key = None if _outline_is_static(shape, object_stack(shape)) else seconds
-    outline_key = (shape, w, h, scale, pose_key)
+    from phosphor.engine.transforms import active, apply_scene_stack, uses_position
+    steps = active(scene_stack)
+    outline_key = (shape, w, h, scale, scene_stack, (seconds, tempo) if steps else pose_key)
     tris = cache.get(outline_key)
     if tris is None:
         points, edges = _outline_geometry(seconds, shape)
         if len(edges):
-            points = (points*shape.shape_size+[shape.position_x, shape.position_y])*[scale,-scale]+[w/2,h/2]
+            if steps:
+                world = points*shape.shape_size + [shape.position_x, shape.position_y, 0.]
+                # An outline has no route: s runs evenly over its points (a faint guide, not the signal).
+                s = np.linspace(0., 1., len(world)) if uses_position(steps) else None
+                points = apply_scene_stack(world, steps, seconds, s, tempo)[0][:, :2]
+                points = points*[scale,-scale]+[w/2,h/2]
+            else:
+                points = (points[:, :2]*shape.shape_size+[shape.position_x, shape.position_y])*[scale,-scale]+[w/2,h/2]
             tris = stroke_edges(points, edges, .7)  # One pass for every edge (audit P3).
         else:
             tris = np.empty((0, 2), dtype=np.float32)
@@ -182,9 +212,10 @@ def _outline_is_static(shape, transforms):
     (object_stack of the posed shape: bypass-aware, On/Off steps resolved)."""
     if shape.spin_x or shape.spin_y or shape.spin_z:
         return False
-    if shape.solid == MODEL_OBJECT and shape.model.animation is not None:
+    model = object_model(shape)
+    if model is not None and model.animation is not None:
         return False
-    if shape.solid in (PARAMETRIC_OBJECT, RECURRENCE_OBJECT, MATRIX_OBJECT, *ANIMATED_SOLIDS) or shape.motion is not None or shape.lanes:
+    if shape.solid in (PARAMETRIC_OBJECT, RECURRENCE_OBJECT, SCRIPT_OBJECT, MATRIX_OBJECT, *ANIMATED_SOLIDS) or shape.motion is not None or shape.lanes:
         return False
     if stack_varies_with_time(transforms):
         return False
@@ -196,14 +227,16 @@ def _outline_is_static(shape, transforms):
 APPEARANCE_KEYS = ('style', 'style_mode', 'palette', 'show_grid', 'grid_style', 'grid_divisions', 'crt_scanlines', 'crt_glow', 'trace_interpolation', 'phosphor',
                    'beam_profile', 'graphics_quality', 'phosphor_custom', 'display_rate', *VISUAL_DEFAULTS)
 ROLL_VIEW_KEYS = ('roll_scale', 'roll_scale_root', 'roll_scale_snap', 'roll_hear_notes', 'roll_velocity_lane',
-                  'roll_velocity_collapsed', 'roll_audio_gain_lane', 'roll_audio_lane')
+                  'roll_velocity_collapsed', 'roll_audio_gain_lane', 'roll_audio_lane', 'roll_gutter',
+                  'roll_audio_lane_height', 'roll_velocity_height', 'roll_block_height')
 
 
 class ElidedLabel(QLabel):
-    """Single line retaining full text for callers and tooltips."""
+    """Single line retaining full text for callers and tooltips (plus an optional hint line)."""
     def __init__(self, text=''):
         super().__init__()
         self._full_text = ''
+        self.hint = ''
         self.setWordWrap(False)
         self.setMinimumWidth(0)
         self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
@@ -214,7 +247,7 @@ class ElidedLabel(QLabel):
 
     def setText(self, text):
         self._full_text = text
-        self.setToolTip(text)
+        self.setToolTip(text + ('\n' + self.hint if self.hint else ''))
         self._elide()
 
     def _elide(self):
@@ -276,7 +309,12 @@ def object_label(shape):
         return prefix+f'Matrix: {cfg.language_a.split()[0]} + {cfg.language_b.split()[0]}'
     if shape.solid == CUSTOM_OBJECT: return prefix+shape.custom.name
     if shape.solid == MODEL_OBJECT: return prefix+shape.model.name
+    if shape.solid == VIDEO_TRACE_OBJECT:
+        return prefix+'Video: '+(shape.trace.name[:24] if shape.trace is not None else '')
     if shape.solid == RECURRENCE_OBJECT: return prefix+f'Recurrence: x = {shape.recurrence.x[:18]}'
+    if shape.solid == SCRIPT_OBJECT:
+        first = shape.script.source.splitlines()[0].strip() if shape.script.source else ''
+        return prefix+('Script: '+first[1:].strip()[:24] if first.startswith('#') else 'Script')
     if shape.solid == PARAMETRIC_OBJECT:
         depth = ' · 3D' if shape.plot.z != '0' else ''
         return prefix+f'Equation: x = {shape.plot.x[:18]}{depth}'
@@ -307,6 +345,10 @@ def bar_icon(name, color, metrics):
     elif name == 'browser':  # A folder.
         line([(6, 14), (6, 39), (42, 39), (42, 18), (22, 18), (18, 12), (6, 12), (6, 14)])
         painter.drawLine(6, 22, 42, 22)
+    elif name == 'effects':  # A rotary knob.
+        painter.drawEllipse(11, 11, 26, 26); painter.drawLine(24, 24, 32, 16)
+        for x1, y1, x2, y2 in ((7, 24, 3, 24), (24, 7, 24, 3), (41, 24, 45, 24)):
+            painter.drawLine(x1, y1, x2, y2)
     elif name == 'scene':  # A wireframe cube.
         painter.drawRect(8, 18, 22, 22); painter.drawRect(18, 8, 22, 22)
         for x, y in ((8, 18), (30, 18), (8, 40), (30, 40)): painter.drawLine(x, y, x+10, y-10)
@@ -408,6 +450,10 @@ class ResetSlider(QSlider):
     def mouseDoubleClickEvent(self, event):
         self.resetRequested.emit(); event.accept()
 
+    def hideEvent(self, event):
+        if self.isSliderDown(): self.setSliderDown(False)
+        super().hideEvent(event)
+
 
 CURVE_STEEPNESS = 4.  # Exponential slider curve: about 1/14 of full value at half travel.
 
@@ -437,14 +483,50 @@ def curve_value(position, low, high):
 # value per slider waits here and is committed once per display frame (Window._display_frame
 # calls flush_sliders), on release, or by the fallback timer when no frame is drawn.
 _pending_sliders = {}
+_down_sliders = weakref.WeakSet()  # Focus-independent drag grouping for history commits.
+_slider_release_hooks = []
 SLIDER_FLUSH_MS = 16
 _slider_timer = None
+
+
+def sliders_down():
+    modal = QApplication.activeModalWidget() is not None
+    down = False
+    for slider in list(_down_sliders):
+        try:
+            if modal or not slider.isVisible():
+                slider.slider.setSliderDown(False)
+            elif slider.slider.isSliderDown():
+                down = True
+                continue
+        except RuntimeError:
+            pass  # The slider's C++ object has been deleted.
+        _down_sliders.discard(slider)
+    return down
+
+
+def _slider_released(slider):
+    _down_sliders.discard(slider)
+    if not _down_sliders:
+        for hook in list(_slider_release_hooks):
+            callback = hook()
+            if callback is None:
+                _slider_release_hooks.remove(hook)
+            else:
+                try:
+                    callback()
+                except RuntimeError:
+                    pass  # A window's C++ timers may already have been deleted.
 
 
 def flush_sliders():
     while _pending_sliders:
         slider = next(iter(_pending_sliders))
-        slider.commit(_pending_sliders.pop(slider))
+        value = _pending_sliders.pop(slider)
+        try:
+            slider.commit(value)
+        except RuntimeError:
+            pass  # A panel rebuild may have deleted the C++ widget.
 
 
 class NumberEntry(QLineEdit):
@@ -467,6 +549,8 @@ class SliderInput(QWidget):
         self.entry.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
         layout.addWidget(self.slider,SLIDER_STRETCH); layout.addWidget(self.entry,ENTRY_STRETCH)
         self.slider.valueChanged.connect(self.moved)
+        self.slider.sliderPressed.connect(lambda: _down_sliders.add(self))
+        self.slider.sliderReleased.connect(lambda: _slider_released(self))
         self.slider.sliderReleased.connect(self.released)
         self.entry.editingFinished.connect(self.typed)
         self.slider.resetRequested.connect(lambda: self.commit(self.default))
@@ -619,6 +703,13 @@ def prepare_app_fonts():
 
 
 class Window(QMainWindow):
+    def _kick_history(self):
+        for timer in (self.history_timer, self.scene_history_timer):
+            try:
+                if timer.isActive(): timer.start(0)
+            except RuntimeError:
+                pass  # The window may already be closing.
+
     def __init__(self, options):
         prepare_app_fonts()
         super().__init__()
@@ -639,6 +730,7 @@ class Window(QMainWindow):
         self.scene_history = History(weigh=heavy_payloads, budget=SCENE_HISTORY_BUDGET); self.scene_restoring = False
         self.scene_history_timer = QTimer(self); self.scene_history_timer.setSingleShot(True)
         self.scene_history_timer.timeout.connect(self.commit_scene_history)
+        _slider_release_hooks.append(weakref.WeakMethod(self._kick_history))
         self.playhead = 0.  # Song seconds.
         self.play_start = 0.  # Song second where Composer playback began.
         requested = getattr(options,'workspace',None)
@@ -683,10 +775,12 @@ class Window(QMainWindow):
         # so the readout counts these, not every swap.
         self.content_swap_times = deque(maxlen=4096); self.frame_fresh = False
         self.display_pending = self.display_running = self.views_released = False
+        self.swaps_since_frame = 0  # Swaps since the last display_frame, for a vsync-locked '60 Hz' (HF3).
         self.last_display_time = self.started
         self.tick_times = deque(maxlen=4096)
         self.prep_ms = deque(maxlen=4096)
         self.preferences_dialog = None
+        self.preferences_editors = []
         self.signal_dialog = None
         self.immersive = False
         self.desk3d = False
@@ -696,11 +790,17 @@ class Window(QMainWindow):
         self.builder_index = None
         self.builder_replace = None  # Objects list › Replace › Custom shape…: rows the Builder's Apply replaces.
         try:self.signal_preferences=read_signal_preferences()
-        except (ValueError,OSError):self.signal_preferences=dict(DEFAULT_SIGNAL_PREFERENCES)
+        except ValueError:
+            if SIGNAL_PREFERENCES_PATH.exists():keep_unreadable(SIGNAL_PREFERENCES_PATH)
+            self.signal_preferences=dict(DEFAULT_SIGNAL_PREFERENCES)
+        except OSError:self.signal_preferences=dict(DEFAULT_SIGNAL_PREFERENCES)
         self.audio.requested_rate=self.signal_preferences['output_rate']
         self.audio.output_device=self.signal_preferences['output_device']
         try: self.preferences = read_preferences()
-        except (ValueError,OSError): self.preferences = dict(DEFAULT_PREFERENCES)
+        except ValueError:
+            if PREFERENCES_PATH.exists(): keep_unreadable(PREFERENCES_PATH)
+            self.preferences = dict(DEFAULT_PREFERENCES)
+        except OSError: self.preferences = dict(DEFAULT_PREFERENCES)
         if options.scene: self.scene.load(options.scene)
         self.load_clip_scene(0)
         self.history.reset(self.history_state()); self.reset_scene_history()
@@ -713,11 +813,14 @@ class Window(QMainWindow):
         self.apply_preferences(self.preferences)
         QGuiApplication.styleHints().colorSchemeChanged.connect(self.color_scheme_changed)
         self.set_workspace(self.workspace,initial=True)
-        if self.scene.settings.source == MIDI_SOURCE: self.refresh_ports()  # Reconnects to the scene's device.
+        if live_midi(self.scene.settings): self.refresh_ports()  # Reconnects to the scene's device.
         self.host.scope.pointer = self.pointer
         self.host.view.installEventFilter(self)
         # Hover the viewport's top-right corner: pop the monitor out, or show the trace full screen.
         self.corner_buttons = monitor_window.CornerButtons(self.main_host.view.contentItem(), self.theme)
+        from phosphor.editor.cursor_autohide import CursorAutoHide
+        self.cursor_hider = CursorAutoHide(lambda: (self.host.view, self.centralWidget()), parent=self)
+        self.fullscreen_bar = self.make_fullscreen_bar(self.main_host.view, self.cursor_hider)
         self.corner_buttons.clicked.connect(self.corner_clicked); self.sync_monitor_controls()
         self.host.view.frameSwapped.connect(self.swapped, Qt.ConnectionType.QueuedConnection)
         self.timer = QTimer(self); self.timer.setInterval(16); self.timer.timeout.connect(self.housekeeping); self.timer.start()
@@ -731,6 +834,7 @@ class Window(QMainWindow):
         self.defer_timer.setTimerType(Qt.TimerType.PreciseTimer); self.defer_timer.timeout.connect(self.queued_display_frame)
         self.next_frame_time = None
         self.deferred_frames = 0  # Display frames that waited for a starving audio stream (P7c, H1).
+        self.performance_hud = None  # View › Performance HUD's tool window, created on first use.
         self.autosave_timer = QTimer(self); self.autosave_timer.setInterval(120000)
         self.autosave_timer.timeout.connect(self.autosave_now); self.autosave_timer.start()
         QTimer.singleShot(750,self.backend_info)
@@ -739,6 +843,21 @@ class Window(QMainWindow):
             if ready.parent != USER_DIR.resolve(): raise ValueError('Readiness file must be in the user data folder')
             self.ready_file = ready
         else: self.ready_file = None
+        self.fields_remeasured = False
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if not self.fields_remeasured:  # Once polished and laid out: see remeasure_fields.
+            self.fields_remeasured = True
+            QTimer.singleShot(0, self.remeasure_fields)
+
+    def remeasure_fields(self):
+        """Combo and spin boxes built before the first stylesheet cached their minimum size in the platform
+        font: a StyleChange makes them measure in the theme's font, as a style round trip does (HF5, st2-01:
+        Classic fields were 2 px taller in a new window than after Modern and back). Runs once after the first show, when every field is polished. A few ms for the
+        window's fields; re-setting the whole stylesheet cost 470 ms."""
+        for field in (*self.findChildren(QComboBox), *self.findChildren(QAbstractSpinBox)):
+            QApplication.sendEvent(field, QEvent(QEvent.Type.StyleChange))
 
     def menu_action(self, menu, label, callback, shortcut=None):
         action = QAction(label,self); action.triggered.connect(lambda checked=False: callback())
@@ -756,6 +875,11 @@ class Window(QMainWindow):
         self.open_action = self.menu_action(file,'Open scene…',self.open_document,'open')
         self.recent_menu = file.addMenu('Open Recent')
         self.recent_menu.aboutToShow.connect(self.rebuild_recent_menu)
+        from phosphor.storage.examples import examples
+        example_menu = file.addMenu('Open example')
+        for title, path in examples():
+            self.menu_action(example_menu, title, lambda checked=False, path=path, title=title: self.open_example(path, title))
+        example_menu.setEnabled(bool(example_menu.actions()))
         self.save_action = self.menu_action(file,'Save scene',self.save_document,'save')
         self.save_as_action = self.menu_action(file,'Save scene as…',lambda:self.save_document(True),'save_as')
         self.send_action = self.menu_action(file,'Send scene to Composer',self.send_to_composer)
@@ -784,6 +908,9 @@ class Window(QMainWindow):
         self.quick_add_action.triggered.connect(lambda _=False: self.open_quick_add(FILTER_ALL))
         edit.addAction(self.quick_add_action); self.addAction(self.quick_add_action)
         self.add_audio_action = self.menu_action(edit, 'Add audio clip at playhead…', self.choose_audio_clip)
+        self.insert_bars_action = self.menu_action(edit, 'Insert bars…', lambda: self.bars_dialog('insert'), 'insert_bars')
+        self.insert_bars_action.setShortcutContext(Qt.ShortcutContext.WindowShortcut); self.addAction(self.insert_bars_action)
+        self.delete_bars_action = self.menu_action(edit, 'Delete bars…', lambda: self.bars_dialog('delete'))
         for action in (self.undo_action, self.redo_action):
             action.setShortcutContext(Qt.ShortcutContext.WindowShortcut)
             self.addAction(action)
@@ -798,7 +925,8 @@ class Window(QMainWindow):
         self.zoom_song_action = self.menu_action(view, 'Zoom to song', lambda:self.zoom_composer(), 'zoom_song')
         self.zoom_selection_action = self.menu_action(view, 'Zoom to selection', lambda:self.zoom_composer(selection=True), 'zoom_selection')
         for shortcut_id, callback in (
-                ('toggle_library', lambda: None if self.building or self.immersive else self.toggle_browser()),
+                ('toggle_library', lambda: None if self.building or self.immersive else self.show_left_page('browser')),
+                ('toggle_effects', lambda: None if self.building or self.immersive else self.show_left_page('effects')),
                 ('panel_input', lambda: None if self.building or self.immersive else self.toggle_panel(PANEL_INPUT)),
                 ('panel_scene', lambda: None if self.building or self.immersive else self.toggle_panel(PANEL_SCENE)),
                 ('panel_mix', lambda: None if self.building or self.immersive else self.toggle_panel(PANEL_MIX)),
@@ -824,7 +952,9 @@ class Window(QMainWindow):
         self.inspect_action=QAction('Inspect one cycle',self);self.inspect_action.setCheckable(True)
         self.inspect_action.setToolTip('Freeze the pose and show one cycle of the beam: route, direction, travel and a scrub cursor (display only).')
         self.inspect_action.toggled.connect(lambda on:self.inspect_cycle(on));view.addAction(self.inspect_action)
-        escape=QAction(self);escape.setShortcuts(key_sequences('escape'));escape.setProperty('shortcut_id','escape');escape.triggered.connect(self.exit_view_modes);self.addAction(escape)
+        self.performance_action=QAction('Performance HUD',self);self.performance_action.setCheckable(True)
+        self.performance_action.toggled.connect(self.set_performance_hud);view.addAction(self.performance_action)
+        escape=QAction(self);escape.setShortcuts(key_sequences('escape'));escape.setProperty('shortcut_id','escape');escape.triggered.connect(lambda checked=False: self.exit_view_modes());self.addAction(escape)
         transport = self.menuBar().addMenu('Transport')
         self.chords_action = QAction('Chords', self); self.chords_action.setCheckable(True)
         self.chords_action.setToolTip('Play overlapping notes as chords (up to 8 voices)')
@@ -848,6 +978,7 @@ class Window(QMainWindow):
         self.help_menu = self.menuBar().addMenu('Help')
         self.menu_action(self.help_menu,'Keyboard shortcuts…',self.show_shortcuts)
         self.menu_action(self.help_menu,'Manual',self.open_manual)
+        self.menu_action(self.help_menu,'Check for updates…',self.check_for_updates)
         self.help_menu.addSeparator()
         self.diagnostic_action = self.menu_action(self.help_menu,'Diagnostic logging (from next launch)',lambda:None)
         self.diagnostic_action.setCheckable(True); self.diagnostic_action.setChecked(self.preferences['diagnostic_logging'])
@@ -959,7 +1090,7 @@ class Window(QMainWindow):
         self.video_panel.open_requested.connect(self.open_video)
         self.generated_panel = QWidget(); inp.addWidget(self.generated_panel)
         generated = QVBoxLayout(self.generated_panel); generated.setContentsMargins(0,0,0,0); generated.setSpacing(6)
-        self.combo(generated,'Source','source',(*SOURCES,MIDI_SOURCE))
+        self.combo(generated,'Source','source',(*SOURCES,FREQUENCY_SOURCE,MIDI_SOURCE))
         def section():
             widget = QWidget(); layout = QVBoxLayout(widget); layout.setContentsMargins(0,0,0,0); layout.setSpacing(6)
             generated.addWidget(widget); return widget, layout
@@ -978,7 +1109,7 @@ class Window(QMainWindow):
         self.midi_file_label = QLabel(); self.midi_file_label.setMinimumWidth(0); row.addWidget(self.midi_file_label,1)
         choose = QPushButton('Choose…'); choose.clicked.connect(self.choose_midi_file); row.addWidget(choose)
         generated.addWidget(self.midi_file_row)
-        self.tone_note = QLabel('One steady note. Set its frequency at the bottom of the SCENE panel.'); self.tone_note.setWordWrap(True)
+        self.tone_note = QLabel('The scene is traced once per cycle at its Frequency, set at the bottom of the SCENE panel.'); self.tone_note.setWordWrap(True)
         generated.addWidget(self.tone_note)
         self.tempo_panel, tempo = section()
         self.number(tempo,'Tempo (BPM)','bpm',20,600,120,inline=True)
@@ -1002,6 +1133,7 @@ class Window(QMainWindow):
         self.scene_context_label.setToolTip('Active workspace, clip, and selected object.')
         scene_root.addWidget(self.scene_context_label)
         self.scene_sections = QTabWidget(); scene_root.addWidget(self.scene_sections)
+        self.scene_sections.setStyleSheet(self.theme.compact_tabs_stylesheet())
         # Pinned Placement bar: visible across both Objects and Transform tabs whenever an object is selected.
         self.placement_panel = QWidget(); self.placement_panel.setObjectName('placement_panel')
         place_l = QVBoxLayout(self.placement_panel); place_l.setContentsMargins(2,4,2,2); place_l.setSpacing(4)
@@ -1020,18 +1152,41 @@ class Window(QMainWindow):
         for key in ('position_x','position_y','shape_size'): self.automation_menu(self.parameters[key],lambda key=key:('shape',self.scene.selected,key))
         reset = QPushButton('Reset'); reset.setObjectName('reset_placement'); reset.setToolTip('Reset placement: position 0, 0 and size 1'); reset.clicked.connect(self.reset_placement); row.addWidget(reset)
         scene_root.addWidget(self.placement_panel); self.placement_panel.hide()
-        # Single tone only: the whole scene is traced once per cycle, so this is the scene's pitch.
+        # Frequency drive: the whole scene is traced once per cycle at its own pitch.
         # It sits at the bottom of the panel, below both tabs, so the object list stays at the top.
         scene_root.setAlignment(Qt.AlignmentFlag(0)); scene_root.addStretch(1)
         self.tone_panel = QWidget(); tone = QVBoxLayout(self.tone_panel); tone.setContentsMargins(0,0,0,0); tone.setSpacing(5)
-        self.inline_slider(tone,'Frequency (Hz)','tone_frequency',110,*TONE_RANGE,curve='log')
-        self.parameters['tone_frequency'].setToolTip('Single tone: the scene is traced once per cycle at this rate, and parametric equations see s run 0–1 at it.')
+        self.drive_row = QWidget(); drive = QVBoxLayout(self.drive_row); drive.setContentsMargins(0,0,0,0)
+        self.drive_box = QComboBox(); self.drive_box.addItems(('Notes', 'Frequency')); self.drive_box.setObjectName('drive')
+        self.inline_row(drive, 'Drive', self.drive_box,
+                        'Notes: the Notes track sets the pitch. Frequency: the clip plays at its own Frequency, ignoring the notes under it.')
+        self.drive_box.activated.connect(lambda index: self.edit('drive', frequency_drive.DRIVES[index]))
+        tone.addWidget(self.drive_row)
+        self.frequency_field = ParamField(SliderInput, Field('frequency', 'Frequency (Hz)', 110., .01, 20000., curve='log'),
+            help='Time varying: t = scene seconds · p = scene beats. The scene is traced once per cycle at this frequency; parametric equations see s run 0–1 at it. Press Enter to apply; right-click › Static to go back.',
+            placeholder='f(t, p)')
+        self.frequency_field.setObjectName('frequency')
+        # Stack the caption so the slider, entry and two buttons fit a 280 px panel.
+        self.frequency_field.layout().removeWidget(self.frequency_field.caption)
+        self.frequency_caption = self.frequency_field.caption
+        tone.addWidget(self.frequency_caption); tone.addWidget(self.frequency_field)
+        self.frequency_field.changed.connect(self.edit_frequency)
+        self.frequency_field.automate.connect(lambda on: self.automate(('scene_frequency', 'value'), on))
+        self.frequency_error = _Message(); self.frequency_error.setWordWrap(True); self.frequency_error.setObjectName('frequency_error')
+        self.frequency_error.hide(); tone.addWidget(self.frequency_error)
         scene_root.addWidget(self.tone_panel)
         objects_panel,transform_panel = QWidget(),QWidget()
         scene = QVBoxLayout(objects_panel); transform = QVBoxLayout(transform_panel)
         # Explicit page margins: the macOS style's 20 px sides overflowed a 340 px side panel.
         for layout in (scene,transform): layout.setAlignment(Qt.AlignmentFlag.AlignTop); layout.setSpacing(5); layout.setContentsMargins(10,8,10,8)
-        self.scene_sections.addTab(objects_panel,'Objects'); self.scene_sections.addTab(transform_panel,'Transform')
+        self.scene_sections.addTab(objects_panel,'Objects'); self.scene_sections.addTab(transform_panel,'Object transform')
+        scene_transform_page = QWidget()
+        scene_transform_layout = QVBoxLayout(scene_transform_page)
+        scene_transform_layout.setContentsMargins(10,8,10,8)
+        scene_transform_layout.setAlignment(Qt.AlignmentFlag.AlignTop)
+        self.scene_sections.addTab(scene_transform_page, 'Scene transform')
+        self.scene_colour_panel = SceneColourPanel(self, SliderInput)
+        self.scene_sections.addTab(self.scene_colour_panel, 'Colour')
         self.shape_list = QListWidget(); self.shape_list.setProperty('customRows', True); scene.addWidget(self.shape_list)
         self.shape_list.setSelectionMode(QListWidget.SelectionMode.ExtendedSelection)
         self.shape_list.setDragDropMode(QAbstractItemView.DragDropMode.InternalMove)
@@ -1046,11 +1201,14 @@ class Window(QMainWindow):
             binding.setShortcutContext(Qt.ShortcutContext.WidgetShortcut)
             binding.triggered.connect(callback); self.shape_list.addAction(binding)
         self.shape_list.currentRowChanged.connect(self.select_shape)
+        self.shape_list.viewport().installEventFilter(self)
         self.shape_list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.shape_list.customContextMenuRequested.connect(
             lambda point: (item := self.shape_list.itemAt(point)) is not None and
             self.object_menu(self.shape_list.row(item), self.shape_list.viewport().mapToGlobal(point)))
-        self.shape_list.itemDoubleClicked.connect(lambda item:self.open_builder() if self.scene.shape is not None and self.scene.shape.solid==CUSTOM_OBJECT else None)
+        self.shape_list.itemDoubleClicked.connect(lambda item: self.open_video_tracer(row=self.shape_list.row(item))
+            if self.scene.settings.shapes[self.shape_list.row(item)].solid == VIDEO_TRACE_OBJECT
+            else self.open_builder() if self.scene.shape is not None and self.scene.shape.solid == CUSTOM_OBJECT else None)
         shape_actions=FlowRow();scene.addLayout(shape_actions)  # Wraps in a narrow panel (UI2).
         self.add_button=QPushButton('Add object');self.add_button.setObjectName('add_object');self.add_button.setMenu(self.add_menu())
         self.add_button.setProperty('menuButton', True);shape_actions.addWidget(self.add_button)
@@ -1102,6 +1260,22 @@ class Window(QMainWindow):
             w.automate.connect(lambda on, key=field.name: self.automate(('matrix', self.scene.selected, key), on))
             mat_layout.addWidget(w); self.matrix_fields[field.name] = w
         scene.addWidget(self.matrix_panel); self.matrix_panel.hide()
+        # Video trace inspector (VT1): recipe, state and the two video actions.
+        self.trace_panel = QWidget(); self.trace_panel.setObjectName('trace_panel')
+        trace_layout = QVBoxLayout(self.trace_panel); trace_layout.setContentsMargins(0,0,0,0); trace_layout.setSpacing(4)
+        self.trace_panel.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Maximum)
+        self.trace_info = QLabel(); self.trace_info.setObjectName('trace_info'); self.trace_info.setWordWrap(True)
+        self.trace_info.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        trace_layout.addWidget(self.trace_info)
+        self.trace_state = QLabel(); self.trace_state.setObjectName('trace_state'); self.trace_state.setWordWrap(True)
+        self.trace_state.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        trace_layout.addWidget(self.trace_state)
+        trace_actions = FlowRow(); trace_layout.addLayout(trace_actions)
+        self.trace_edit = QPushButton('Edit trace…'); self.trace_edit.setObjectName('trace_edit')
+        self.trace_edit.clicked.connect(self.edit_video_trace); trace_actions.addWidget(self.trace_edit)
+        self.trace_locate = QPushButton('Locate video…'); self.trace_locate.setObjectName('trace_locate')
+        self.trace_locate.clicked.connect(self.locate_video_trace); trace_actions.addWidget(self.trace_locate)
+        scene.addWidget(self.trace_panel); self.trace_panel.hide()
         # Configurable/animated built-in shapes (Star points, Gear teeth, Radar sweep, Clock hands)
         self.shape_params_panel = QWidget(); self.shape_params_panel.setObjectName('shape_params_panel')
         sp_root = QVBoxLayout(self.shape_params_panel); sp_root.setContentsMargins(0,0,0,0); sp_root.setSpacing(4)
@@ -1154,6 +1328,9 @@ class Window(QMainWindow):
         self.recurrence_panel.changed.connect(self.recurrence_changed); scene.addWidget(self.recurrence_panel)
         self.recurrence_panel.automate.connect(lambda name,on:self.automate(('variable',self.scene.selected,name),on))
         self.recurrence_panel.add_3d_view.connect(self.add_3d_turntable_to_selected)
+        self.script_panel = ScriptPanel(SliderInput); self.script_panel.setObjectName('script_panel')
+        self.script_panel.changed.connect(self.script_changed); scene.addWidget(self.script_panel)
+        self.script_panel.automate.connect(lambda name,on:self.automate(('variable',self.scene.selected,name),on))
         # Path window: where along its route the object starts, and how much of it is drawn.
         self.path_panel = QWidget(); self.path_panel.setObjectName('path_panel'); path = QVBoxLayout(self.path_panel)
         path.setContentsMargins(0,0,0,0); path.setSpacing(3)
@@ -1165,21 +1342,39 @@ class Window(QMainWindow):
             widget.automate.connect(lambda on,key=field.name:self.automate(('path',self.scene.selected,key),on))
         self.path_error = QLabel(); self.path_error.setObjectName('path_error'); self.path_error.setWordWrap(True); path.addWidget(self.path_error); self.path_error.hide()
         scene.addWidget(self.path_panel)
+        self.hidden_lines_panel = QWidget(); self.hidden_lines_panel.setObjectName('hidden_lines_panel')
+        hidden = QVBoxLayout(self.hidden_lines_panel); hidden.setContentsMargins(0,0,0,0); hidden.setSpacing(3)
+        self.hidden_lines = QComboBox(); self.hidden_lines.setObjectName('hidden_lines'); self.hidden_lines.addItems(['Show','Hide'])
+        inline(hidden,'Hidden lines',self.hidden_lines)
+        self.hidden_lines.activated.connect(self.hidden_lines_changed)
+        self.hidden_change = QComboBox(); self.hidden_change.setObjectName('hidden_change'); self.hidden_change.addItems(['Instant','Fade'])
+        inline(hidden,'Change',self.hidden_change)
+        self.hidden_change.activated.connect(self.hidden_change_changed)
+        self.hidden_lines_note = QLabel("Approximate: Fourier, a deform after Subdivide or Wobble noise moves lines off the surfaces, and a step that reads s poses the surfaces at s = 0. Hiding is decided without Wobble.")
+        self.hidden_lines_note.setObjectName('hidden_lines_note'); self.hidden_lines_note.setWordWrap(True); hidden.addWidget(self.hidden_lines_note); self.hidden_lines_note.hide()
+        scene.addWidget(self.hidden_lines_panel)
         self.transform_hint = QLabel('Use Transform to rotate, spin, shear, move or add noise to the selected object.'); scene.addWidget(self.transform_hint)
         self.transform_target = QComboBox(); self.transform_target.setObjectName('transform_target')
         self.transform_target.activated.connect(self.select_shape)
         inline(transform,'Object',self.transform_target,'The object these transforms apply to.')
         scene = transform
         self.transform_panel = TransformPanel(SliderInput); self.transform_panel.setObjectName('transform_panel')
+        self.transform_panel.list.viewport().installEventFilter(self)
         self.transform_panel.bypass_changed.connect(lambda on: self.edit('stack_bypassed', on))
         self.transform_panel.solo_changed.connect(self.solo_transform)
         self.transform_panel.changed.connect(self.transforms_changed); scene.addWidget(self.transform_panel)
         self.transform_panel.animation_changed.connect(self.animation_changed)
+        self.transform_panel.animation_clip_changed.connect(self.animation_clip_changed)
         self.transform_panel.automate.connect(lambda step,name,on:self.automate(('transform',self.scene.selected,step,name),on))
         self.transform_panel.automate_switch.connect(lambda step,on:self.automate(('on',self.scene.selected,step),on))
         self.transform_panel.variables_changed.connect(self.transform_variables_changed)
         self.transform_panel.preset_inserted.connect(self.transform_preset_inserted)
         self.transform_panel.automate_variable.connect(lambda name,on:self.automate(('transform_variable',self.scene.selected,name),on))
+        self.scene_transform_panel = TransformPanel(SliderInput, scene=True)
+        self.scene_transform_panel.setObjectName('scene_transform_panel')
+        scene_transform_layout.addWidget(self.scene_transform_panel)
+        self.scene_transform_panel.changed.connect(self.scene_transforms_changed)
+        self.scene_transform_panel.automate.connect(lambda step,name,on:self.automate(('scene_transform',step,name),on))
         # MIX --------------------------------------------------------------------
         self.combo(mix,'Travel between shapes','travel_mode',TRAVEL_MODES)
         mix.addWidget(QLabel('Travel speed (×)'))
@@ -1236,6 +1431,10 @@ class Window(QMainWindow):
         self.statusBar().setSizeGripEnabled(False)
         self.statusBar().addPermanentWidget(self.version_label)
         self.backend_label = ElidedLabel(self.backend); self.backend_label.setObjectName('backend')
+        self.backend_label.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.backend_label.hint = 'Click for the Performance HUD'; self.backend_label.setText(self.backend)
+        self.backend_label.mousePressEvent = lambda event: (self.performance_action.toggle()
+                                                            if event.button() == Qt.MouseButton.LeftButton else event.ignore())
         self.solo_pill = QPushButton('Solo active · Clear'); self.solo_pill.setObjectName('solo_pill')
         self.solo_pill.setToolTip('One or more objects, transforms, audio clips or tracks are soloed. Click to clear all solos.')
         self.solo_pill.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -1298,9 +1497,13 @@ class Window(QMainWindow):
             widget.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextUnderIcon); widget.setMinimumWidth(78)
             widget.setProperty('barIcon',icon); bar.addWidget(widget); self.bar_buttons[name] = widget
             return widget
-        widget = button(BROWSER,'browser','Show or hide the browser and track effects left of the scope')
-        widget.setText('Library')
-        widget.setCheckable(True); widget.clicked.connect(lambda checked=False: self.toggle_browser(checked))
+        for name, page, shortcut_id, tip in (
+                (BROWSER, 'browser', 'toggle_library', 'Files, scenes, equations, transforms, models and objects left of the scope'),
+                (EFFECTS, 'effects', 'toggle_effects', 'Effects of the selected Composer audio track, left of the scope')):
+            keys = key_sequences(shortcut_id)
+            suffix = ' (' + keys[0].toString(QKeySequence.SequenceFormat.NativeText) + ')' if keys else ''
+            widget = button(name, page, tip + suffix)
+            widget.setCheckable(True); widget.clicked.connect(lambda checked=False, page=page: self.show_left_page(page))
         bar.addSeparator()
         for name,icon,tip in ((PANEL_INPUT,'input','Monitor input and the generated source'),
                               (PANEL_SCENE,'scene','Scene objects and their transforms'),
@@ -1335,15 +1538,21 @@ class Window(QMainWindow):
     def type_actions(self, menu, choose, svg, current=None):
         """Add object's categories and items in menu (Add object and Objects list › Replace).
         choose(kind) runs for a type, svg() for SVG drawing…; current, the type being replaced,
-        is checked and disabled (SVG drawing… is disabled too: it makes a Custom shape)."""
+        is checked; asset types stay enabled so another asset can be chosen."""
+        from phosphor.engine.object_replace import SAME_TYPE_KINDS
+        if current is not None: menu.setToolTipsVisible(True)
         def item(target, text, kind, run):
             action = target.addAction(text)
             action.triggered.connect(lambda checked=False: run())
             if current is not None and kind == current:
-                action.setCheckable(True); action.setChecked(text != 'SVG drawing…'); action.setEnabled(False)
+                action.setCheckable(True); action.setChecked(text != 'SVG drawing…')
+                if kind not in SAME_TYPE_KINDS:
+                    action.setEnabled(False)
+                    action.setToolTip('Already this type: Replace with the same type changes nothing.')
             return action
         for title, subgroups in OBJECT_GROUPS:
             group = menu.addMenu(title)
+            group.setToolTipsVisible(menu.toolTipsVisible())
             for idx, (_sub_title, names) in enumerate(subgroups):
                 if idx > 0: group.addSeparator()
                 for name in names: item(group, name, name, lambda name=name: choose(name))
@@ -1352,9 +1561,11 @@ class Window(QMainWindow):
         item(menu, 'Matrix', MATRIX_OBJECT, lambda: choose(MATRIX_OBJECT))
         item(menu, 'Parametric equation', PARAMETRIC_OBJECT, lambda: choose(PARAMETRIC_OBJECT))
         item(menu, RECURRENCE_OBJECT, RECURRENCE_OBJECT, lambda: choose(RECURRENCE_OBJECT))
+        item(menu, 'Script', SCRIPT_OBJECT, lambda: choose(SCRIPT_OBJECT))
         item(menu, 'Custom shape…', CUSTOM_OBJECT, lambda: choose(CUSTOM_OBJECT))
         menu.addSeparator()
         item(menu, '3D model…', MODEL_OBJECT, lambda: choose(MODEL_OBJECT))
+        item(menu, 'Video trace…', VIDEO_TRACE_OBJECT, lambda: choose(VIDEO_TRACE_OBJECT))
         item(menu, 'SVG drawing…', CUSTOM_OBJECT, svg)
 
     def toggle_panel(self, name):
@@ -1387,9 +1598,40 @@ class Window(QMainWindow):
             blocker = QSignalBlocker(self.bar_buttons[title]); self.bar_buttons[title].setChecked(False)
 
     def eventFilter(self,watched,event):
+        if event.type() in (QEvent.Type.DragEnter, QEvent.Type.DragMove, QEvent.Type.Drop):
+            if self.building: event.ignore(); return False
+            payload = library_payload(event.mimeData())
+            if payload is not None:
+                scope = watched is getattr(getattr(self,'main_host',None),'view',None) or (
+                    getattr(self,'monitor_window',None) is not None and watched is self.monitor_window.host.view)
+                shape_view = self.shape_list.viewport() if getattr(self,'shape_list',None) is not None else None
+                transform_list = getattr(getattr(self,'transform_panel',None),'list',None)
+                transform_view = transform_list.viewport() if transform_list is not None else None
+                kind, data = payload
+                if scope and (kind == 'scenes' or (kind in ('objects','equations','models')
+                                                   and not (self.system_monitor or self.video_monitor))):
+                    event.acceptProposedAction()
+                    if event.type() == QEvent.Type.Drop:
+                        QTimer.singleShot(0, lambda kind=kind, data=data: self.drop_library(kind, data))
+                    return True
+                if watched is shape_view and kind in ('objects','equations','models','transforms'):
+                    row = None
+                    if kind == 'transforms':
+                        row = self.shape_list.indexAt(event.position().toPoint()).row()
+                        if row < 0: event.ignore(); return True
+                    event.acceptProposedAction()
+                    if event.type() == QEvent.Type.Drop:
+                        QTimer.singleShot(0, lambda kind=kind, data=data, row=row:
+                                          self.drop_library(kind, data, row))
+                    return True
+                if watched is transform_view and kind == 'transforms' and self.scene.shape is not None:
+                    event.acceptProposedAction()
+                    if event.type() == QEvent.Type.Drop:
+                        QTimer.singleShot(0, lambda kind=kind, data=data: self.drop_library(kind, data))
+                    return True
         if watched is getattr(getattr(self,'host',None),'view',None) and event.type()==QEvent.Type.KeyPress:
             if exit_key(event) and (self.immersive or self.isFullScreen()):
-                self.exit_view_modes();return True
+                self.exit_view_modes(self.fullscreen_bar_for(watched));return True
         return super().eventFilter(watched,event)
 
     def set_fullscreen(self,enabled):
@@ -1413,10 +1655,10 @@ class Window(QMainWindow):
         self.sidebar.setVisible(not enabled and getattr(self,'_sidebar_shown',True))
         if enabled and self.left_panel.isVisible(): self.browser.stop_preview()
         self.left_panel.setVisible(not enabled and self.preferences['browser_shown'])
+        self.sync_left_buttons()
         self.body.setContentsMargins(0,0,0,0) if enabled else self.body.setContentsMargins(18,14,18,14)
         self.body.setSpacing(0 if enabled else 18)
-        self.host.view.setCursor(Qt.CursorShape.BlankCursor if enabled else Qt.CursorShape.ArrowCursor)
-        self.centralWidget().setCursor(Qt.CursorShape.BlankCursor if enabled else Qt.CursorShape.ArrowCursor)
+        self.cursor_hider.set_active(enabled)
         blocker=QSignalBlocker(self.immersive_action);self.immersive_action.setChecked(enabled);del blocker;self.sync_view_buttons()
         if enabled:self.showFullScreen()
         else:
@@ -1480,15 +1722,28 @@ class Window(QMainWindow):
             self.browser_split.setSizes([width, max(1, total - width)])
         elif not shown:
             self.browser.stop_preview(); self.left_panel.hide()
-        widget = self.bar_buttons.get(BROWSER)
-        if widget is not None and widget.isChecked() != shown:
-            blocker = QSignalBlocker(widget); widget.setChecked(shown); del blocker
+        self.sync_left_buttons()
         if self.preferences['browser_shown'] != shown:
             self.preferences['browser_shown'] = shown
             if self.remember_recent: self.preferences_save.start()
 
+    def show_left_page(self, page):
+        widget = self.effects_panel if page == 'effects' else self.browser
+        shown = self.left_panel.isVisible() and self.left_panel.stack.currentWidget() is widget
+        self.left_panel.stack.setCurrentWidget(widget)
+        self.toggle_browser(not shown)
+
+    def sync_left_buttons(self):
+        shown = not self.left_panel.isHidden()
+        for name, page in ((BROWSER, self.browser), (EFFECTS, self.effects_panel)):
+            widget = self.bar_buttons.get(name)
+            if widget is not None:
+                blocker = QSignalBlocker(widget)
+                widget.setChecked(shown and self.left_panel.stack.currentWidget() is page); del blocker
+
     def remember_left_page(self, index):
         self.preferences['left_page'] = 'effects' if self.left_panel.stack.widget(index) is self.effects_panel else 'browser'
+        self.sync_left_buttons()
         if self.remember_recent: self.preferences_save.start()
 
     def remember_browser_width(self):
@@ -1523,7 +1778,7 @@ class Window(QMainWindow):
             self.cycle_key = None; self.note_audition = None
             self.audio.preview_level = level
             settle_garbage()
-            machine = replace(self.output_settings(), source=TONE_SOURCE, sample_rate=rate, motion_time_offset=0.)
+            machine = replace(self.output_settings(), drive='notes', source=SCALE_NAME, sample_rate=rate, motion_time_offset=0.)
             self.audio.start_preview(samples, rate, machine, self.scene.mode)
             self.last_status = 0
             return True
@@ -1557,6 +1812,7 @@ class Window(QMainWindow):
             (MATRIX_OBJECT, 'Falling digital rain glyphs'),
             (PARAMETRIC_OBJECT, 'Custom x(t, s), y(t, s), z(t, s) equation'),
             (RECURRENCE_OBJECT, 'Iterative strange attractor / recurrence map'),
+            (SCRIPT_OBJECT, 'A path written as x, y and z functions in Python syntax'),
         ):
             rows.append((name, tip, name))
         return rows
@@ -1646,6 +1902,20 @@ class Window(QMainWindow):
             return self.transform_panel.insert_recipe(name, eff_mode)
         return self.transform_panel.insert_saved(name, eff_mode)
 
+    def drop_library(self, kind, data, row=None):
+        """A Library drag: the same calls double-click makes, into the current scene or the selected object."""
+        if self.building: return False
+        if kind == 'objects': self.add_object(data)
+        elif kind == 'equations': self.browser_add_equation(*data)
+        elif kind == 'models': self.browser_import_model(Path(data))
+        elif kind == 'scenes': self.browser_open_scene(Path(data))
+        elif kind == 'transforms':
+            if row is not None:
+                self.shape_list.setCurrentRow(row); self.select_shape(row)
+            self.browser_insert_transform(data)
+        else: return False
+        return True
+
     def remember_panel_width(self, width=None):
         """Keep the side panel's width as a machine preference at once (a drag reports every move); only the
         disk write waits (preferences_save, flushed on close), so hiding or quitting right after keeps it."""
@@ -1664,7 +1934,9 @@ class Window(QMainWindow):
             if button is not None and button.isChecked()!=action.isChecked():
                 blocker=QSignalBlocker(button);button.setChecked(action.isChecked())
 
-    def exit_view_modes(self):
+    def exit_view_modes(self, bar=None):
+        if bar is None: bar = self.fullscreen_bar_for(self.host.view)
+        if bar is not None and bar.close_popup(): return
         if self.building:self.builder.cancel_gesture();return
         if self.desk3d:self.set_desk3d(False);return
         if self.immersive:self.set_immersive(False)
@@ -1690,11 +1962,13 @@ class Window(QMainWindow):
         """Composer (timeline) or Sandbox (one scene). Each keeps its own document."""
         if name not in WORKSPACES: return
         if not initial and name == self.workspace: self.sync_workspace_buttons(); return
+        if not initial and not self._leave_video_tracer(confirm_only=True): self.sync_workspace_buttons(); return
         if not initial and self.building and not self.leave_builder(): self.sync_workspace_buttons(); return
         if not initial:
             if self.midi_recorder is not None: self.stop_song()
             try: self.audio.stop(); self.capture.stop()
             except Exception as error: self.error(error); self.sync_workspace_buttons(); return
+        if not initial: self._leave_video_tracer(approved=True)
         self.audio.composer = None
         self.workspace = name; composer = name == COMPOSER
         if composer and (self.system_monitor or self.video_monitor):
@@ -1767,7 +2041,7 @@ class Window(QMainWindow):
         if dirty and not self.restoring:
             self.project_dirty = True
             self.history_timer.start(0)
-        if self.audio.composer is not None: self.audio.composer = (self.output_project(),self.play_start)
+        self.update_audio_composer()
         index = min(self.clip_index,len(project.clips)-1); clip = project.clips[index]
         if index != self.clip_index or clip.settings is not self.clip_scene.settings or clip.mode != self.clip_scene.mode:
             # The same clip keeps its selected object (lane edits replace its settings while dragging).
@@ -1783,6 +2057,8 @@ class Window(QMainWindow):
     def update_history_actions(self):
         if not hasattr(self, 'undo_action'): return
         self.add_audio_action.setEnabled(self.workspace == COMPOSER)
+        self.insert_bars_action.setEnabled(self.workspace == COMPOSER)
+        self.delete_bars_action.setEnabled(self.workspace == COMPOSER)
         history = self.history if self.workspace == COMPOSER else self.scene_history
         for action, label, available, verb in (
                 (self.undo_action, history.undo_label, history.can_undo, 'Undo'),
@@ -1797,7 +2073,7 @@ class Window(QMainWindow):
         self.history_timer.stop()
         if self.restoring: return
         if not force and label is None and self.effects_panel.gesture is not None: return
-        if label is None and not force and QApplication.mouseButtons() != Qt.MouseButton.NoButton:
+        if label is None and not force and (QApplication.mouseButtons() != Qt.MouseButton.NoButton or sliders_down()):
             self.history_timer.start(50); return
         self.store_clip_scene()
         self.history_timer.stop()  # store_clip_scene may have scheduled another push.
@@ -1841,7 +2117,7 @@ class Window(QMainWindow):
         and stops it merging (undo_step); force commits even while a mouse button is held."""
         self.scene_history_timer.stop()
         if self.scene_restoring: return
-        if label is None and not force and QApplication.mouseButtons() != Qt.MouseButton.NoButton:
+        if label is None and not force and (QApplication.mouseButtons() != Qt.MouseButton.NoButton or sliders_down()):
             self.scene_history_timer.start(50); return
         before, state = self.scene_history.state, self.scene_snapshot()
         if state.settings is before.settings and state.mode == before.mode: return
@@ -1931,6 +2207,8 @@ class Window(QMainWindow):
 
     def connect_composer(self):
         panel = self.composer_panel; view = panel.timeline
+        view.preferences = self.beam_preferences
+        view.run_dialog = lambda dialog: self.run_dialog(dialog)
         self.midi_recorder = None
         self.cycle_key = None
         self.cycle_reason = ''
@@ -1957,7 +2235,9 @@ class Window(QMainWindow):
         view.clip_selected.connect(self.select_clip)
         view.notice.connect(self.flash)  # Copy/paste results and errors.
         view.audio_files_dropped.connect(lambda paths, beat, track: self.add_audio_clip_files(paths, beat, track))
+        view.scene_file_dropped.connect(self.add_scene_file_clip)
         view.audio_add_requested.connect(lambda beat, track: self.choose_audio_clip(beat, track))
+        view.bars_requested.connect(lambda kind, bar: self.bars_dialog(kind, bar))
         view.audio_track_solo_requested.connect(lambda index: self.toggle_track_solo(index))
         view.track_solos_requested.connect(lambda tracks, on: self.toggle_track_solo(tracks, on))
         view.track_move_finished.connect(lambda count: self.commit_history(label='Move audio track' if count == 1 else 'Move audio tracks'))
@@ -2143,7 +2423,7 @@ class Window(QMainWindow):
             return True
         elif template_id.startswith('solid:'):
             solid = template_id.split(':', 1)[1]
-            shape = replace(new_shape(solid), transforms=turntable)
+            shape = replace(new_shape(solid), transforms=turntable, rotation_axes='object')
             new_settings = replace(Settings(), travel_mode='Faster travel', travel_speed=64., shapes=(shape,))
             clip_name = solid
         elif template_id.startswith('anim:'):
@@ -2186,6 +2466,68 @@ class Window(QMainWindow):
         else:
             self.refresh_composer(follow=True)
 
+    def song_busy(self):
+        """True while the song plays or records: bar edits would desync playback."""
+        return ((self.audio.running and self.audio.composer is not None)
+                or getattr(self, 'midi_recorder', None) is not None)
+
+    def bars_refused(self):
+        """Why Insert/Delete bars can't run now (a status message), or None."""
+        if self.workspace != COMPOSER or self.building: return 'Insert and Delete bars work in Composer.'
+        if self.song_busy(): return 'Stop playback before inserting or deleting bars.'
+        return None
+
+    def bars_dialog(self, kind, bar=None):
+        """Insert bars… / Delete bars…: ask for the count and bar, then edit."""
+        refusal = self.bars_refused()
+        if refusal: self.flash(refusal); return False
+        view = self.composer_panel.timeline
+        bar = view.bar_line_near(view.playhead) if bar is None else bar
+        last_bar = min(100000, int(Meter(self.project.meter_changes).bar_of(MAX_BEATS)[0]) + 1)
+        dialog = BarsDialog(self, self.project, kind, bar, last_bar)
+        if not self.run_dialog(dialog):
+            dialog.deleteLater(); return False
+        done = self.insert_bars(dialog.count(), dialog.bar()) if kind == 'insert' else self.delete_bars(dialog.bar(), dialog.count())
+        dialog.deleteLater()
+        return done
+
+    def insert_bars(self, count, before_bar):
+        """Insert count bars before one-based bar before_bar as one Undo step."""
+        return self.edit_bars('insert', before_bar, count)
+
+    def delete_bars(self, first_bar, count):
+        """Delete count bars from one-based bar first_bar as one Undo step."""
+        return self.edit_bars('delete', first_bar, count)
+
+    def edit_bars(self, kind, bar, count):
+        refusal = self.bars_refused()
+        if refusal: self.flash(refusal); return False
+        self.commit_history(force=True)  # Stores the open clip's scene first, as its own step.
+        insert = kind == 'insert'
+        try:
+            start_beat, beats, _seconds = (song_edit.insert_info if insert else song_edit.bar_range_info)(self.project, bar, count)
+            project = (song_edit.insert_bars if insert else song_edit.delete_bars)(self.project, bar, count)
+        except ValueError as error:
+            self.flash(str(error)); return False
+        bars = f'{count} bar' + ('' if count == 1 else 's')
+        old_clip = self.clip_index; old_start = self.project.clips[old_clip].start
+        if old_start < start_beat: wanted = old_start
+        elif insert: wanted = old_start + beats
+        else: wanted = start_beat if old_start < start_beat + beats else old_start - beats  # Inside: its remainder.
+        index = next((i for i, clip in enumerate(project.clips) if abs(clip.start - wanted) < 1e-8), None)
+        if index is None:  # Deleted: the first clip at or after the range, else the last one.
+            index = next((i for i, clip in enumerate(project.clips) if clip.start >= wanted - 1e-8), len(project.clips) - 1)
+        view = self.composer_panel.timeline
+        with self.undo_step(('Insert ' if insert else 'Delete ') + bars):
+            # The timeline's selections name old indices.
+            view.note_selection = set(); view.selected_note = None; view.selected_audio = None
+            view.node_selection = (None, set()); view.pressed_node = None; view.drag = None
+            self.set_project(project, clip_index=index)
+            self.select_clip(index)
+        self.seek_song(float(self.project.seconds(start_beat)))
+        self.flash(f'Inserted {bars} before bar {bar}.' if insert else f'Deleted {bars} from bar {bar}.')
+        return True
+
     def cycle_toggled(self, on):
         self.cycle_key = None
         if not on and self.audio.cycle:
@@ -2221,7 +2563,7 @@ class Window(QMainWindow):
         end = float(self.project.beats(start + duration))
         preview = Project(bpm=self.project.bpm, tempo_changes=self.project.tempo_changes, velocity=self.project.velocity,
                           notes=tuple(replace(n, start=beat, length=min(n.length, end - beat), glide=0.) for n in sources),
-                          clips=(replace(clip, start=beat, length=end - beat,
+                          clips=(replace(clip, settings=replace(clip.settings, drive='notes'), start=beat, length=end - beat,
                                          time_offset=clip.time_offset + beat - clip.start),))
         def samples(machine):
             count = max(1, round(duration * machine.sample_rate))
@@ -2233,7 +2575,7 @@ class Window(QMainWindow):
             # time to observe even the shortest allowed note before that boundary.
             return np.pad(np.clip(buffer, -1., 1.).astype('float32'),
                           ((round(.005 * machine.sample_rate), round(.04 * machine.sample_rate)), (0, 0)))
-        machine = replace(self.output_settings(), source=TONE_SOURCE, sample_rate=self.audio.sample_rate, motion_time_offset=0.)
+        machine = replace(self.output_settings(), drive='notes', source=SCALE_NAME, sample_rate=self.audio.sample_rate, motion_time_offset=0.)
         try:
             old = self.audio.cycle_samples
             self.audio.set_cycle(samples(machine)); self.audio.cycle = True
@@ -2265,7 +2607,7 @@ class Window(QMainWindow):
             if self.audio.cycle: self.audio.stop()
             self.cycle_key = None
             return
-        machine = replace(settings, source=TONE_SOURCE, motion_time_offset=0.)
+        machine = replace(settings, drive='notes', source=SCALE_NAME, motion_time_offset=0.)
         # Projects are replaced, never mutated: identity avoids a deep compare every frame.
         old = self.cycle_key
         if old is not None and old[0] is self.project and old[1] == self.playhead and old[2] == machine: return
@@ -2279,6 +2621,7 @@ class Window(QMainWindow):
         if not self.audio.running and samples is not None:
             try:
                 self.audio.cycle = True
+                self.prepare_hidden_lines()
                 settle_garbage()
                 def at_device_rate(device_machine):
                     buffer, _, _ = song_cycle(self.output_project(), self.playhead, device_machine)
@@ -2309,9 +2652,11 @@ class Window(QMainWindow):
         if not self.project.loop and self.playhead >= end - 1e-6: self.playhead = 0.
         self.play_start = self.playhead
         self.clip_warned = False  # Warn about clipping once per playback.
+        machine = replace(self.output_settings(),drive='notes',source=SCALE_NAME,motion_time_offset=0.)
+        prefill_frequencies(self.output_project(), machine, self.play_start + 1.)
         self.audio.composer = (self.output_project(),self.play_start)
+        self.prepare_hidden_lines()
         settle_garbage()  # Before audio starts, while a pause cannot be heard.
-        machine = replace(self.output_settings(),source=TONE_SOURCE,motion_time_offset=0.)
         self.audio.start(machine,self.scene.mode)
         self.refresh_composer(follow=True)
 
@@ -2374,6 +2719,27 @@ class Window(QMainWindow):
         self.audio.stop(); self.audio.composer = None; self.refresh_composer()
         self.cycle_key = None  # Resume lazily at the next display frame.
 
+    def add_scene_file_clip(self, path, beat):
+        """A scene file dropped on Composer's Scenes track: add it at beat, as send_to_composer does."""
+        if self.workspace != COMPOSER: return
+        if len(self.project.clips) >= MAX_CLIPS or beat > MAX_BEATS:
+            self.flash('There is no room for a clip there.'); return
+        notices = []
+        try: settings, mode, _ = read_scene(str(path), notices)
+        except Exception as error: self.error(error); return
+        name = Path(path).name.removesuffix('.json').removesuffix('.scene')[:64]
+        frequency = settings.drive == 'frequency'
+        settings = replace(settings, drive='notes')
+        self.store_clip_scene()
+        try: project,index = add_clip(self.project,beat,settings,DEFAULT_CLIP_BEATS,name,mode)
+        except ValueError as error: self.error(error); return
+        self.set_project(project); self.select_clip(index)
+        self.remember_file('scene', str(path))
+        message = f'Added "{name}" to Composer as clip {index+1}.'
+        if frequency: message += ' The clip was set to Notes drive.'
+        if notices: message += ' ' + ' · '.join(notices)
+        self.flash(message)
+
     def send_to_composer(self):
         """Copy the Sandbox scene into the project as a clip after the last one."""
         start = self.project.clips[-1].end if self.project.clips else 0.
@@ -2381,10 +2747,13 @@ class Window(QMainWindow):
         bar, offset = meter.bar_of(start)
         start = float(meter.bar_start(int(bar) + (float(offset) > 1e-9)))
         name = (self.sandbox_scene.path.name.removesuffix('.json').removesuffix('.scene') if self.sandbox_scene.path else 'Sandbox scene')[:64]
-        try: project,index = add_clip(self.project,start,self.sandbox_scene.settings,DEFAULT_CLIP_BEATS,name,self.sandbox_scene.mode)
+        settings = self.sandbox_scene.settings
+        try: project,index = add_clip(self.project,start,replace(settings, drive='notes'),DEFAULT_CLIP_BEATS,name,self.sandbox_scene.mode)
         except ValueError as error: self.error(error); return
         self.set_project(project); self.clip_index = index; self.load_clip_scene(index)
-        self.flash(f'Added "{name}" to Composer as clip {index+1} (bar {int(meter.bar_of(start)[0])+1}).')
+        message = f'Added "{name}" to Composer as clip {index+1} (bar {int(meter.bar_of(start)[0])+1}).'
+        if settings.drive == 'frequency': message += ' The clip was set to Notes drive.'
+        self.flash(message)
 
     def flash(self, text):
         self.notice = (text,time.perf_counter()+5); self.last_status = 0
@@ -2396,6 +2765,7 @@ class Window(QMainWindow):
     def save_document(self, save_as=False): return self.save_project(save_as) if self.workspace == COMPOSER else self.save_scene(save_as)
 
     def confirm_project(self, action, force=False):
+        self.script_panel.flush()  # An unapplied valid script draft belongs to the document being left.
         if not force and not self.project_dirty: return True
         result = QMessageBox.question(self,'Save current project?',f'Save the current Composer project before {action}?',
             QMessageBox.StandardButton.Save|QMessageBox.StandardButton.Discard|QMessageBox.StandardButton.Cancel,
@@ -2403,6 +2773,7 @@ class Window(QMainWindow):
         return self.save_project() if result == QMessageBox.StandardButton.Save else result == QMessageBox.StandardButton.Discard
 
     def save_project(self, save_as=False):
+        self.script_panel.flush()
         if self.building and not self.leave_builder(): return False
         path = self.project_path
         if save_as or path is None:
@@ -2410,7 +2781,7 @@ class Window(QMainWindow):
             if not value: return False
             path = Path(value if value.lower().endswith('.json') else value+PROJECT_SUFFIX)
         try:
-            self.commit_history(); save_project(path,self.project)
+            self.commit_history(force=True); save_project(path,self.project); save_project_bakes(path,self.project)
             self.history.mark_saved(); self.update_history_actions()
             self.project_path, self.project_dirty = path, False; self.update_title()
             self.clear_autosave(COMPOSER)
@@ -2471,10 +2842,12 @@ class Window(QMainWindow):
         self.open_project_path(value)
 
     def open_project_path(self, value, recent=False):
+        if not self._leave_video_tracer(confirm_only=True): return
         if self.building and not self.leave_builder(): return
         try:
             if not self.confirm_project('opening another project'): return
             notices = []; project = read_project(value,notices)
+            self._leave_video_tracer(approved=True)
             self.load_project(project,Path(value))
             missing = audio_media.missing_count(project)
             if missing: notices = [n for n in notices if not n.startswith('Audio file not found: ')]
@@ -2484,22 +2857,65 @@ class Window(QMainWindow):
             if recent: self.forget_file('project',value)
             self.error(error)
 
+    def open_example(self, path, title):
+        if not self._leave_video_tracer(confirm_only=True): return
+        if self.building and not self.leave_builder(): return
+        try:
+            if not self.confirm_project('opening an example'): return
+            notices = []; project = read_project(path, notices)
+            self._leave_video_tracer(approved=True)
+            if self.workspace != COMPOSER: self.set_workspace(COMPOSER)
+            self.load_project(project, None)
+            message = f'Opened example: {title}. Save it to keep your changes.'
+            if notices: message += ' ' + ' · '.join(notices)
+            self.flash(message)
+        except Exception as error:
+            self.error(error)
+
     def new_project(self):
+        if not self._leave_video_tracer(confirm_only=True): return
         if self.building and not self.leave_builder(): return
         if not self.confirm_project('starting a new project'): return
+        self._leave_video_tracer(approved=True)
         self.load_project(new_project(),None)
+
+    def prepare_hidden_lines(self):
+        from phosphor.engine import hidden_lines, occlusion
+        if self.workspace == SANDBOX:
+            for shape in self.scene.settings.shapes:
+                if hidden_lines.hides(shape): occlusion.ensure_compiled(); return
+        else:
+            for clip in self.output_project().clips:
+                for shape in clip.settings.shapes:
+                    if hidden_lines.hides(shape): occlusion.ensure_compiled(); return
+
+    def update_audio_parameters(self):
+        if self.audio.running: self.prepare_hidden_lines()
+        settings = self.output_settings()
+        if self.audio.running and self.workspace == SANDBOX and settings.drive == 'frequency':
+            frequency_drive.prefill(without_anchor(settings), self.audio.frames / self.audio.sample_rate + 1.)
+        self.audio.parameters = (settings, self.scene.mode)
+
+    def update_audio_composer(self):
+        if self.audio.running: self.prepare_hidden_lines()
+        if self.audio.composer is None: return
+        project = self.output_project()
+        prefill_frequencies(project, self.output_settings(), self.playhead + 1.)
+        self.audio.composer = (project, self.play_start)
 
     def output_settings(self):
         dwell=self.signal_preferences['corner_dwell_us']
         count=self.signal_preferences['shape_redraw_count'] if self.signal_preferences['shape_redraw'] else 1
         # The redraw check and the route warm-up depend only on these; skip them on display
-        # frames where nothing changed (audit P8). The tuple holds the settings, so `is` is safe.
+        # frames where nothing it reads changed (including colour-only edits).
         warm=getattr(self,'_warm_key',None);settings=self.scene.settings;mode=self.signal_preferences['route_mode']
-        if warm is not None and warm[0] is settings and warm[1:3]==(mode,count):count,self.redraw_notice=warm[3:]
+        from phosphor.editor.render_cache import route_warm_key
+        key = route_warm_key(settings, mode, count)
+        if warm is not None and warm[0] == key:count,self.redraw_notice=warm[1:]
         else:
-            requested=count;self.redraw_notice=''
+            self.redraw_notice=''
             if count>1:
-                try:planned_path(0,settings.drawing_hz,scene_shapes(settings),settings.travel_mode,settings.travel_speed,0.,count)
+                try:planned_path(0,settings.drawing_hz,scene_shapes(settings),settings.travel_mode,settings.travel_speed,0.,count,scene_stack=settings.scene_stack)
                 except ValueError as error:count=1;self.redraw_notice='Redraw inactive: '+str(error)
             # Plan dense routes here, on the UI thread and once (cached), so the audio thread
             # never stalls on a large import's first frame.
@@ -2508,7 +2924,7 @@ class Window(QMainWindow):
                     shape_geometry(shape,mode)
                     if shape.solid==CUSTOM_OBJECT:planned_components(shape.custom,mode)
                 except ValueError:pass
-            self._warm_key=(settings,mode,requested,count,self.redraw_notice)
+            self._warm_key=(key,count,self.redraw_notice)
         # Playback renders at the output device's rate (AudioPreview.sample_rate).
         return replace(self.scene.settings,shapes=self.audition_shapes(),corner_dwell_us=dwell,motion_time_offset=self.motion_audio_offset if self.audio.running else 0.,shape_redraw_count=count,route_mode=self.signal_preferences['route_mode'],sample_rate=self.audio.sample_rate,
                        switch_sweep_ms=self.signal_preferences['switch_sweep_ms'],
@@ -2524,7 +2940,7 @@ class Window(QMainWindow):
     def clear_all_solos(self):
         self.clear_solos()
         self.audio_solos.clear(); self.track_solos.clear()
-        if self.audio.composer is not None: self.audio.composer = (self.output_project(), self.play_start)
+        self.update_audio_composer()
         self.refresh_composer(); self.sync()
         self.flash('Cleared all solos.')
 
@@ -2565,7 +2981,7 @@ class Window(QMainWindow):
             if not self.scene.move(source, destination): return False
             self.clear_solos()
             self.cycle_key = None
-            self.audio.parameters = (self.output_settings(), self.scene.mode)
+            self.update_audio_parameters()
             self.sync()
         return True
 
@@ -2600,7 +3016,7 @@ class Window(QMainWindow):
         if index in self.audio_solos: self.audio_solos.remove(index)
         else: self.audio_solos.add(index)
         self.cycle_key = None
-        if self.audio.composer is not None: self.audio.composer = (self.output_project(), self.play_start)
+        self.update_audio_composer()
         self.refresh_composer()
         if self.audio_solos: self.flash('Audio solo: only the soloed audio clips play; the scenes are silent. Solo is not saved.')
 
@@ -2613,7 +3029,7 @@ class Window(QMainWindow):
         if on: self.track_solos.update(tracks)
         else: self.track_solos.difference_update(tracks)
         self.cycle_key = None
-        if self.audio.composer is not None: self.audio.composer = (self.output_project(), self.play_start)
+        self.update_audio_composer()
         self.refresh_composer()
         if self.track_solos: self.flash('Track solo: only the soloed tracks (and soloed clips) play; the scenes are silent. Solo is not saved.')
 
@@ -2658,6 +3074,11 @@ class Window(QMainWindow):
         self.type_actions(swap, lambda kind: self.replace_objects(rows, kind),
                           lambda: self.replace_objects(rows, 'svg'), next(iter(kinds)) if len(kinds) == 1 else None)
         swap.setEnabled(bool(rows))  # Motion paths are never replaced.
+        menu.addSeparator()
+        rebake = menu.addAction('Rebake video traces…')
+        rebake.setObjectName('rebake_traces_action')
+        rebake.setVisible(any(shape.solid == VIDEO_TRACE_OBJECT for shape in shapes))
+        rebake.triggered.connect(lambda checked=False: self.open_trace_batch(row))
         return menu
 
     def replace_rows(self, row):
@@ -2670,23 +3091,25 @@ class Window(QMainWindow):
 
     def replace_objects(self, rows, kind):
         """Objects list › Replace: every row becomes kind, as one Undo step 'Replace object'
-        (engine/object_replace.py). A parked drawing or model comes back; otherwise 3D model…
-        asks for a file and Custom shape… opens the Builder, and cancelling changes nothing."""
+        (engine/object_replace.py). A different type's parked asset comes back; same-type
+        assets always open their picker or editor, and cancelling changes nothing."""
+        from phosphor.engine.object_replace import SAME_TYPE_KINDS
         shapes = self.scene.settings.shapes
         svg = kind == 'svg'
         if svg: kind = CUSTOM_OBJECT
-        rows = [i for i in rows if 0 <= i < len(shapes) and shapes[i].solid != kind]
+        rows = [i for i in rows if 0 <= i < len(shapes) and (shapes[i].solid != kind or kind in SAME_TYPE_KINDS)]
         if not rows: return False
         if svg:
             drawing = self.choose_svg()
             if drawing is None: return False
             return self.apply_replace(rows, kind, custom=drawing, fresh=True)
-        missing = any(needs_input(shapes[i], kind) for i in rows)
+        missing = any(needs_input(shapes[i], kind) or shapes[i].solid == kind for i in rows)
         if kind == CUSTOM_OBJECT and missing:
-            self.builder_replace = rows; self.open_builder(new=True)
+            drawing = next((shapes[i].custom for i in rows if shapes[i].solid == CUSTOM_OBJECT), None)
+            self.builder_replace = rows; self.open_builder(new=True, drawing=drawing)
             if not self.building: self.builder_replace = None
             return False
-        model = report = None
+        model = report = trace = None
         if kind == MODEL_OBJECT and missing:
             chosen = self.choose_model()
             if chosen is None: return False
@@ -2695,17 +3118,21 @@ class Window(QMainWindow):
                 if result is None: result = run_with_progress(self, f'Importing {Path(path).name}…', lambda: load_model(path, target))
             except (ValueError, OSError) as error: self.error(error); return False
             model, report = result
-        changed = self.apply_replace(rows, kind, model=model)
+        if kind == VIDEO_TRACE_OBJECT and missing:
+            self.open_video_tracer(replace_rows=rows)
+            return False
+        changed = self.apply_replace(rows, kind, model=model, trace=trace)
         if changed and report is not None: self.model_notes(report)
         return changed
 
-    def apply_replace(self, rows, kind, custom=None, model=None, fresh=False):
+    def apply_replace(self, rows, kind, custom=None, model=None, trace=None, fresh=False):
         """Replace rows with kind in one Undo step; False (and nothing changed) on an error.
         fresh: use custom even where a drawing is parked (SVG drawing…)."""
         settings = self.scene.settings
         try:
-            changes = {i: replaced(replace(settings.shapes[i], custom=None) if fresh else settings.shapes[i],
-                                   kind, custom=custom, model=model) for i in rows}
+            changes = {i: replaced(replace(settings.shapes[i], custom=None) if fresh and settings.shapes[i].solid != kind else settings.shapes[i],
+                                   kind, custom=custom, model=model, trace=trace) for i in rows}
+            if all(shape is settings.shapes[i] for i, shape in changes.items()): return False
             for shape in changes.values():
                 if shape.solid == CUSTOM_OBJECT: compiled(shape.custom)
             candidate = replace(settings, shapes=tuple(changes.get(i, s) for i, s in enumerate(settings.shapes)))
@@ -2716,7 +3143,7 @@ class Window(QMainWindow):
             self.scene.settings = candidate
             if len(rows) == 1: self.scene.selected = rows[0]
             self.cycle_key = None
-            self.audio.parameters = (self.output_settings(), self.scene.mode)
+            self.update_audio_parameters()
             self.sync()
         if moving: self.restart_motion()
         return True
@@ -2780,6 +3207,10 @@ class Window(QMainWindow):
     # Missing audio files and Collect media -----------------------------------------
     def pick_audio_file(self, name, folder=''):
         return QFileDialog.getOpenFileName(self, f'Locate {name}', folder, 'Audio files (*.wav *.flac *.ogg *.mp3 *.aif *.aiff)')[0]
+
+    def pick_video_file(self, title, folder=''):
+        """Pick a source video (smokes replace this on the instance)."""
+        return QFileDialog.getOpenFileName(self, title, folder, 'Video files (*.mp4 *.mov *.m4v *.mkv *.webm *.avi)')[0]
 
     def pick_folder(self, title):
         return QFileDialog.getExistingDirectory(self, title)
@@ -2891,10 +3322,14 @@ class Window(QMainWindow):
         self.motion_dialog=MotionDialog(self);self.motion_dialog.finished.connect(lambda result:setattr(self,'motion_dialog',None));self.motion_dialog.show()
 
     def apply_signal_preferences(self,value,source=None):
+        current=getattr(self,'signal_preferences',{})
+        if isinstance(value,dict):  # Keep keys from a newer version (C1b); never edit the caller's dict.
+            value=dict(value)
+            for key in set(current)-set(DEFAULT_SIGNAL_PREFERENCES):value.setdefault(key,current[key])
         value=validated_signal_preferences(value)
         if value['shape_redraw'] and value['shape_redraw_count']>1:
             settings=self.scene.settings
-            planned_path(0,settings.drawing_hz,scene_shapes(settings),settings.travel_mode,settings.travel_speed,0.,value['shape_redraw_count'])
+            planned_path(0,settings.drawing_hz,scene_shapes(settings),settings.travel_mode,settings.travel_speed,0.,value['shape_redraw_count'],scene_stack=settings.scene_stack)
         self.signal_preferences=value
         self.audio.requested_rate=value['output_rate']  # Applies from the next Play.
         self.audio.output_device=value['output_device']  # Moves open playback to it (S2).
@@ -2942,7 +3377,7 @@ class Window(QMainWindow):
             nonlocal baseline
             try:
                 value=validated_signal_preferences(current())
-                self.apply_signal_preferences(value);atomic_json(SIGNAL_PREFERENCES_PATH,value);baseline=value;return True
+                self.apply_signal_preferences(value);atomic_json(SIGNAL_PREFERENCES_PATH,self.signal_preferences);baseline=self.signal_preferences;return True
             except (ValueError,OSError) as error:self.error(error);return False
         buttons.button(QDialogButtonBox.StandardButton.Apply).clicked.connect(apply)
         def defaults():
@@ -3053,7 +3488,7 @@ class Window(QMainWindow):
             self.scene.change(key,param)
         except ValueError as error:
             self.path_error.setText(str(error)); self.path_error.show(); return
-        self.path_error.hide(); self.audio.parameters = (self.output_settings(),self.scene.mode); self.sync()
+        self.path_error.hide(); self.update_audio_parameters(); self.sync()
 
     def transforms_changed(self, stack):
         """The transform editor only emits stacks that validate."""
@@ -3064,13 +3499,21 @@ class Window(QMainWindow):
         except ValueError as error: self.error(error)
         self.sync()
 
+    def scene_transforms_changed(self, stack):
+        try:
+            candidate = replace(self.scene.settings, scene_stack=tuple(stack))
+            validate(candidate)
+            self.scene.settings = candidate
+        except ValueError as error: self.error(error)
+        self.sync()
+
     def transform_variables_changed(self, fields):
         """Object variables (T5): the panel emits only edits that validate against the stack and
         path; a rename also brings the rewritten transforms, path_start and path_trace."""
         if self.scene.shape is None: return
         try: self.scene.change_object(fields)
         except ValueError as error: self.transform_panel.variable_error.setText(str(error))
-        self.audio.parameters = (self.output_settings(),self.scene.mode); self.sync()
+        self.update_audio_parameters(); self.sync()
 
     def transform_preset_inserted(self, fields, label):
         """Saved transforms (T6): the panel's validated stack and variables with a preset
@@ -3081,7 +3524,7 @@ class Window(QMainWindow):
             with self.undo_step(label):
                 self.scene.change_object(fields)
                 self.transform_solos.pop(uid, None)  # Steps moved: a solo index no longer means the same step.
-                self.audio.parameters = (self.output_settings(),self.scene.mode); self.sync()
+                self.update_audio_parameters(); self.sync()
         except ValueError as error:
             self.sync(); self.transform_panel.error.setText(str(error))
 
@@ -3090,6 +3533,20 @@ class Window(QMainWindow):
         try: self.scene.change('animation', playback)
         except ValueError as error: self.error(error)
         self.sync()
+
+    def animation_clip_changed(self, index):
+        """Switch baked clips and fit playback trims in one Undo step."""
+        from phosphor.engine.object_replace import fitted_playback
+        shape=self.scene.shape
+        if shape is None or shape.solid!=MODEL_OBJECT or shape.model is None:return
+        if shape.model.active_index()==index:return
+        model=shape.model.with_active(index)
+        playback=shape.animation if index is None else fitted_playback(shape.animation,model.animation)
+        try:
+            with self.undo_step('Change animation'):
+                self.scene.change_object(dict(model=model,animation=playback))
+                self.audio.parameters=(self.output_settings(),self.scene.mode);self.sync()
+        except ValueError as error:self.error(error)
 
     def plot_changed(self, plot):
         """The equation editor only emits plots that compile."""
@@ -3104,12 +3561,18 @@ class Window(QMainWindow):
         except ValueError as error: self.error(error)
         self.sync()
 
+    def script_changed(self, script):
+        if self.scene.shape is None or self.scene.shape.solid != SCRIPT_OBJECT: return
+        try: self.scene.change('script', script)
+        except ValueError as error: self.error(error)
+        self.sync()
+
     def matrix_changed(self, **updates):
         if self.scene.shape is None or self.scene.shape.solid != MATRIX_OBJECT: return
         cfg = replace(self.scene.shape.matrix or MatrixConfig(), **updates)
         try: self.scene.change('matrix', cfg)
         except ValueError as error: self.error(error)
-        self.audio.parameters = (self.output_settings(), self.scene.mode); self.sync()
+        self.update_audio_parameters(); self.sync()
 
     def shape_params_changed(self, **updates):
         if self.scene.shape is None or self.scene.shape.solid not in PARAMETRIC_SOLIDS: return
@@ -3117,7 +3580,7 @@ class Window(QMainWindow):
         updated = replace(base, **updates)
         try: self.scene.change('shape_params', updated)
         except ValueError as error: self.error(error)
-        self.audio.parameters = (self.output_settings(), self.scene.mode); self.sync()
+        self.update_audio_parameters(); self.sync()
 
     def update_scene_context(self):
         """Keep the SCENE context banner synced with the active workspace, clip name/bars, and object."""
@@ -3155,6 +3618,10 @@ class Window(QMainWindow):
         if entry.action == 'recurrence':
             kind, name = entry.payload
             return self.browser_add_equation('recurrence', kind, name)
+        if entry.action == 'scene_transform':
+            self.scene_sections.setCurrentIndex(2)
+            self.scene_transform_panel.add(entry.payload)
+            return True
         if self.scene.shape is None:
             return False
         self.scene_sections.setCurrentIndex(1)
@@ -3189,6 +3656,7 @@ class Window(QMainWindow):
             score_arrays(value)  # reject unreadable or empty files before switching
             self.audio.stop()
             self.scene.change('midi_file',value)
+            self.scene.settings = replace(self.scene.settings, drive='notes')
             self.scene.change('source',MIDI_FILE_SOURCE)
             # Start at the file's own speed; Tempo still scales it afterwards.
             self.scene.change('bpm',min(600.,max(20.,file_tempo(value))))
@@ -3203,13 +3671,33 @@ class Window(QMainWindow):
             except Exception as error: self.jobs.put(('capture_error',str(error)))
         threading.Thread(target=work,daemon=True).start()
 
+    def edit_frequency(self, param):
+        try: frequency_drive.validate_frequency(param)
+        except ValueError as error:
+            self.frequency_error.setText(str(error)); return
+        self.frequency_error.setText('')
+        self.scene.settings = replace(self.scene.settings, frequency=param)
+        self.sync()
+
+    def hidden_lines_changed(self, index):
+        from phosphor.engine import occlusion
+        if index:
+            QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+            try: occlusion.ensure_compiled()
+            finally: QApplication.restoreOverrideCursor()
+        self.edit('hidden_lines',bool(index))
+
+    def hidden_change_changed(self, index):
+        self.edit('hidden_change', ('Instant','Fade')[index])
+
     def edit(self, key, value):
+        if key == 'frequency':
+            self.edit_frequency(replace(self.scene.settings.frequency, value=value)); return
+        if key in ('source', 'drive'):
+            with self.undo_step('Change source' if key == 'source' else 'Change drive'):
+                self.edit_drive(key, value)
+            return
         try:
-            if key=='source' and value==MIDI_FILE_SOURCE and self.scene.settings.source!=MIDI_FILE_SOURCE and not self.scene.settings.midi_file:
-                self.sync();self.choose_midi_file();return
-            if key == 'source' and value != self.scene.settings.source:
-                self.audio.stop()
-                if value == MIDI_SOURCE: self.refresh_ports()
             if key == 'mode': self.scene.mode = {'Processed output':'mixed','Fully shaped audio':'drawing','Original audio':'music'}[value]
             elif key in ('scale_type','scale_root'):
                 settings = self.scene.settings
@@ -3221,7 +3709,24 @@ class Window(QMainWindow):
             else:
                 if key == 'midi_channel': value = -1 if value == 'All' else int(value)-1
                 self.scene.change(key,value)
-            self.audio.parameters = (self.output_settings(),self.scene.mode)
+            self.update_audio_parameters()
+            self.sync()
+        except Exception as error:
+            self.error(error); self.sync()
+
+    def edit_drive(self, key, value):
+        try:
+            settings = self.scene.settings
+            if key == 'source':
+                if value == MIDI_FILE_SOURCE and not settings.midi_file:
+                    self.sync(); self.choose_midi_file(); return
+                drive = 'frequency' if value == FREQUENCY_SOURCE else 'notes'
+                candidate = replace(settings, drive=drive, source=settings.source if drive == 'frequency' else value)
+                if candidate != settings: self.audio.stop()
+            else:
+                candidate = replace(settings, drive=value)
+            validate(candidate); self.scene.settings = candidate
+            if key == 'source' and live_midi(candidate): self.refresh_ports()
             self.sync()
         except Exception as error:
             self.error(error); self.sync()
@@ -3232,6 +3737,7 @@ class Window(QMainWindow):
         values = {**vars(settings),**(vars(shape) if shape is not None else {})}
         values['mode'] = {'mixed':'Processed output','drawing':'Fully shaped audio','music':'Original audio'}[self.scene.mode]
         values['midi_channel'] = 'All' if settings.midi_channel < 0 else str(settings.midi_channel+1)
+        values['source'] = FREQUENCY_SOURCE if settings.drive == 'frequency' else settings.source
         for key, widget in self.parameters.items():
             if key not in values: continue  # Object fields in an empty scene.
             blocker = QSignalBlocker(widget)
@@ -3239,9 +3745,18 @@ class Window(QMainWindow):
             elif isinstance(widget,QLineEdit): widget.setText(str(values[key]))
             else: widget.setValue(values[key])
         source = settings.source
-        self.scale_panel.setVisible(source == SCALE_NAME); self.midi_file_row.setVisible(source == MIDI_FILE_SOURCE)
-        self.tone_panel.setVisible(source == TONE_SOURCE and self.workspace == SANDBOX); self.tone_note.setVisible(source == TONE_SOURCE); self.live_panel.setVisible(source == MIDI_SOURCE)
-        self.tempo_panel.setVisible(source in (SCALE_NAME,MIDI_FILE_SOURCE))
+        frequency = settings.drive == 'frequency'
+        composer = self.workspace == COMPOSER and self.scene is self.clip_scene
+        notes = not frequency and self.workspace == SANDBOX
+        self.scale_panel.setVisible(notes and source == SCALE_NAME); self.midi_file_row.setVisible(notes and source == MIDI_FILE_SOURCE)
+        self.tone_panel.setVisible(frequency or composer); self.drive_row.setVisible(composer)
+        self.tone_note.setVisible(frequency and self.workspace == SANDBOX)
+        self.live_panel.setVisible(notes and live_midi(settings))
+        self.tempo_panel.setVisible(notes and source in (SCALE_NAME,MIDI_FILE_SOURCE))
+        blocker = QSignalBlocker(self.drive_box); self.drive_box.setCurrentIndex(frequency_drive.DRIVES.index(settings.drive)); del blocker
+        blocker = QSignalBlocker(self.frequency_field); self.frequency_field.set_param(settings.frequency); del blocker
+        self.frequency_field.setVisible(frequency); self.frequency_caption.setVisible(frequency)
+        self.frequency_error.setText('')
         self.midi_file_label.setText(Path(settings.midi_file).name); self.midi_file_label.setToolTip(settings.midi_file)
         blocker = QSignalBlocker(self.scale_type_box); self.scale_type_box.setCurrentText(settings.scale_type)
         blocker = QSignalBlocker(self.scale_root_box); self.scale_root_box.setCurrentIndex(self.scale_root_box.findData(settings.scale_root))
@@ -3290,6 +3805,17 @@ class Window(QMainWindow):
         kind = shape.solid if shape is not None else None
         self.text_panel.setVisible(kind == TEXT_OBJECT)
         self.matrix_panel.setVisible(kind == MATRIX_OBJECT)
+        trace = shape.trace if shape is not None and kind == VIDEO_TRACE_OBJECT else None
+        self.trace_panel.setVisible(trace is not None)
+        if trace is not None:
+            self.trace_info.setText(f'{trace.name} · {trace.start:g}–{trace.end:g} s · {trace.fps:g} fps · {trace.settings.points} points')
+            if trace.missing_bake:
+                state = 'Bake missing: showing the first frame. Edit trace… to bake it again in the Video Tracer.'
+            elif not Path(trace.path).is_file():
+                state = 'Video not found: the trace plays from its bake. Locate video… to edit it.'
+            else:
+                state = ''
+            self.trace_state.setText(state); self.trace_state.setVisible(bool(state))
         if kind == MATRIX_OBJECT:
             cfg = shape.matrix or MatrixConfig()
             with QSignalBlocker(self.matrix_lang_a): self.matrix_lang_a.setCurrentText(cfg.language_a)
@@ -3333,11 +3859,20 @@ class Window(QMainWindow):
         self.recurrence_panel.setVisible(kind == RECURRENCE_OBJECT)
         if kind == RECURRENCE_OBJECT: self.recurrence_panel.set_plot(shape.recurrence)
         self.recurrence_panel.set_has_3d_rotation(has_3d_rot)
+        self.script_panel.reserved = reserved
+        self.script_panel.setVisible(kind == SCRIPT_OBJECT)
+        if kind == SCRIPT_OBJECT:
+            # Which object the editor shows: a removal (count), another file (path) or clip resets the draft.
+            self.script_panel.set_script(shape.script, owner=(self.workspace,
+                self.clip_index if self.workspace == COMPOSER else None, self.sandbox_scene.path,
+                len(settings.shapes), self.scene.selected, shape.uid))
         self.edit_shape_button.setVisible(kind == CUSTOM_OBJECT)
         self.empty_note.setVisible(shape is None); self.transform_hint.setVisible(shape is not None)
         self.placement_panel.setVisible(shape is not None)
         self.transform_panel.set_target_solid(kind or '')
         self.transform_panel.set_stack(shape.transforms if shape is not None else ())
+        self.scene_transform_panel.set_stack(settings.scene_stack)
+        self.scene_colour_panel.refresh()
         self.update_scene_context()
         self.transform_panel.set_audition(shape.stack_bypassed if shape else False,
             self.transform_solos.get(object_id(shape, self.scene.selected)) if shape else None)
@@ -3347,14 +3882,32 @@ class Window(QMainWindow):
                                            (shape.path_start, shape.path_trace) if shape is not None else None,
                                            shape.matrix if shape is not None and shape.solid == MATRIX_OBJECT else None)
         self.path_panel.setVisible(shape is not None)
+        from phosphor.engine import hidden_lines, occlusion
+        for item in settings.shapes:
+            if hidden_lines.hides(item): occlusion.warm_up(); break
+        available = shape is not None and hidden_lines.has_surfaces(shape)
+        self.hidden_lines_panel.setVisible(available or kind in (MODEL_OBJECT,VIDEO_TRACE_OBJECT))
+        self.hidden_lines_panel.setEnabled(available)
+        self.hidden_lines.setEnabled(available)
+        tip = ("Hide skips the lines behind this object's own surfaces: the beam jumps across them, and the visible lines get their time. Show draws every line."
+               if available else hidden_lines.unavailable_reason(shape) if shape is not None else '')
+        self.hidden_lines_panel.setToolTip(tip); self.hidden_lines.setToolTip(tip)
+        with QSignalBlocker(self.hidden_lines): self.hidden_lines.setCurrentIndex(int(shape.hidden_lines) if shape is not None else 0)
+        with QSignalBlocker(self.hidden_change): self.hidden_change.setCurrentIndex(('Instant','Fade').index(shape.hidden_change) if shape is not None else 0)
+        change_ready = available and shape.hidden_lines
+        self.hidden_change.setEnabled(change_ready)
+        self.hidden_change.setToolTip(
+            "Instant: a line appears or disappears at the next pose update. Fade: it brightens or fades over 4 pose updates (the beam crosses it faster). Fade shows on the screen with Beam-speed brightness above 0. An object drawn with a partial Path window changes instantly."
+            if change_ready else "Choose Hide to pick how hidden lines change." if available else tip)
+        self.hidden_lines_note.setVisible(shape is not None and hidden_lines.hides(shape) and hidden_lines.approximate(shape, settings.scene_stack, variable_names(shape.transform_variables)))
         if shape is not None:
             for key,widget in self.path_fields.items(): widget.set_param(getattr(shape,key))
         self.sync_automation(shape)
         self.duplicate_button.setEnabled(shape is not None); self.remove_button.setEnabled(shape is not None)
         self.scene_sections.setTabEnabled(1,shape is not None)
         if shape is None and self.scene_sections.currentIndex() == 1: self.scene_sections.setCurrentIndex(0)
-        self.audio.parameters = (self.output_settings(),self.scene.mode)
-        if self.audio.composer is not None: self.audio.composer = (self.output_project(), self.play_start)
+        self.update_audio_parameters()
+        self.update_audio_composer()
         self.sync_solo_pill()
         if getattr(self, 'desk3d_host', None) is not None:
             self.desk3d_host.controller.refresh()
@@ -3396,7 +3949,11 @@ class Window(QMainWindow):
     def sync_automation(self, shape):
         composer = self.workspace == COMPOSER
         self.transform_panel.set_automation(composer); self.function_panel.set_automation(composer)
+        self.scene_transform_panel.set_automation(composer)
+        self.scene_colour_panel.set_automation(composer)
+        self.frequency_field.automation_allowed = composer
         self.recurrence_panel.set_automation(composer)
+        self.script_panel.set_automation(composer)
         for widget in self.path_fields.values(): widget.automation_allowed = composer
         for widget in self.matrix_fields.values(): widget.automation_allowed = composer
         clip = self.project.clips[self.clip_index] if composer else None
@@ -3433,9 +3990,206 @@ class Window(QMainWindow):
         """Add menu: built-in kinds are added at once; custom shapes open the builder."""
         if kind == CUSTOM_OBJECT: self.open_builder(new=True); return
         if kind == MODEL_OBJECT: self.import_model(); return
+        if kind == VIDEO_TRACE_OBJECT:
+            self.open_video_tracer(); return
         try: self.scene.add(kind)
         except ValueError as error: self.error(error)
         self.sync()
+
+    def open_video_tracer(self, path=None, row=None, replace_rows=None):
+        """The guarded entry for Add, Replace and editing a trace. Import OpenCV only here."""
+        try: import cv2  # noqa: F401
+        except ImportError:
+            self.warn('OpenCV missing', 'Tracing a video needs OpenCV (opencv-python-headless). '
+                      'Existing traces still play.')
+            return
+        from phosphor.editor.video_export import require_ffmpeg
+        ffmpeg = require_ffmpeg(self, self.preferences['ffmpeg_path'])
+        if ffmpeg is None: return
+        from phosphor.editor.video_tracer import TracerTarget, VideoTracerWindow
+        shapes = self.scene.settings.shapes
+        trace = None
+        if row is not None:
+            if not 0 <= row < len(shapes): return
+            trace = shapes[row].trace
+            if trace is None: return
+            path = trace.path
+            if not path or not Path(path).is_file():
+                if self.ask('Video not found', 'The video for this trace is missing. Locate it now?'):
+                    self.scene.selected = row; self.locate_video_trace()
+                    if self.scene.shape is not None and self.scene.shape.trace is not None and Path(self.scene.shape.trace.path).is_file():
+                        return self.open_video_tracer(row=row)
+                return
+            target = TracerTarget('update', self.workspace, trace, clip_index=self.clip_index if self.workspace == COMPOSER else None)
+        elif replace_rows is not None:
+            rows = tuple(replace_rows)
+            if not rows or any(not 0 <= i < len(shapes) for i in rows): return
+            trace = next((shapes[i].trace for i in rows if shapes[i].solid == VIDEO_TRACE_OBJECT), None)
+            if trace is not None:
+                if trace.path and Path(trace.path).is_file(): path = trace.path
+                else: path, trace = None, None
+            target = TracerTarget('replace', self.workspace, trace=trace, rows=rows, shapes=tuple(shapes[i] for i in rows), clip_index=self.clip_index if self.workspace == COMPOSER else None)
+        else: target = TracerTarget('add', self.workspace, clip_index=self.clip_index if self.workspace == COMPOSER else None)
+        if not path:
+            path = self.pick_video_file('Trace a video')
+            if not path: return
+        current = getattr(self, 'video_tracer', None)
+        if current is not None:
+            same = (current.path == str(path) and current.target.mode == target.mode
+                    and current.target.workspace == target.workspace and current.target.clip_index == target.clip_index and current.target.trace is target.trace
+                    and current.target.rows == target.rows
+                    and all(a is b for a, b in zip(current.target.shapes, target.shapes)))
+            if same:
+                current.show(); current.raise_(); current.activateWindow(); return current
+            if not current.confirm_close(): return
+            if not current.retarget(path, target, ffmpeg): return
+            current.show(); current.raise_(); current.activateWindow(); return current
+        self.video_tracer = VideoTracerWindow(self, path, target, ffmpeg)
+        self.video_tracer.show(); self.video_tracer.raise_(); self.video_tracer.activateWindow()
+        return self.video_tracer
+
+    def open_trace_batch(self, row):
+        from phosphor.engine import trace_batch
+        from phosphor.editor.trace_batch_window import TraceBatchWindow
+        from phosphor.editor.video_export import require_ffmpeg
+        items = trace_batch.batch_items(self.scene.settings.shapes, self.replace_rows(row))
+        if not items: self.flash('No video traces in this scene.'); return
+        ffmpeg = require_ffmpeg(self, self.preferences['ffmpeg_path'])
+        if ffmpeg is None: return
+        current = getattr(self, 'trace_batch', None)
+        if current is not None:
+            if current.running:
+                current.show(); current.raise_(); current.activateWindow(); return current
+            current.close()
+        self.trace_batch = TraceBatchWindow(self, items, self.workspace,
+            self.clip_index if self.workspace == COMPOSER else None, ffmpeg)
+        self.trace_batch.show(); self.trace_batch.raise_(); self.trace_batch.activateWindow()
+        return self.trace_batch
+
+    def trace_batch_done(self, window, results):
+        from phosphor.engine import trace_batch
+        from phosphor.editor.qt_scene import validate
+        from phosphor.editor.video_tracer import TracerTarget
+        if window.workspace != self.workspace:
+            window.batch_status.setText('not applied: the workspace changed'); return 0
+        if self.workspace == COMPOSER and window.clip_index != self.clip_index:
+            if not self.ask('Rebake video traces', 'Switch to the original clip to update these traces?'):
+                window.batch_status.setText('not applied: the original clip was not selected'); return 0
+            if window.clip_index is None or not 0 <= window.clip_index < len(self.project.clips):
+                window.batch_status.setText('not applied: the original clip no longer exists'); return 0
+            self.store_clip_scene()
+            self.load_clip_scene(window.clip_index); self.sync(); self.refresh_composer()
+        shapes, changed, missing = trace_batch.land(self.scene.settings.shapes, results)
+        if changed:
+            candidate = replace(self.scene.settings, shapes=shapes)
+            validate(candidate)
+            with self.undo_step('Rebake video traces'):
+                self.scene.settings = candidate; self.sync()
+            tracer = getattr(self, 'video_tracer', None)
+            if tracer is not None:
+                for original, new in results:
+                    if tracer.target.trace is original and any(shape.trace is new for shape in shapes):
+                        tracer.target = TracerTarget('update', self.workspace, new,
+                            clip_index=self.clip_index if self.workspace == COMPOSER else None)
+                        tracer.tracer_bake.setText('Update object'); tracer.tracer_sound.setChecked(False)
+                        break
+        window.landed([(original, new) for original, new in results if all(original is not gone for gone in missing)])
+        skipped = sum(bool(reason) for reason in window._reasons)
+        reasons = '; '.join(dict.fromkeys(reason for reason in window._reasons if reason))
+        skip_details = f' ({reasons})' if skipped else ''
+        window.batch_status.setText(f'{len(results)-len(missing)} traces rebaked; {skipped} skipped{skip_details}; '
+                                    f'{window.failed} failed; {len(missing)} no longer in the scene')
+        if missing: self.flash(f'{len(missing)} video traces no longer in the scene.')
+        return changed
+
+    def _leave_video_tracer(self, confirm_only=False, approved=False):
+        """Confirm brush loss before changing documents or workspace, then join the workers."""
+        batch = getattr(self, 'trace_batch', None)
+        if batch is not None:
+            if not approved and batch.running:
+                if not self.ask('Rebake video traces', 'A batch rebake is running. Stop it? '
+                                'Traces already rebaked are added to the scene first.'): return False
+                if not batch.stop(land=True): return False
+            if not confirm_only:
+                if not batch.stop(land=False): return False
+                batch.close()
+        tracer = getattr(self, 'video_tracer', None)
+        if tracer is None: return True
+        if not approved and not tracer.confirm_close(): return False
+        if confirm_only: return True
+        tracer.dispose()
+        return tracer._closed
+
+    def tracer_baked(self, trace, target, add_sound):
+        """Land a worker's bake as a single scene edit, resolving the captured target now."""
+        from phosphor.editor.video_tracer import TracerTarget, find_target, find_project_target
+        resolved = find_target(target, self.workspace, self.scene.settings.shapes, self.clip_index,
+                               len(self.project.clips) if self.workspace == COMPOSER else None)
+        if target.mode == 'update' and target.workspace == self.workspace == COMPOSER:
+            found = find_project_target(target, self.project.clips, self.clip_index, self.scene.settings.shapes)
+            resolved = None
+            if found is not None:
+                index, resolved = found
+                if index != self.clip_index:
+                    if not self.ask('Video trace', 'Switch to the original clip to update this trace?'): return False
+                    self.store_clip_scene()
+                    self.load_clip_scene(index); self.sync(); self.refresh_composer()
+        mode = target.mode
+        if resolved is None:
+            if not self.ask('Video trace', 'The traced object is no longer in this scene. Add the trace as a new object?'):
+                return False
+            mode = 'add'
+        try:
+            if mode == 'replace':
+                shapes = self.scene.settings.shapes
+                unchanged = all(shapes[i].solid == VIDEO_TRACE_OBJECT and shapes[i].trace == trace for i in resolved)
+                if not unchanged and not self.apply_replace(resolved, VIDEO_TRACE_OBJECT, trace=trace): return False
+                # A parked trace wins per row; target the row which actually received this bake.
+                shapes = self.scene.settings.shapes
+                row = next((i for i in resolved if shapes[i].trace is trace), None)
+                if row is None:
+                    row = next((i for i in resolved if shapes[i].trace == trace), resolved[0])
+            else:
+                with self.undo_step('Edit video trace' if mode == 'update' else 'Add video trace'):
+                    if mode == 'update':
+                        row = resolved; self.scene.selected = row; self.scene.change('trace', trace)
+                    else:
+                        self.scene.add_trace(trace); row = self.scene.selected
+                    self.sync()
+            tracer = getattr(self, 'video_tracer', None)
+            if tracer is not None:
+                actual = self.scene.settings.shapes[row].trace
+                tracer.target = TracerTarget('update', self.workspace, actual, clip_index=self.clip_index if self.workspace == COMPOSER else None)
+                tracer.tracer_bake.setText('Update object'); tracer.tracer_sound.setChecked(False)
+                if add_sound: tracer.add_sound(trace)
+            return True
+        except ValueError as error: self.error(error); return False
+
+    def edit_video_trace(self):
+        """Open the selected object's recipe in the non-modal tracer."""
+        self.open_video_tracer(row=self.scene.selected)
+
+    def locate_video_trace(self):
+        """Point the selected trace at a video file, offering a rebake when the old bake is missing."""
+        shape = self.scene.shape
+        trace = shape.trace if shape is not None and shape.solid == VIDEO_TRACE_OBJECT else None
+        if trace is None: return
+        file = self.pick_video_file('Locate video', trace.path)
+        if not file: return
+        try: digest = fingerprint(file); size = Path(file).stat().st_size
+        except OSError as error: self.error(error); return
+        if digest != trace.fingerprint and not self.ask(
+                'Locate video', 'This is a different file. Use it anyway? Edit trace… bakes from it.'):
+            return
+        changed = replace(trace, path=str(file), name=Path(file).name, size=size, fingerprint=digest)
+        try:
+            with self.undo_step('Locate video trace'):
+                self.scene.change('trace', changed)
+                self.sync()
+        except ValueError as error: self.error(error); return
+        if trace.missing_bake and digest == trace.fingerprint:
+            if self.ask('Bake video trace', 'The bake is missing. Bake it from this video now?'):
+                self.edit_video_trace()
 
     def shape_action(self, action):
         self.clear_solos()
@@ -3457,7 +4211,7 @@ class Window(QMainWindow):
 
     def error(self, error): QMessageBox.critical(self,'phosphor',str(error))
 
-    def open_builder(self, new=False):
+    def open_builder(self, new=False, drawing=None):
         if self.system_monitor or self.video_monitor:
             self.error('Switch to Generated scene / MIDI before building a shape.');return
         self.browser.stop_preview()
@@ -3474,7 +4228,7 @@ class Window(QMainWindow):
         self.builder.wheel_mapping = validated_mapping(self.preferences)
         self.builder.wheel_sensitivity, self.builder.trackpad_sensitivity = self.preferences['wheel_sensitivity'], self.preferences['trackpad_sensitivity']
         self.builder_index=self.scene.selected if not new and shape is not None and shape.solid==CUSTOM_OBJECT else None
-        drawing=shape.custom if self.builder_index is not None else Drawing()
+        drawing=shape.custom if self.builder_index is not None else drawing if new and drawing is not None else Drawing()
         self.builder.begin(drawing);self.builder.set_colors(self.theme.builder_colors())
         self.vsplit.hide();self.app_bar.hide();self.builder.show();self.building=True  # The whole splitter: an empty one still takes space.
         self.update_history_actions()
@@ -3523,12 +4277,22 @@ class Window(QMainWindow):
             return mesh,source_triangles(mesh)
         try:mesh,n=run_with_progress(self,f'Reading {Path(value).name}…',read)
         except (ValueError,OSError,MemoryError) as error:self.error(error);return None
-        dialog=self.model_import_dialog(mesh,n)
+        clips=None
+        if mesh.animation_source is not None and len(mesh.animation_source.picker)>10:
+            clips=self.choose_animation_clips(mesh)
+            if clips is None:return None
+        dialog=self.model_import_dialog(mesh,n,clips)
         if dialog.exec()!=QDialog.DialogCode.Accepted:return None
         return value,dialog.target(),dialog.ready_result()
 
-    def model_import_dialog(self,mesh,n):
-        return ModelImportDialog(self,mesh,n)
+    def model_import_dialog(self,mesh,n,clips=None):
+        return ModelImportDialog(self,mesh,n,clips)
+
+    def choose_animation_clips(self,mesh):
+        """Choose up to ten clips through the dialog instance hook."""
+        from phosphor.editor.model_import_dialog import AnimationClipsDialog
+        dialog=AnimationClipsDialog(self,mesh.animation_source,10)
+        return dialog.chosen() if self.run_dialog(dialog)==QDialog.DialogCode.Accepted else None
 
     def add_model(self,path,simplify_to=None,result=None):
         try:
@@ -3557,13 +4321,17 @@ class Window(QMainWindow):
                 self.builder.apply_succeeded=False
                 self.error('A motion path cannot replace an object (other objects would follow it). Turn Motion path off, or add it as a new object.');return
             rows=self.builder_replace
-            if not self.apply_replace(rows,CUSTOM_OBJECT,custom=drawing):self.builder.apply_succeeded=False;return
-            self.builder_replace=None;self.builder_index=rows[0];return  # Later Applies edit the first one.
+            shapes=self.scene.settings.shapes
+            unchanged=all(shapes[i].solid==CUSTOM_OBJECT and shapes[i].custom==drawing for i in rows)
+            if not unchanged and not self.apply_replace(rows,CUSTOM_OBJECT,custom=drawing):self.builder.apply_succeeded=False;return
+            self.builder_replace=None
+            self.builder_index=next((i for i in rows if self.scene.settings.shapes[i].custom is drawing),rows[0])
+            return  # Later Applies edit the row which received this drawing.
         shapes=list(self.scene.settings.shapes)
         index=self.builder_index
         if index is None:
             index=len(shapes)
-            shapes.append(Shape(solid=CUSTOM_OBJECT,custom=drawing,uid=uuid.uuid4().hex if drawing.motion_path else ''))
+            shapes.append(Shape(solid=CUSTOM_OBJECT,custom=drawing,uid=uuid.uuid4().hex if drawing.motion_path else '',rotation_axes='object'))
         else:shapes[index]=replace(shapes[index],solid=CUSTOM_OBJECT,custom=drawing)
         if drawing.motion_path:
             guide=shapes[index]
@@ -3588,10 +4356,12 @@ class Window(QMainWindow):
         self.builder.cancel_gesture();self.builder.hide();self.vsplit.show();self.app_bar.show();self.building=False
         self.builder_replace=None  # A Replace the Builder never applied leaves the objects unchanged.
         self.update_history_actions()
-        self.fullscreen_action.setEnabled(True);self.immersive_action.setEnabled(True);return True
+        self.fullscreen_action.setEnabled(True);self.immersive_action.setEnabled(True)
+        self.sync_left_buttons();return True
 
     def confirm_save(self, action, force=False):
         """Offer to save the Sandbox scene (whichever workspace is showing)."""
+        self.script_panel.flush()  # An unapplied valid script draft belongs to the document being left.
         if not force and not self.sandbox_scene.dirty: return True
         result = QMessageBox.question(self,'Save current scene?',f'Save the current scene before {action}?',
             QMessageBox.StandardButton.Save|QMessageBox.StandardButton.Discard|QMessageBox.StandardButton.Cancel,
@@ -3600,12 +4370,14 @@ class Window(QMainWindow):
 
     def confirm_all(self, action, force=False):
         """Both documents: the one showing first (force asks even when it is saved)."""
+        self.script_panel.flush()
         composer = self.workspace == COMPOSER
         first = (lambda:self.confirm_project(action,force)) if composer else (lambda:self.confirm_save(action,force))
         second = (lambda:self.confirm_save(action)) if composer else (lambda:self.confirm_project(action))
         return first() and second()
 
     def save_scene(self, save_as=False):
+        self.script_panel.flush()
         if self.building and not self.leave_builder():return False
         path = self.sandbox_scene.path
         if save_as or path is None:
@@ -3626,15 +4398,17 @@ class Window(QMainWindow):
         self.open_scene_path(value)
 
     def open_scene_path(self, value, recent=False):
+        if not self._leave_video_tracer(confirm_only=True): return
         if self.building and not self.leave_builder(): return
         try:
             if not self.confirm_save('opening another scene'): return
             read_scene(value)
+            self._leave_video_tracer(approved=True)
             self.clear_solos()
             notices = []; self.shutdown_audio(); self.sandbox_scene.load(Path(value),notices); self.reset_scene_history(); self.restart_motion();self.sync()
             if notices: self.flash(' · '.join(notices))
             self.monitor.setCurrentIndex(0); self.monitor_changed(0)
-            if self.scene.settings.source == MIDI_SOURCE: self.refresh_ports()  # Reconnects to the scene's device.
+            if live_midi(self.scene.settings): self.refresh_ports()  # Reconnects to the scene's device.
             self.remember_file('scene',value)
         except Exception as error:
             if recent: self.forget_file('scene',value)
@@ -3747,11 +4521,18 @@ class Window(QMainWindow):
         menu.addAction('Clear Menu',lambda:self.clear_recent_menu(kind))
 
     def shutdown_audio(self):
+        batch = getattr(self, 'trace_batch', None)
+        if batch is not None:
+            batch.stop(land=False)
+            if not batch.running: batch.close()
+        tracer = getattr(self, 'video_tracer', None)
+        if tracer is not None: tracer.dispose()
         if self.midi_recorder is not None: self.stop_song()
         self.capture.stop(); self.audio.stop(); self.audio.midi.disconnect()
         if self.video is not None: self.video.player.stop()
 
     def new_instance(self):
+        if not self._leave_video_tracer(confirm_only=True): return
         if self.building and not self.leave_builder():return
         if self.launch_pending or self.exporting: return
         if not self.confirm_all('opening a new instance',True): return
@@ -3774,6 +4555,30 @@ class Window(QMainWindow):
         buttons = [getattr(self,'corner_buttons',None)]+([self.monitor_window.buttons] if self.monitor_window is not None else [])
         return [b for b in buttons if b is not None]
 
+    def fullscreen_bar_for(self, view):
+        """Return the Appearance overlay owned by this view."""
+        if view is self.main_host.view: return self.fullscreen_bar
+        if self.monitor_window is not None and view is self.monitor_window.host.view:
+            return self.monitor_window.bar
+        return None
+
+    def all_fullscreen_bars(self):
+        """Appearance overlays belonging to the existing monitor views."""
+        bars = [getattr(self, 'fullscreen_bar', None)]
+        if self.monitor_window is not None: bars.append(getattr(self.monitor_window, 'bar', None))
+        return [bar for bar in bars if bar is not None]
+
+    def make_fullscreen_bar(self, view, hider):
+        """Connect a static Quick overlay to its cursor hider and Appearance edits."""
+        from phosphor.editor.fullscreen_bar import FullScreenBar, bar_state
+        bar = FullScreenBar(view)
+        bar.set_state(bar_state(self.preferences, getattr(self, 'beam_state', None)))
+        hider.holds.append(bar.holding)
+        hider.shown_changed.connect(bar.set_shown)
+        bar.edited.connect(self.fullscreen_bar_edited)
+        bar.defaults_requested.connect(self.appearance_defaults)
+        return bar
+
     def style_hosts(self):
         """Palette background on every monitor host and colours on the corner buttons."""
         if not hasattr(self,'main_host'): return
@@ -3785,9 +4590,11 @@ class Window(QMainWindow):
     def ensure_monitor_window(self):
         if self.monitor_window is None:
             host = ViewHost(); host.setMinimumSize(1,1)
+            host.view.installEventFilter(self)
             host.view.frameSwapped.connect(self.swapped, Qt.ConnectionType.QueuedConnection)
             window = monitor_window.MonitorWindow(host); window.setWindowIcon(self.windowIcon()); window.resize(640,640)
             window.buttons = monitor_window.CornerButtons(host.view.contentItem(), self.theme)
+            window.bar = self.make_fullscreen_bar(host.view, window.cursor_hider)
             window.buttons.clicked.connect(self.corner_clicked)
             window.returned.connect(self.pop_in)
             window.fullscreen_changed.connect(lambda on:self.sync_monitor_controls())
@@ -3819,6 +4626,8 @@ class Window(QMainWindow):
         self.sweep.reset(); self.sweep_frame = self.sweep_feed = None
         self.host.scope.history_key = None
         self.apply_preferences(self.preferences)
+        cursor_hider = getattr(self, 'cursor_hider', None)
+        if cursor_hider is not None: cursor_hider.retarget()
 
     def pop_out(self):
         if self.building or self.popped:
@@ -3877,12 +4686,15 @@ class Window(QMainWindow):
 
     def release_views(self):
         self.views_released = True
+        for bar in self.all_fullscreen_bars(): bar.close()
         if not getattr(self, 'scheme_disconnected', False):  # A closed window never restyles; release_views may run twice.
             self.scheme_disconnected = True
             try: QGuiApplication.styleHints().colorSchemeChanged.disconnect(self.color_scheme_changed)
             except (RuntimeError, TypeError): pass
         self.browser.close_worker()
         self.timer.stop()
+        performance_hud = getattr(self, 'performance_hud', None)
+        if performance_hud is not None: performance_hud.close()  # Before the views it measures go.
         # The builder's preview has its own phosphor layer. Left attached, Qt destroys it
         # during interpreter shutdown in an order that segfaults.
         if self.video is not None: self.video.detach()  # Before its VideoOutput is released.
@@ -3900,6 +4712,13 @@ class Window(QMainWindow):
         if self.remember_recent and self.preferences_save.isActive(): self.preferences_save.stop(); self.save_preferences()
 
     def closeEvent(self, event):
+        batch = getattr(self, 'trace_batch', None)
+        if self.force_close:
+            if batch is not None: batch.stop(land=False); batch.timer.stop()
+        elif not self._leave_video_tracer(confirm_only=True): event.ignore(); return
+        tracer = getattr(self, 'video_tracer', None)
+        if tracer is not None:
+            if self.force_close: tracer.dispose()
         if self.audio.cycle: self.audio.stop()
         if self.midi_recorder is not None: self.stop_song()
         if self.force_close: self.cycle_closing = True; self.release_views(); self.clear_autosave(); event.accept(); return
@@ -3961,11 +4780,14 @@ class Window(QMainWindow):
             if self.audio.running: self.audio.stop()
             else:
                 self.audio.composer = None
-                if self.scene.settings.source == MIDI_SOURCE and self.audio.midi.port is None:
+                if live_midi(self.scene.settings) and self.audio.midi.port is None:
                     raise ValueError('Choose a MIDI input device in INPUT before starting Live MIDI audio.')
                 self.restart_motion();self.motion_audio_offset=0.
+                self.prepare_hidden_lines()
                 settle_garbage()  # Before audio starts, while a pause cannot be heard.
-                self.audio.start(replace(self.output_settings(),motion_time_offset=0.),self.scene.mode)
+                settings = replace(self.output_settings(),motion_time_offset=0.)
+                if settings.drive == 'frequency': frequency_drive.prefill(without_anchor(settings), 1.)
+                self.audio.start(settings,self.scene.mode)
         except Exception as error: self.error(error)
 
     def refresh_ports(self):
@@ -4009,7 +4831,7 @@ class Window(QMainWindow):
         if self.video_monitor:
             QMessageBox.information(self,'Export','Video input is display only; WAV export is disabled.'); return
         composer = self.workspace == COMPOSER
-        if not composer and self.scene.settings.source == MIDI_SOURCE:
+        if not composer and live_midi(self.scene.settings):
             QMessageBox.information(self,'Export','Use Record performance for live MIDI.'); return
         self.store_clip_scene()
         settings = replace(self.output_settings(), motion_time_offset=0.)
@@ -4061,7 +4883,7 @@ class Window(QMainWindow):
         self.browser.stop_preview()
         ffmpeg = require_ffmpeg(self, self.preferences['ffmpeg_path'])
         if ffmpeg is None: return
-        if self.system_monitor or self.video_monitor or (self.workspace != COMPOSER and self.scene.settings.source == MIDI_SOURCE):
+        if self.system_monitor or self.video_monitor or (self.workspace != COMPOSER and live_midi(self.scene.settings)):
             QMessageBox.information(self, 'Export video', 'Video export needs a Composer song or a generated Sandbox scene.'); return
         self.store_clip_scene()
         composer = self.workspace == COMPOSER; project = self.output_project()
@@ -4078,6 +4900,13 @@ class Window(QMainWindow):
         target = Path(path).with_suffix('.' + container.lower())
         self.audio.stop(); self.exporting = True
         count = round(duration * 48000)
+        prefs = self.beam_preferences()
+        beam_project = self.project  # Appearance follows the edited song, including during solo export.
+        beam_at = None
+        if composer and beam_lanes.has_project_beam(beam_project):
+            beam_at = lambda s: {k: v for k, (v, _) in beam_lanes.resolve(beam_project, float(beam_project.beats(s)), prefs).items()}
+        elif not composer and any(row.on for row in settings.colour):
+            beam_at = lambda s: {k: v for k, (v, _) in beam_lanes.resolve_scene(settings, s, prefs).items()}
         def prepare(stop):
             # Blocks stream to the job, which starts the video after the first one. One ChainState
             # carries audio-track memory across the blocks, as export_song does (AW1b).
@@ -4092,7 +4921,7 @@ class Window(QMainWindow):
             elif success: self.status.setText('Exported ' + str(target))
         try:
             self.video_export_job = VideoExportJob(self, ffmpeg, target, self.preferences, width, height, fps, prepare, finished, container,
-                                                   encoder, count)
+                                                   encoder, count, beam_at=beam_at)
         except Exception as error:
             self.exporting = False; self.error(error)
 
@@ -4116,10 +4945,12 @@ class Window(QMainWindow):
                     *ROLL_VIEW_KEYS, 'diagnostic_logging', 'manual_geometry', 'panel_width', 'wheel_sensitivity', 'trackpad_sensitivity',
                     'browser_shown', 'browser_width', 'browser_folder', 'left_page'):
             preferences.setdefault(key, self.preferences[key])
+        for key in set(self.preferences) - set(DEFAULT_PREFERENCES): preferences.setdefault(key, self.preferences[key])
         self.preferences = validated_preferences(preferences)
         if hasattr(self, 'left_panel'):
             page = self.effects_panel if self.preferences['left_page'] == 'effects' else self.browser
             self.left_panel.stack.setCurrentWidget(page)
+            self.sync_left_buttons()
         theme = self.apply_theme()
         if hasattr(self, 'composer_panel'):
             for key in ROLL_VIEW_KEYS:
@@ -4129,7 +4960,7 @@ class Window(QMainWindow):
         if old_display_rate != self.preferences['display_rate']:
             self.frame_times.clear(); self.swap_times.clear(); self.content_swap_times.clear()
             self.display_pending = False
-            self.next_frame_time = None
+            self.next_frame_time = None; self.swaps_since_frame = 0
             if hasattr(self, 'frame_timer'): self.frame_timer.stop()
             self.host.view.update()
         self.audio.metronome_level = self.preferences['metronome_level']
@@ -4140,9 +4971,8 @@ class Window(QMainWindow):
         if getattr(self, 'shortcuts_window', None) is not None:
             self.shortcuts_window.refresh(self.shortcuts_window.search.text())
         if source is not getattr(self,'appearance_editor',source): self.appearance_editor.load(self.preferences)
-        if self.preferences_dialog is not None:
-            for editor in self.preferences_dialog.findChildren(AppearanceEditor):
-                if editor is not source: editor.load(self.preferences)
+        for editor in self.preferences_editors:
+            if editor is not source: editor.load(self.preferences)
         if hasattr(self,'composer_panel'):
             self.composer_panel.timeline.wheel_mapping = mapping
             timeline = self.composer_panel.timeline
@@ -4161,6 +4991,10 @@ class Window(QMainWindow):
         if getattr(self, 'desk3d_host', None) is not None:
             self.desk3d_host.sync_quality()
         self.restyle(theme)
+
+        from phosphor.editor.fullscreen_bar import bar_state
+        for bar in self.all_fullscreen_bars(): bar.set_state(bar_state(self.preferences, getattr(self, 'beam_state', None)))
+        self.scene_colour_panel.refresh()
 
     def restyle(self, theme):
         """Show theme: the stylesheet, the painted widgets, the monitor hosts and the plots. Never
@@ -4223,9 +5057,9 @@ class Window(QMainWindow):
         self.version_label.setStyleSheet(theme.version_stylesheet())
         self.composer_panel.record.setStyleSheet(theme.record_stylesheet())
         self.appearance_editor.set_theme(theme)
-        if self.preferences_dialog is not None:
-            for editor in self.preferences_dialog.findChildren(AppearanceEditor):
-                editor.set_theme(theme)
+        self.scene_sections.setStyleSheet(theme.compact_tabs_stylesheet())
+        for editor in self.preferences_editors:
+            editor.set_theme(theme)
         if getattr(self, 'manual_window', None) is not None:
             self.manual_window.view.theme = theme
             self.manual_window.view.highlight_matches()
@@ -4270,6 +5104,7 @@ class Window(QMainWindow):
                 self._resolved_theme = replace(theme, fonts=replace(theme.fonts, family=family))
             theme = self._resolved_theme
         self.theme = theme; themes.set_current(theme)
+        if hasattr(self, 'script_panel'): self.script_panel.editor.set_theme(theme)
         return theme
 
     def refresh_bar_icons(self):
@@ -4286,6 +5121,14 @@ class Window(QMainWindow):
     def appearance_edited(self, values):
         try: self.apply_preferences(values,self.appearance_editor); self.preferences_save.start()
         except ValueError as error: self.error(error); self.appearance_editor.load(self.preferences)
+
+    def fullscreen_bar_edited(self, key, value):
+        """Save overlay edits through the same path as the Appearance panel."""
+        from phosphor.editor.fullscreen_bar import edited_preferences
+        try:
+            self.apply_preferences(edited_preferences(self.preferences, key, value, getattr(self, 'beam_state', None)))
+            self.preferences_save.start()
+        except ValueError as error: self.error(error)
 
     def set_diagnostic_logging(self, on):
         self.preferences = dict(self.preferences, diagnostic_logging=bool(on))
@@ -4335,7 +5178,24 @@ class Window(QMainWindow):
             arr = self.desk3d_host.controller.route_signal(arr)
         return self.sweep.traces(arr,scope.width(),scope.height(),self.visualization_gain,self.sweep_separation)
 
-    def update_phosphor(self, new_frames, elapsed, traces=None, *, raw_signal=None, gain=1., decay_elapsed=None):
+    def beam_preferences(self):
+        """The preferences with the effective phosphor profile's decay time and colours on top: a preset's own
+        values, not the Custom profile's, are what an empty or function-only beam lane falls back to."""
+        from phosphor.display.phosphor import phosphor_profile, PHOSPHOR_PALETTE
+        p = self.preferences
+        name = PHOSPHOR_PALETTE if p['phosphor'] == PHOSPHOR_OFF else p['phosphor']
+        profile = phosphor_profile(name, PALETTES[p['palette']]['trace'], p['phosphor_custom']) or p['phosphor_custom']
+        return dict(p, **{key: profile[key] for key in ('afterglow_time', 'flash_color', 'afterglow_color')})
+
+    def beam_values(self, seconds):
+        """Resolve once at the display clock, using the edited project, without audition copies."""
+        if self.workspace == COMPOSER:
+            if not beam_lanes.has_project_beam(self.project): return {}
+            return beam_lanes.resolve(self.project, self.playhead_beats, self.beam_preferences())
+        if not any(row.on for row in self.scene.settings.colour): return {}
+        return beam_lanes.resolve_scene(replace(self.scene.settings, tempo=self.project.bpm), seconds, self.beam_preferences())
+
+    def update_phosphor(self, new_frames, elapsed, traces=None, *, raw_signal=None, gain=1., decay_elapsed=None, beam=None):
         if self.exporting: return
         from phosphor.display.frame_step import step_display
         layer = self.host.phosphor
@@ -4345,7 +5205,7 @@ class Window(QMainWindow):
                      traces=traces, video=bool(self.video_monitor and layer is not None and layer.video is not None),
                      video_gain=field_gain(elapsed), scan_lines=self.video_panel.scan_lines,
                      line_width=LINE_WIDTH, video_monitor=self.video_monitor,
-                     raw_signal=raw_signal, gain=gain, decay_elapsed=decay_elapsed)
+                     raw_signal=raw_signal, gain=gain, decay_elapsed=decay_elapsed, beam=beam)
         if self.desk3d and self.desk3d_host is not None:
             self.desk3d_host.controller.update_crt_light(
                 self.host.scope.signal, traces=traces, elapsed=elapsed
@@ -4368,6 +5228,14 @@ class Window(QMainWindow):
                 path = self._arrow_directory.filePath(f'{name}{suffix}_{color.lstrip("#")}.png')
                 if not image.save(path): return None
                 paths[name+suffix] = path.replace('\\','/')
+        if self.theme.style == themes.CLASSIC:
+            for suffix,color in (('',p['fg']),('_off',p['muted']),('_checked',p['record_text'])):
+                image = QImage(16,10,QImage.Format.Format_ARGB32_Premultiplied); image.fill(0)
+                painter = QPainter(image); painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+                painter.setPen(Qt.PenStyle.NoPen); painter.setBrush(QColor(color))
+                painter.drawPolygon(QPolygonF([QPointF(*point) for point in shapes['down']])); painter.end()
+                path = self._arrow_directory.filePath(f'menu_arrow{suffix}_{color.lstrip("#")}.png')
+                if image.save(path): paths['menu_arrow'+suffix] = path.replace('\\','/')
         if self.theme.style in (themes.MODERN, themes.VINTAGE):
             chevron = ((2, 2), (9, 9), (16, 2))
             for name, points, size, color in (
@@ -4394,11 +5262,15 @@ class Window(QMainWindow):
         if self.preferences_dialog:
             if page: self.preferences_tabs.setCurrentIndex(max(0, [self.preferences_tabs.tabText(i) for i in range(self.preferences_tabs.count())].index(page)))
             self.preferences_dialog.raise_(); return
+        self.preferences_editors = []
         dialog = QDialog(self); self.preferences_dialog = dialog; dialog.setWindowTitle('Preferences')
         outer = QVBoxLayout(dialog); baseline = dict(self.preferences)
         from phosphor.editor.preference_panels import ExportPreferences, ControlsPreferences
         tabs = self.preferences_tabs = QTabWidget(); tabs.setObjectName('preferences_tabs'); outer.addWidget(tabs)
         editor = AppearanceEditor(SliderInput,baseline); editor.set_theme(self.theme); tabs.addTab(editor, 'Appearance'); dialog.resize(560,700)
+        self.preferences_editors = [editor]
+        from phosphor.editor.fullscreen_bar import driven_controls
+        editor.set_driven(driven_controls(self.preferences, getattr(self, 'beam_state', {})))
         export_page = ExportPreferences(baseline['ffmpeg_path']); tabs.addTab(export_page, 'Export')
         controls = ControlsPreferences(baseline, window=self, slider_class=SliderInput); tabs.addTab(controls, 'Controls')
         if page: tabs.setCurrentWidget(controls if page == 'Controls' else export_page if page == 'Export' else editor)
@@ -4422,7 +5294,11 @@ class Window(QMainWindow):
         buttons.button(QDialogButtonBox.StandardButton.RestoreDefaults).clicked.connect(defaults)
         buttons.accepted.connect(lambda:dialog.accept() if apply() else None)
         buttons.rejected.connect(dialog.reject)
-        dialog.finished.connect(lambda result:(self.apply_preferences(baseline),setattr(self,'preferences_dialog',None)))
+        def finished(result):
+            self.apply_preferences(baseline)
+            self.preferences_editors = []
+            self.preferences_dialog = None
+        dialog.finished.connect(finished)
         dialog.setModal(True); dialog.show()
 
     def zoom_composer(self, selection=False):
@@ -4512,6 +5388,11 @@ class Window(QMainWindow):
         self.run_dialog(dialog)
         dialog.deleteLater()
 
+    def check_for_updates(self):
+        """Check public releases when requested from Help."""
+        from phosphor.editor.update_dialog import check_for_updates
+        check_for_updates(self)
+
     def open_manual(self):
         """Help › Manual: one non-modal window on top of this one; opening it again raises it (UI1)."""
         window = getattr(self, 'manual_window', None)
@@ -4526,6 +5407,24 @@ class Window(QMainWindow):
         window.show(); window.raise_(); window.activateWindow()
         window.view.focus_search()
         return window
+
+    def set_performance_hud(self, on):
+        """View › Performance HUD: one non-modal tool window over this one, or hide it again."""
+        window = getattr(self, 'performance_hud', None)
+        if on:
+            if window is None:
+                window = self.performance_hud = PerformanceHud(self)
+                window.closed.connect(self.performance_hud_closed)
+            window.show(); window.raise_(); window.activateWindow()
+        elif window is not None: window.hide()
+        if self.performance_action.isChecked() != bool(on):
+            blocker = QSignalBlocker(self.performance_action)  # The action already asked for this.
+            self.performance_action.setChecked(bool(on))
+
+    def performance_hud_closed(self):
+        """The HUD's close button: uncheck the View action without toggling the hidden window."""
+        blocker = QSignalBlocker(self.performance_action)
+        self.performance_action.setChecked(False)
 
     def remember_manual_geometry(self, geometry):
         geometry = [int(v) for v in geometry]  # A list, as the preferences file reads it back.
@@ -4571,7 +5470,7 @@ class Window(QMainWindow):
                     if w is not None:
                         with QSignalBlocker(w): w.setValue(val)
             else:
-                sz = float(max(.05,shape.shape_size+(delta[0]-delta[1])/(2*pixels)))
+                sz = float(max(.05,shape.shape_size+(-delta[0]-delta[1])/(2*pixels)))
                 self.scene.change('shape_size',sz)
                 w = self.parameters.get('shape_size')
                 if w is not None:
@@ -4583,7 +5482,7 @@ class Window(QMainWindow):
         """The 40 ms of song at the playhead that the stopped Composer shows.
 
         Render once and reuse it while nothing it depends on changes (audit P7): the audition
-        project (by identity: edits, undo, solo and clip changes replace it), the playhead, the
+        project (by identity, then ignoring clip scene colour), the playhead, the
         machine settings render_song reads (by value: output_settings builds a new object every
         frame) and decoded media, so a clip whose decode lands appears. Media are never decoded
         here (wait_media=False).
@@ -4592,7 +5491,10 @@ class Window(QMainWindow):
         key = (self.playhead, settings.sample_rate, settings.route_mode, settings.corner_dwell_us,
                settings.shape_redraw_count, settings.switch_sweep_ms, audio_clips.media_generation())
         cached = getattr(self, '_stopped_signal', None)
-        if cached is not None and cached[0] is project and cached[1] == key: return cached[2]
+        from phosphor.editor.render_cache import same_signal_project
+        if cached is not None and cached[1] == key and same_signal_project(cached[0], project):
+            self._stopped_signal = (project, key, cached[2])
+            return cached[2]
         times = self.playhead+np.arange(round(.04*settings.sample_rate))/settings.sample_rate
         signal = np.clip(render_song(times, project, settings, wait_media=False), -1, 1)
         signal.setflags(write=False)
@@ -4617,12 +5519,13 @@ class Window(QMainWindow):
         hz = clip.settings.drawing_hz
         return lanes_off(cached[1], math.floor(max(0., self.playhead-offset)*hz)/hz)
 
-    def overlay(self, seconds,motion_seconds=None):
+    def overlay(self, seconds,motion_seconds=None,tempo=120.):
         scope = self.host.scope; w,h = scope.width(),scope.height()
         scale = .45*min(w,h)*self.scene.settings.drawing_gain
         strips = []; faint = []; handles = []; self.handles = []
         shown = self.handle_opacity()
         effective = self.audition_shapes()
+        selected_shape = self.scene.shape  # The posed copy replaces it below (follow and lanes apply).
         self.inspector.observe(seconds, seconds if motion_seconds is None else motion_seconds)
         if self.scene.mode != 'music':
             # Posed from the audition copies, so a transform solo is applied before the On/Off
@@ -4631,10 +5534,11 @@ class Window(QMainWindow):
             off = self.lane_off_objects(seconds if motion_seconds is None else motion_seconds)
             for i,base in enumerate(self.scene.settings.shapes):
                 shape=base if is_motion_guide(base) else next(moving)
+                if i == self.scene.selected: selected_shape = shape
                 if (effective[i].muted or i in off) and not is_motion_guide(shape):
                     cache = getattr(self, '_muted_outline_cache', None)
                     if cache is None: cache = self._muted_outline_cache = {}
-                    tris = muted_outline(cache, seconds, shape, w, h, scale)
+                    tris = muted_outline(cache, seconds, shape, w, h, scale, self.scene.settings.scene_stack, tempo)
                     if len(tris): faint.append(tris)
                 if shape.solid==CUSTOM_OBJECT and shape.custom.guides:
                     from phosphor.engine.drawing_motion import segment_indices
@@ -4650,7 +5554,7 @@ class Window(QMainWindow):
                     from phosphor.editor.builder_selection import dashed_lines
                     for line in dashed_lines(points*[scale,-scale]+[w/2,h/2]):strips.append(stroke_triangles(line,.8))
                 center = np.array([w/2+shape.position_x*scale,h/2-shape.position_y*scale]); r = shape.shape_size*scale
-                corner = center+[r,-r]
+                corner = center+[-r,-r]
                 ch = np.clip(center,[8,8],[max(8,w-8),max(8,h-8)])
                 cr = np.clip(corner,[20,20],[max(20,w-20),max(20,h-20)])
                 self.handles.append((i,ch,cr))  # Picking works while they are hidden.
@@ -4671,20 +5575,39 @@ class Window(QMainWindow):
             layers.append((faint[0] if len(faint) == 1 else np.concatenate(faint), colour))
         handle_colour = QColor(p['accent']); handle_colour.setAlphaF(HANDLE_DIM*shown)
         handle_layer = (handles[0] if len(handles) == 1 else np.concatenate(handles) if handles else np.empty((0,2)), handle_colour)
-        if self.scene.shape is None: scope.overlays = layers+[handle_layer]+self.inspector.layers(w,h,scale,p); return
+        if self.scene.shape is None:
+            self.frame_triads = {}
+            scope.overlays = layers+[handle_layer]+self.inspector.layers(w,h,scale,p); return
         pose_time = np.floor(seconds*self.scene.settings.drawing_hz)/self.scene.settings.drawing_hz
-        try:  # Orientation key: where the stack sends unit axes from the origin (exact for linear steps).
-            posed,_ = posed_object(pose_time,self.scene.shape,vertices=np.vstack((np.eye(3),np.zeros(3))),include_depth=True)
-            axes = posed[:3]-posed[3]
-            length = np.linalg.norm(axes,axis=1,keepdims=True); axes = np.where(length>1,axes/np.maximum(length,1e-12),axes)
-        except ValueError: axes = projected_solid(pose_time,self.scene.shape,vertices=np.eye(3),include_depth=True)
-        origin = np.array([65.,h-65.])
-        for i in range(3):
-            end = origin+axes[i,:2]*[39,-39]
-            label = (end+[5,-5]).astype(np.float32)
-            pieces = (stroke_triangles([origin,end],2), _AXIS_GLYPHS[i] + label)
-            colour = QColor(self.theme.colors[('axis_x','axis_y','axis_z')[i]]); colour.setAlphaF(AXIS_OPACITY)
-            layers.append((np.concatenate(pieces),colour))
+        from phosphor.editor.builder_selection import dashed_lines
+        try: o, axes = object_frame(pose_time, selected_shape, tempo)
+        except ValueError: o, axes = np.zeros(3), np.eye(3)
+        from phosphor.engine.signal_engine import scene_frame
+        from phosphor.engine.transforms import active, apply_stack
+        _, Q_scene = scene_frame(pose_time, replace(self.scene.settings, tempo=tempo))
+        world_origin = o*selected_shape.shape_size + [selected_shape.position_x, selected_shape.position_y, 0.]
+        steps = active(self.scene.settings.scene_stack)
+        if steps: world_origin = apply_stack(world_origin[None, :], steps, pose_time, tempo=tempo, probe=True)[0][0]
+        axes = Q_scene @ axes
+        origin = np.array([w/2 + world_origin[0]*scale, h/2 - world_origin[1]*scale])
+        beside = not (40 <= origin[0] <= w-40 and 40 <= origin[1] <= h-40)
+        if beside: origin = np.array([160., h-65.])
+        scene_origin = np.array([65., h-65.])
+        scene_axes = Q_scene[:2].T * [39, -39]
+        object_axes = axes[:2].T * [39, -39]
+        self.frame_triads = dict(scene=(scene_origin, scene_axes), object=(origin, object_axes, beside))
+        for base, vectors, dashed in ((scene_origin, scene_axes, True), (origin, object_axes, False)):
+            for i in range(3):
+                end = base + vectors[i]
+                lines = dashed_lines(np.array([base, end])) if dashed else ([base, end],)
+                pieces = [stroke_triangles(line, 2) for line in lines]
+                pieces.append(_AXIS_GLYPHS[i] + (end+[5,-5]).astype(np.float32))
+                colour = QColor(self.theme.colors[('axis_x','axis_y','axis_z')[i]])
+                colour.setAlphaF(AXIS_OPACITY * (.5 if dashed else 1.))
+                layers.append((np.concatenate(pieces), colour))
+            if dashed or beside:
+                colour = QColor(p['accent']); colour.setAlphaF(AXIS_OPACITY * (.5 if dashed else 1.))
+                layers.append((_AXIS_GLYPHS[3 if dashed else 4] + (base+[-15,5]).astype(np.float32), colour))
         layers.append(handle_layer)  # Above the axes (UI1: its own layer, so it fades alone).
         scope.overlays = layers+self.inspector.layers(w,h,scale,p)  # Above the handles; none while idle.
 
@@ -4698,13 +5621,31 @@ class Window(QMainWindow):
             self.ready_file.write_text('ready',encoding='utf-8'); self.ready_file = None
         # The housekeeping timer is the app clock: stopping it (smokes driving frames by
         # hand) also stops the vsync-driven display.
-        if self.preferences['display_rate'] == 'Match monitor' and not self.display_pending and self.timer.isActive():
+        divider = self.swap_divider()
+        if divider is None or self.display_pending or not self.timer.isActive(): return
+        self.swaps_since_frame += 1
+        if self.swaps_since_frame >= divider:
             self.display_pending = True
             QTimer.singleShot(0, self.queued_display_frame)
+        else:
+            self.host.view.update()  # Keep the swaps coming: the frame waits for the next one.
+
+    def swap_divider(self):
+        """Swaps per display frame when the display follows vsync, else None (the 60 Hz timer).
+
+        'Match monitor' draws on every swap. '60 Hz' on a 120, 180 or 240 Hz screen draws on every
+        second, third or fourth swap: a millisecond timer drifts across vsync there and
+        presents some frames one refresh early or late (HF3, v093-01). Other screens keep the timer.
+        """
+        if self.preferences['display_rate'] == 'Match monitor': return 1
+        screen = self.host.view.screen()
+        ratio = (screen.refreshRate() if screen is not None else 0.)/60
+        whole = round(ratio)
+        return whole if whole >= 2 and abs(ratio-whole) <= .05*whole else None
 
     def queued_display_frame(self):
         if not self.display_pending: return
-        if self.preferences['display_rate'] != 'Match monitor' or not self.timer.isActive():
+        if self.swap_divider() is None or not self.timer.isActive():
             self.display_pending = False; return
         if self.defer_for_audio(time.perf_counter()):
             self.defer_timer.start(AUDIO_DEFER_MS); return
@@ -4713,7 +5654,8 @@ class Window(QMainWindow):
 
     def paced_frame(self):
         """'60 Hz': display_frame at each 1/60 s deadline on a precise single-shot timer (P7c, H4)."""
-        if self.preferences['display_rate'] != '60 Hz' or not self.timer.isActive() or self.views_released:
+        if (self.preferences['display_rate'] != '60 Hz' or not self.timer.isActive() or self.views_released
+                or self.swap_divider() is not None):
             self.next_frame_time = None; return
         now = time.perf_counter()
         if self.next_frame_time is None: self.next_frame_time = now
@@ -4776,7 +5718,7 @@ class Window(QMainWindow):
                     for name in value: self.devices.addItem(name,name)
                     self.devices.setCurrentIndex(max(0,self.devices.findData(self.scene.device or None)))
                     # Reconnect to the scene's last device when it is present.
-                    if self.scene.settings.source == MIDI_SOURCE and self.scene.device in value: self.connect_midi()
+                    if live_midi(self.scene.settings) and self.scene.device in value: self.connect_midi()
                     elif self.scene.device and self.scene.device not in value: self.audio.midi.notice = f'{self.scene.device} is not connected.'
                 else: self.audio.midi.notice = value
             elif kind.startswith('export'):
@@ -4839,15 +5781,24 @@ class Window(QMainWindow):
             fps = (len(recent)-1)/(recent[-1]-recent[0]) if len(recent) > 1 else 0.
             backend_text = f'{fps:.0f} fps · '+self.backend
             if self.backend_label.text() != backend_text: self.backend_label.setText(backend_text)
+            if self.performance_hud is not None and self.performance_hud.isVisible():
+                from phosphor.engine import occlusion
+                block_ms = self.audio.block_frames/self.audio.sample_rate*1000. if self.audio.running and self.audio.sample_rate else 0.
+                self.performance_hud.set_rows(hud_rows(dict(
+                    synthesis_ms=self.audio.synthesis_ms, write_wait_ms=self.audio.write_wait_ms,
+                    prep_ms=self.prep_ms, upload_ms=self.host.scope.upload_ms, block_ms=block_ms,
+                    swap_times=self.content_swap_times, now=now, deferred_frames=self.deferred_frames,
+                    underruns=self.audio.underruns, hidden_misses=occlusion.playback_misses(),
+                    playing=self.audio.running, backend=self.backend)))
             self.refresh_bar_icons()
-        if display and self.preferences['display_rate'] == '60 Hz':
+        if display and self.preferences['display_rate'] == '60 Hz' and self.swap_divider() is None:
             if not self.frame_timer.isActive(): self.schedule_frame()
         elif display and now-self.last_display_time >= .1:
             self.display_frame()
 
     def display_frame(self):
         if self.views_released or self.display_running or self.isMinimized(): return
-        self.display_pending = False
+        self.display_pending = False; self.swaps_since_frame = 0
         self.display_running = True
         try:
             now = time.perf_counter()
@@ -5005,11 +5956,41 @@ class Window(QMainWindow):
         scope.colors = PALETTES[self.preferences['palette']]
         scope.glow = self.preferences['crt_glow']; scope.scanlines = self.preferences['crt_scanlines'] and not self.video_monitor; scope.divisions = self.preferences['grid_divisions']; scope.show_grid = self.preferences['show_grid'] and not self.video_monitor; scope.grid_style = self.preferences['grid_style']; scope.graphics_quality = self.preferences['graphics_quality']
         for key in VISUAL_DEFAULTS: setattr(scope,key,self.preferences[key])
-        scope.history_key = (self.system_monitor,self.video_monitor,sweeping,self.audio.running,self.scene.settings.source,self.scene.mode,self.capture.device_name,self.workspace)
-        self.update_phosphor(new_frames,elapsed,traces,raw_signal=raw_signal,gain=self.visualization_gain,decay_elapsed=decay_elapsed)
+        self.beam_state = self.beam_values(seconds)
+        self.scene_colour_panel.display_seconds = seconds
+        if self.scene_colour_panel.isVisible(): self.scene_colour_panel.refresh_swatches()
+        appearance_key = (self.beam_state, self.preferences['phosphor'],
+                          self.preferences['glow_intensity'], self.preferences['beam_intensity'])
+        appearance_editors = [self.appearance_editor, *self.preferences_editors]
+        visible_editors = [editor for editor in appearance_editors if editor.isVisible()]
+        newly_visible = any(not getattr(editor, '_beam_was_visible', False) for editor in visible_editors)
+        for editor in appearance_editors: editor._beam_was_visible = editor.isVisible()
+        if visible_editors and (newly_visible or (appearance_key != getattr(self, '_appearance_beam_state', None) and (
+                not self.beam_state or now >= getattr(self, '_appearance_beam_refresh', 0.)))):
+            from phosphor.editor.fullscreen_bar import driven_controls
+            driven = driven_controls(self.preferences, self.beam_state)
+            for editor in visible_editors: editor.set_driven(driven)
+            self._appearance_beam_state = (dict(self.beam_state), *appearance_key[1:])
+            self._appearance_beam_refresh = now + .2
+        bars = tuple(self.all_fullscreen_bars())
+        now = time.perf_counter()
+        previous = getattr(self, '_bar_beam_state', None)
+        if self.beam_state != previous and (not self.beam_state or now >= getattr(self, '_bar_beam_refresh', 0.)):
+            visible = [bar for bar in bars if bar.item is not None and bar.item.isVisible()]
+            if visible or not self.beam_state:
+                from phosphor.editor.fullscreen_bar import bar_state
+                for bar in bars: bar.set_state(bar_state(self.preferences, self.beam_state))
+                self._bar_beam_state = dict(self.beam_state)
+                self._bar_beam_refresh = now + .2
+        beam = {k: v for k, (v, _) in self.beam_state.items()}
+        if beam:
+            from phosphor.display.frame_step import line_trace_values
+            for key, value in line_trace_values(self.preferences, beam).items(): setattr(scope, key, value)
+        scope.history_key = (self.system_monitor,self.video_monitor,sweeping,self.audio.running,self.scene.settings.source,self.scene.settings.drive,self.scene.mode,self.capture.device_name,self.workspace)
+        self.update_phosphor(new_frames,elapsed,traces,raw_signal=raw_signal,gain=self.visualization_gain,decay_elapsed=decay_elapsed,beam=beam)
         if self.system_monitor or self.video_monitor or self.immersive or self.popped:
             scope.overlays = []; self.handles = []
-        else: self.overlay(seconds,seconds+settings.motion_time_offset)
+        else: self.overlay(seconds,seconds+settings.motion_time_offset,getattr(settings,'tempo',120.))
         scope.update()
         self.prep_ms.append((time.perf_counter()-start)*1000)
 
@@ -5044,6 +6025,7 @@ def main():
     parser.add_argument('--workspace',choices=WORKSPACES,help='Start in Composer or Sandbox (default: the last one used); not remembered.')
     parser.add_argument('--diagnose-playback',action='store_true',help='Run a 13-second stopped/play/stopped native performance comparison, then exit.')
     parser.add_argument('--system-audio',action='store_true',help='Select visualization-only native system-audio capture; --play starts capture.')
+    parser.add_argument('--bench',action='store_true',help='Open the 3D Lab Bench at startup (packaged-build smoke).')
     options = parser.parse_args()
     if options.workspace is None and (options.exercise or options.diagnose_playback or options.system_audio): options.workspace = SANDBOX  # Sandbox tools.
     if options.system_audio and not SYSTEM_AUDIO_AVAILABLE: parser.error(SYSTEM_AUDIO_NOTICE)
@@ -5064,6 +6046,9 @@ def main():
     window.init_shortcuts(SHORTCUT_BINDINGS_PATH)  # Keyboard shortcuts (UI2): per machine, user files on.
     if options.scene: window.remember_file('scene',options.scene)
     window.show(); window.restore_monitor_window()
+    from phosphor.editor.update_dialog import after_start as finish_update
+    QTimer.singleShot(0, lambda: finish_update(window))
+    if options.bench: QTimer.singleShot(500, lambda: window.set_desk3d(True))
     if crash_log.wanted():  # Breadcrumbs: screen and pixel-ratio changes precede backing-store rebuilds.
         describe = lambda screen: f'{screen.name()} {screen.size().width()}x{screen.size().height()} dpr {screen.devicePixelRatio():g}'
         crash_log.note('screens: ' + '; '.join(describe(screen) for screen in app.screens()))
@@ -5132,7 +6117,8 @@ def main():
             synthesis_ms=stats(window.audio.synthesis_ms),audio_write_wait_ms=stats(window.audio.write_wait_ms),
             playback_viewport_ticks=window.playback_ticks,fresh_playback_windows=window.fresh_playback_windows,
             sample_preparation_ms=stats(window.prep_ms),geometry_upload_ms=stats(window.host.scope.upload_ms),
-            shape_count=len(window.scene.settings.shapes),corner_dwell_us=window.signal_preferences['corner_dwell_us'],note='Upload timing excludes GPU completion.')
+            shape_count=len(window.scene.settings.shapes),corner_dwell_us=window.signal_preferences['corner_dwell_us'],note='Upload timing excludes GPU completion.',
+            desk3d=bool(window.desk3d and window.desk3d_host is not None))
         if diagnostics is not None: report['playback_comparison'] = diagnostics.report()
         if window.system_monitor:
             report.update(system_audio=True,captured_frames=window.capture.frames,

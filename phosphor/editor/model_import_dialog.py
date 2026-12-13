@@ -4,9 +4,56 @@ import threading
 from PySide6.QtCore import QEventLoop, QObject, QTimer, Signal, Slot, Qt
 from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QHBoxLayout,
                                QLabel, QMessageBox, QProgressBar, QProgressDialog, QSpinBox,
-                               QVBoxLayout)
+                               QVBoxLayout, QListWidget, QListWidgetItem)
 
 from phosphor.engine import mesh_formats, mesh_simplify
+from phosphor.engine.model_object import MAX_MODEL_CLIPS
+
+ANIMATION_WARNING_BYTES = 64*1024*1024
+
+
+def _animation_label(info):
+    return f'{info.name} — {info.duration:.2f} s — {info.key_count} keys'
+
+
+class AnimationClipsDialog(QDialog):
+    """Choose the source clips to embed before starting the import worker."""
+    def __init__(self, parent, source, limit):
+        super().__init__(parent)
+        self.setWindowTitle('Choose animations')
+        self.limit = limit
+        layout = QVBoxLayout(self)
+        self.list = QListWidget()
+        longest = set(sorted(source.picker, key=lambda i: -source.animations[i].duration)[:limit])
+        for i in source.picker:
+            item = QListWidgetItem(_animation_label(source.animations[i]))
+            item.setData(Qt.ItemDataRole.UserRole, i)
+            item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+            item.setCheckState(Qt.CheckState.Checked if i in longest else Qt.CheckState.Unchecked)
+            self.list.addItem(item)
+        layout.addWidget(self.list)
+        self.count = QLabel(); layout.addWidget(self.count)
+        self.buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        self.buttons.accepted.connect(self.accept); self.buttons.rejected.connect(self.reject)
+        layout.addWidget(self.buttons)
+        self.list.itemChanged.connect(self._changed)
+        self._changed()
+
+    def chosen(self):
+        """Return checked source indices in file order."""
+        return tuple(self.list.item(i).data(Qt.ItemDataRole.UserRole) for i in range(self.list.count())
+                     if self.list.item(i).checkState() == Qt.CheckState.Checked)
+
+    def _changed(self, *args):
+        count = len(self.chosen())
+        self.count.setText(f'{count} selected (up to {self.limit})')
+        self.buttons.button(QDialogButtonBox.StandardButton.Ok).setEnabled(count <= self.limit)
+
+
+def choose_animation_clips(parent, source, limit=MAX_MODEL_CLIPS):
+    """Return chosen clip indices, or None when the selection is cancelled."""
+    dialog = AnimationClipsDialog(parent, source, limit)
+    return dialog.chosen() if dialog.exec() == QDialog.DialogCode.Accepted else None
 
 
 def tradeoff_notes(report):
@@ -61,7 +108,7 @@ class _Results(QObject):
 class ModelImportDialog(QDialog):
     preview_done = Signal()
 
-    def __init__(self, parent, mesh: mesh_formats.MeshSource, source_triangles: int):
+    def __init__(self, parent, mesh: mesh_formats.MeshSource, source_triangles: int, clips=None):
         super().__init__(parent)
         self.setWindowTitle('Import 3D model')
         self.mesh = mesh
@@ -87,18 +134,21 @@ class ModelImportDialog(QDialog):
         self.animation = QComboBox()
         self.animation.addItem('None (static)', None)
         source = mesh.animation_source
-        if source is not None:
-            for i in source.picker:
+        self.clips = tuple(clips) if clips is not None else (source.picker if source is not None and len(source.picker) <= MAX_MODEL_CLIPS else ())
+        if self.clips:
+            for position, i in enumerate(self.clips):
                 info = source.animations[i]
-                self.animation.addItem(f'{info.name} — {info.duration:.2f} s — {info.key_count} keys', i)
-            if source.picker:
-                longest = max(source.picker, key=lambda i: source.animations[i].duration)
-                self.animation.setCurrentIndex(self.animation.findData(longest))
+                self.animation.addItem(_animation_label(info), position)
+            longest = max(range(len(self.clips)), key=lambda i: source.animations[self.clips[i]].duration)
+            self.animation.setCurrentIndex(self.animation.findData(longest))
         self.animation.setMinimumWidth(0)
         self.animation.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.in_place = QCheckBox('In place'); self.in_place.setChecked(True)
-        if source is not None:
+        self.fps = QComboBox()
+        for rate in (30., 15., 10.): self.fps.addItem(f'{rate:g} fps', rate)
+        if self.clips:
             layout.addWidget(QLabel('Animation')); layout.addWidget(self.animation)
+            layout.addWidget(QLabel('Frame rate')); layout.addWidget(self.fps)
             layout.addWidget(self.in_place)
         if self._large:
             hint = QLabel(f'This model is large, so it is simplified to '
@@ -149,7 +199,7 @@ class ModelImportDialog(QDialog):
         self.checkbox.toggled.connect(self._toggled)
         self.spin.valueChanged.connect(self._changed)
         self.up_axis.currentTextChanged.connect(self._changed)
-        self.animation.currentIndexChanged.connect(self._changed)
+        self.fps.currentIndexChanged.connect(self._changed)
         self.in_place.toggled.connect(self._changed)
         self.finished.connect(self._close_preview)
         self._changed()
@@ -159,7 +209,9 @@ class ModelImportDialog(QDialog):
 
     def ready_result(self):
         if self._result is not None and self._result[0] == self.target():
-            return self._result[1:]
+            model, report = self._result[1:]
+            # Every clip is baked once; the Animation choice only picks the active one.
+            return (model.with_active(self.animation.currentData()) if self.clips else model), report
         return None
 
     def _toggled(self, checked):
@@ -196,13 +248,15 @@ class ModelImportDialog(QDialog):
         generation, target = self._generation, self.target()
         up_axis = self.up_axis.currentText()
         animation, in_place = self.animation.currentData(), self.in_place.isChecked()
+        clips, fps = self.clips, self.fps.currentData()
         mesh, signals = self.mesh, self._signals
         progress = self._progress = mesh_simplify.Progress()
 
         def work():
             try:
                 model, report = mesh_formats.model_from_source(mesh, target, progress, up_axis=up_axis,
-                                                              animation=animation, in_place=in_place)
+                                                              clips=clips, animation=None if clips else animation,
+                                                              in_place=in_place, fps=fps)
                 result = (target, model, report)
             except Exception as error:
                 result = error
@@ -250,8 +304,21 @@ class ModelImportDialog(QDialog):
             target, model, report = result
             count = report.result_triangles if report.simplified else self._source_triangles
             text = f'Result: {count:,} triangles, {len(model.edges):,} feature edges'
-            if model.animation is not None:
-                text += f'\nEmbedded animation: {len(model.animation.data)*4/3/1024:.1f} KiB, {model.animation.count} frames at 30 fps'
+            if report.occluder_triangles:
+                text += f'\nSurfaces: {report.occluder_triangles:,} triangles for hidden lines'
+                if report.occluder_note == 'simplified':
+                    text += f' (simplified from {report.occluder_source_triangles:,})'
+            else:
+                reason = {'lines': 'the file has lines only',
+                          'bounds': 'the surfaces reach too far outside the edges',
+                          'animation': 'they do not fit the embedded animations',
+                          'size': 'they could not be simplified to 10,000 triangles'}[report.occluder_note]
+                text += f'\nNo surfaces: {reason}'
+            if model.all_clips():
+                size = sum(len(clip.data) for clip in model.all_clips())
+                text += f'\nEmbedded animations: {len(model.all_clips())} clips, {size/1024**2:.2f} MiB at {model.all_clips()[0].fps:g} fps'
+                if size > ANIMATION_WARNING_BYTES:
+                    text += '\nLarge: choose fewer animations or a lower frame rate.'
             notes = tradeoff_notes(report) if report.simplified else []
             self.preview.setText('\n\n'.join([text]+notes))
             self.import_button.setEnabled(True)

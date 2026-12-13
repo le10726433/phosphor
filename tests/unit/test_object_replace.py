@@ -1,4 +1,5 @@
 """Object Replace (R1, 0.80.0): carry-over, parked type data and parked variable lanes."""
+from tests.unit.scene_versions import downgrade
 from dataclasses import replace
 import json
 import unittest
@@ -11,12 +12,14 @@ from phosphor.engine.composition import Project, Clip, Note, clip_settings
 from phosphor.engine.custom_shape import Drawing, CUSTOM_OBJECT
 from phosphor.engine.function_plot import FunctionPlot, Variable, PARAMETRIC_OBJECT
 from phosphor.engine.lane_access import automatable, blocks, get_points, set_points, label, static_value, is_parked
-from phosphor.engine.model_object import MODEL_OBJECT
+from phosphor.engine.model_object import MODEL_OBJECT, Model
+from phosphor.engine.model_animation import ModelAnimation, Playback
 from phosphor.engine.recurrence import RecurrencePlot, RECURRENCE_OBJECT
 from phosphor.engine.signal_engine import Settings, Shape, render, validate, posed_shapes
 from phosphor.engine.solids import ShapeParams, default_shape_params
 from phosphor.engine.transforms import Param, new_transform, ROTATE, SPIN
 from phosphor.engine.vector_text import TEXT_OBJECT, DEFAULT_TEXT
+from phosphor.engine.video_trace import VIDEO_TRACE_OBJECT, VideoTrace, TraceSettings
 from phosphor.storage.app_files import SCENE_VERSION, scene_document, scene_from_document
 from phosphor.storage.project_files import project_document, project_from_document
 
@@ -57,6 +60,80 @@ def round_trip(settings, notices=None):
 
 
 class ReplaceTest(unittest.TestCase):
+    def test_same_type_model_replace_keeps_identity_and_fits_playback(self):
+        vertices = ((-.5, 0., 0.), (.5, 0., 0.))
+        frames = np.array((vertices, ((0., -.5, 0.), (0., .5, 0.))))
+        model = Model('Old', vertices, ((0, 1),), ModelAnimation.from_frames(frames[[0, 1, 0, 1, 0]], 1., 4.))
+        other = replace(model, name='Other', animation=ModelAnimation.from_frames(frames[[0, 1, 0]], 1., 2.))
+        shape = placed(Shape(solid=MODEL_OBJECT, model=model, animation=Playback(2, 1, 'Once', .5, 3.)))
+        shape = replace(shape, custom=TRIANGLE, plot=plot(), text='PARKED',
+                        transform_variables=(Variable('k', 2., 0., 5., points=OTHER),),
+                        lanes=(*shape.lanes, (parked_lane('a'), LANE)))
+        result = r.replaced(shape, MODEL_OBJECT, model=other)
+        self.assertIs(result.model, other)
+        self.assertEqual(result.animation, Playback(2, 1, 'Once', .5, 2.))
+        self.assertEqual(result, replace(shape, model=other, animation=result.animation))
+        self.assertEqual(carried(result), carried(shape))
+        self.assertEqual(result.lanes, shape.lanes)
+        static = replace(other, animation=None)
+        result = r.replaced(shape, MODEL_OBJECT, model=static)
+        self.assertIs(result.model, static)
+        self.assertEqual(result.animation, Playback())
+        self.assertIs(r.replaced(shape, MODEL_OBJECT, model=replace(model)), shape)
+        self.assertIs(r.replaced(shape, MODEL_OBJECT), shape)
+
+    def test_fitted_playback_clamps_and_resets(self):
+        frames = np.array((((0., 0., 0.), (1., 0., 0.)),) * 3)
+        animation = ModelAnimation.from_frames(frames, 1., 2.)
+        playback = Playback(2, 1, 'Once', .5, 3.)
+        self.assertEqual(r.fitted_playback(playback, None), Playback())
+        self.assertEqual(r.fitted_playback(replace(playback, trim_out=None), animation),
+                         Playback(2, 1, 'Once', .5, None))
+        self.assertEqual(r.fitted_playback(replace(playback, trim_in=3., trim_out=None), animation),
+                         Playback(2, 1, 'Once', 2., None))
+        self.assertEqual(r.fitted_playback(replace(playback, trim_in=-1.), animation),
+                         Playback(2, 1, 'Once', 0., 2.))
+        for trim_in, trim_out in ((3., 4.), (1., 1.), (.5, -1.)):
+            with self.subTest(trim_in=trim_in, trim_out=trim_out):
+                self.assertEqual(r.fitted_playback(replace(playback, trim_in=trim_in, trim_out=trim_out), animation),
+                                 Playback(2, 1, 'Once', 0., None))
+
+    def test_same_type_custom_replace(self):
+        shape = placed(Shape(solid=CUSTOM_OBJECT, custom=TRIANGLE))
+        drawing = replace(TRIANGLE, name='Other')
+        result = r.replaced(shape, CUSTOM_OBJECT, custom=drawing)
+        self.assertIs(result.custom, drawing)
+        self.assertEqual(carried(result), carried(shape))
+        self.assertEqual(result, replace(shape, custom=drawing))
+        self.assertIs(r.replaced(shape, CUSTOM_OBJECT, custom=replace(TRIANGLE)), shape)
+        self.assertIs(r.replaced(shape, CUSTOM_OBJECT), shape)
+
+    def test_same_type_non_asset_types_are_unchanged(self):
+        for kind in (TEXT_OBJECT, PARAMETRIC_OBJECT, 'Cube'):
+            with self.subTest(kind=kind):
+                shape = placed(r.new_shape(kind))
+                self.assertIs(r.replaced(shape, shape.solid), shape)
+
+    def test_same_type_trace_replace(self):
+        vertices = ((-.5, 0., 0.), (.5, 0., 0.))
+        frames = np.array((vertices, ((0., -.5, 0.), (0., .5, 0.))))
+        model = Model('Trace', vertices, ((0, 1),), ModelAnimation.from_frames(frames[[0, 1, 0, 1, 0]], 1., 4.))
+        trace = VideoTrace('old.mp4', 'Old', 0, '', 0., 4., 1., TraceSettings(), 'a'*64, model)
+        other = replace(trace, path='other.mp4', name='Other', end=2., key='b'*64,
+                        model=replace(model, animation=ModelAnimation.from_frames(frames[[0, 1, 0]], 1., 2.)))
+        shape = placed(Shape(solid=VIDEO_TRACE_OBJECT, trace=trace, animation=Playback(2, 1, 'Once', .5, 3.)))
+        result = r.replaced(shape, VIDEO_TRACE_OBJECT, trace=other)
+        self.assertIs(result.trace, other)
+        self.assertEqual(result.animation, Playback(2, 1, 'Once', .5, 2.))
+        self.assertEqual(result, replace(shape, trace=other, animation=result.animation))
+        self.assertEqual(carried(result), carried(shape))
+        static = replace(other, model=replace(model, animation=None))
+        result = r.replaced(shape, VIDEO_TRACE_OBJECT, trace=static)
+        self.assertIs(result.trace, static)
+        self.assertEqual(result.animation, Playback())
+        self.assertIs(r.replaced(shape, VIDEO_TRACE_OBJECT, trace=replace(trace)), shape)
+        self.assertIs(r.replaced(shape, VIDEO_TRACE_OBJECT), shape)
+
     def test_round_trip_restores_equations_variables_and_lanes(self):
         # Cube → Parametric → Text → Parametric: the equations, variables and their lanes return.
         cube = placed(Shape())
@@ -237,7 +314,7 @@ class StorageTest(unittest.TestCase):
                   Shape(solid=PARAMETRIC_OBJECT, plot=plot(a=LANE)), Shape(solid=CUSTOM_OBJECT, custom=TRIANGLE))
         document = json.loads(json.dumps(scene_document(Settings(shapes=shapes), 'drawing', '')))
         self.assertFalse(any('parked' in item for item in document['shapes']))  # Nothing parked: no new field.
-        document['version'] = 22
+        document = downgrade(document, 22)
         loaded = scene_from_document(document)[0]
         self.assertEqual(loaded.shapes, shapes)
         self.assertEqual(scene_document(loaded, 'drawing', '')['shapes'], document['shapes'])

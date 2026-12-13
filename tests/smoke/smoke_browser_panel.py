@@ -63,12 +63,20 @@ with tempfile.TemporaryDirectory() as folder:
             w.transform_panel.set_presets_path(Path(folder) / 'transform-presets.json')
             w.resize(1220, 840); w.show(); w.activateWindow(); app.processEvents()
             browser, button = w.browser, w.bar_buttons[q.BROWSER]
+            effects_button = w.bar_buttons[q.EFFECTS]
+            def assert_left_page(page, shown=True):
+                assert w.left_panel.isVisible() == shown and w.preferences['browser_shown'] == shown
+                assert w.left_panel.stack.currentWidget() is (browser if page == 'browser' else w.effects_panel)
+                assert w.preferences['left_page'] == page and w.left_panel.title.text() == page.upper()
+                assert button.isChecked() == (shown and page == 'browser')
+                assert effects_button.isChecked() == (shown and page == 'effects')
 
             # Hidden by default; the bar button shows it left of the scope at the default width.
-            assert not w.left_panel.isVisible() and not button.isChecked() and button.text() == 'Library'
-            assert w.left_panel.stack.currentWidget() is browser and w.preferences['left_page'] == 'browser'
+            assert button.text() == 'Browser' and effects_button.text() == 'Effects'
+            assert not hasattr(w.left_panel, 'buttons') and not hasattr(w.left_panel, 'group')
+            assert_left_page('browser', False)
             button.click(); app.processEvents()
-            assert browser.isVisible() and button.isChecked() and w.preferences['browser_shown']
+            assert_left_page('browser'); assert browser.isVisible()
             assert w.browser_split.indexOf(w.left_panel) == 0 and w.browser_split.indexOf(w.splitter) == 1
             assert abs(w.browser_split.sizes()[0] - w.preferences['browser_width']) <= 2, w.browser_split.sizes()
             assert w.splitter.count() == 2  # The side panel's splitter is unchanged.
@@ -132,8 +140,8 @@ with tempfile.TemporaryDirectory() as folder:
             wait(lambda: w.audio.preview_running, message='preview start')
             assert browser.play.text() == '■' and abs(w.audio.preview_level - .4) < 1e-9
             for page in ('effects', 'browser'):
-                w.left_panel.buttons[page].click()
-                assert w.preferences['left_page'] == page and w.audio.preview_running
+                w.bar_buttons[q.EFFECTS if page == 'effects' else q.BROWSER].click()
+                assert_left_page(page); assert w.audio.preview_running
             assert w.play_button.text() == 'Play'  # A preview isn't playback.
             browser.level.setValue(55); assert abs(w.audio.preview_level - .55) < 1e-9
             w.play(); app.processEvents()
@@ -194,14 +202,33 @@ with tempfile.TemporaryDirectory() as folder:
             browser.transforms.run(browser.transforms.item_named('3D Turntable')); app.processEvents()
             assert len(w.scene.shape.transforms) == before + 3
 
-            # Hide from Effects during a preview, then reopen on the remembered page.
+            # Switching keeps preview playing; clicking the active page hides and stops it.
             browser.start_preview(root / 'tone.wav')
             wait(lambda: w.audio.preview_running, message='preview before hiding')
-            w.left_panel.buttons['effects'].click()
+            effects_button.click(); app.processEvents()
+            assert_left_page('effects'); assert w.audio.preview_running
+            effects_button.click(); app.processEvents()
+            assert_left_page('effects', False); assert not w.audio.preview_running
             button.click(); app.processEvents()
-            assert not w.left_panel.isVisible() and not w.preferences['browser_shown'] and not w.audio.preview_running
+            assert_left_page('browser')
             button.click(); app.processEvents()
-            assert w.effects_panel.isVisible() and w.preferences['left_page'] == 'effects'
+            assert_left_page('browser', False)
+            effects_button.click(); app.processEvents()
+            assert_left_page('effects'); assert w.effects_panel.isVisible()
+
+            # Rebindable window actions obey the same switch/open/hide rule as the buttons.
+            actions = {action.property('shortcut_id'): action for action in w.actions()}
+            browser.start_preview(root / 'tone.wav')
+            wait(lambda: w.audio.preview_running, message='preview before shortcut actions')
+            preview_running = True
+            for shortcut_id, page, shown in (
+                    ('toggle_library', 'browser', True), ('toggle_effects', 'effects', True),
+                    ('toggle_effects', 'effects', False), ('toggle_library', 'browser', True),
+                    ('toggle_library', 'browser', False), ('toggle_effects', 'effects', True)):
+                actions[shortcut_id].trigger(); app.processEvents()
+                assert_left_page(page, shown)
+                preview_running = preview_running and shown
+                assert w.audio.preview_running == preview_running
             w.save_preferences()
             saved = q.read_preferences(q.PREFERENCES_PATH)
             assert saved['left_page'] == 'effects' and saved['browser_shown']

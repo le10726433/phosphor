@@ -64,7 +64,7 @@ with patch.object(project_files, 'WORKSPACE_PATH', root / 'workspace.json'), pat
     clip = set_points(w.project.clips[0], key, ((0., 1., 'linear'), (4., 1., 'linear'), (8., .5, 'linear'), (16., 1., 'linear')))
     w.set_project(replace(w.project, clips=(clip,))); QTest.qWait(30)
     before = lane(); grid = np.linspace(0., 16., 641)
-    drag(view, at(6., .75), at(6., .5), Qt.KeyboardModifier.ControlModifier)  # Ctrl: no snapping, an exact delta.
+    drag(view, at(6., .75), at(6., -.25), Qt.KeyboardModifier.ControlModifier)  # Ctrl: fine (1/4 speed), no snapping: −0.25.
     after = lane(); delta = gain_at(after, (.5, 0.), 3.) - gain_at(before, (.5, 0.), 3.)
     beats = [b for b, _, _ in after]
     assert beats.count(4.) == 2 and beats.count(8.) == 2, after  # Step nodes under both ends.
@@ -75,7 +75,7 @@ with patch.object(project_files, 'WORKSPACE_PATH', root / 'workspace.json'), pat
     shift = new[inside] - old[inside]
     assert abs(shift.mean() + .25) < .04 and np.ptp(shift) < 1e-6, (shift.mean(), np.ptp(shift))  # Moved evenly.
     # Dragging the same segment again reuses the step nodes.
-    drag(view, at(6., gain_at(lane(), (1., 0.), 6.)), at(6., gain_at(lane(), (1., 0.), 6.) - .2), Qt.KeyboardModifier.ControlModifier)
+    drag(view, at(6., gain_at(lane(), (1., 0.), 6.)), at(6., gain_at(lane(), (1., 0.), 6.) - .8), Qt.KeyboardModifier.ControlModifier)
     assert [b for b, _, _ in lane()].count(4.) == 2 and len(lane()) == 6, lane()
 
     # Right-click the reference line: nodes on it move to the typed gain; the others stay.
@@ -144,6 +144,33 @@ with patch.object(project_files, 'WORKSPACE_PATH', root / 'workspace.json'), pat
         QTest.qWait(20)
     assert lane() == after_click and len(after_click) == len(original) + 1
 
+    # Shift+drag on empty lane space box-selects the nodes inside it; a node drag moves both.
+    boxed = ((0., 0., 'linear'), (2., .5, 'linear'), (4., .25, 'linear'), (12., .75, 'linear'))
+    clip = set_points(w.project.clips[0], key, boxed)
+    w.set_project(replace(w.project, clips=(clip,))); QTest.qWait(20)
+    view.node_selection = (key, set()); view.setFocus(); w.commit_history()
+    start = view.project.clips[0].start
+    box_at = lambda beat, gain: at(start + beat, gain)
+    QTest.mousePress(view, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.ShiftModifier, box_at(4.5, 1.))
+    move(view, box_at(1.5, -1.), Qt.KeyboardModifier.ShiftModifier)
+    QTest.mouseRelease(view, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.ShiftModifier, box_at(1.5, -1.)); QTest.qWait(20)
+    assert view.node_selection == (key, {1, 2}), view.node_selection
+    drag(view, box_at(4., .25), box_at(5., .25))
+    moved = lane()
+    assert [p[0] for p in moved] == [0., 3., 5., 12.], moved
+    assert abs(moved[1][1] - .5) < .01 and abs(moved[2][1] - .25) < .01, moved
+    assert view.node_selection == (key, {1, 2}), view.node_selection
+    w.commit_history()
+    QTest.keyClick(view, Qt.Key.Key_Z, Qt.KeyboardModifier.ControlModifier); QTest.qWait(30)
+    assert lane() == boxed, lane()
+
+    # A plain click on empty space replaces the selection with the new node; only it then moves.
+    view.node_selection = (key, {1, 2}); view.setFocus()
+    QTest.mouseClick(view, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, box_at(1., -.5)); QTest.qWait(20)
+    assert view.node_selection == (key, {1}), view.node_selection
+    drag(view, box_at(1., -.5), box_at(1.5, -.5))
+    assert [p[0] for p in lane()] == [0., 1.5, 2., 4., 12.], lane()
+
     # Clip end handles: the left end resizes from the start and keeps the end.
     view.set_roll(cv.NOTE_ROLL); QTest.qWait(20)
     # A time-varying Rotate Y (90°/s) so the scene clock t matters, then render a stretch of the song.
@@ -151,7 +178,7 @@ with patch.object(project_files, 'WORKSPACE_PATH', root / 'workspace.json'), pat
     shape = replace(first_clip.settings.shapes[0], transforms=(step.with_param('y', Param(0., '90*t')),))
     w.set_project(replace(w.project, notes=(Note(0., 16., 57),), clips=(replace(first_clip, settings=replace(first_clip.settings, shapes=(shape,))),)))
     QTest.qWait(30)
-    machine = replace(w.output_settings(), source='Single tone')
+    machine = replace(w.output_settings(), drive='notes', source=q.SCALE_NAME)
     times = float(w.project.seconds(6.)) + np.arange(2400) / 48000.
     before_samples = render_song(times, w.project, machine)
     end = w.project.clips[0].end; y = cv.RULER + 10

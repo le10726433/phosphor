@@ -64,10 +64,10 @@ b.undo()
 actions=[]
 def inspect_menu():
     menu=b.context_popup
-    actions.extend(a.text() for a in menu.actions());menu.close()
+    actions.extend(a.text() for a in menu.actions() if not a.isSeparator());menu.close()
 QTimer.singleShot(0,inspect_menu)
 b.context_menu(b.canvas.pixel((-.35,.3)))
-assert actions==['Copy','Cut','Paste']
+assert actions==['Copy','Cut','Paste','Align','Distribute'],actions
 # Node drags constrain independently without moving their neighbors.
 drag((.5,.3),(.8,.5),Qt.KeyboardModifier.ShiftModifier)
 assert b.drawing.nodes[2][2]==.3 and b.drawing.nodes[:2]==fixture.nodes[:2]

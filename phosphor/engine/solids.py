@@ -5,6 +5,8 @@ import math
 import numpy as np
 
 PLATONIC_SOLIDS = ('Cube', 'Tetrahedron', 'Octahedron', 'Dodecahedron', 'Icosahedron')
+FACED_SOLIDS = (*PLATONIC_SOLIDS, 'Hexagonal prism', 'Square pyramid',
+                'Geodesic sphere', 'Torus', 'Möbius strip')
 EXTRA_SOLIDS = (
     'Torus',
     'Trefoil knot',
@@ -206,6 +208,38 @@ def _torus_wireframe(major_segs=16, minor_segs=10, R=0.68, r=0.32):
     return _normalize(verts), sorted(set(edges))
 
 
+def _torus_route(major_segs=16, minor_segs=10):
+    """A closed route over every _torus_wireframe edge once, with its ring changes spread out.
+
+    At an A2 pitch a pass gets about 1.4 samples per edge, so samples cut corners. A generic
+    Euler circuit ends in a staircase of ring and spoke steps whose cut corners drew a jagged
+    kink (HF3, v093-04). Here major ring 0 takes every spoke ring as a detour, and each other
+    major ring joins one spoke ring, a different one for each ring.
+    """
+    owner = {j: round(j*major_segs/minor_segs) % major_segs for j in range(1, minor_segs)}
+
+    def at(i, j):
+        return (i % major_segs)*minor_segs + j % minor_segs
+
+    def major(j, start):
+        route = [at(start, j)]
+        for i in range(start, start+major_segs):
+            if j == 0:
+                route += spoke(i % major_segs, 0)[1:]
+            route.append(at(i+1, j))
+        return route
+
+    def spoke(i, start):
+        route = [at(i, start)]
+        for j in range(start, start+minor_segs):
+            if j % minor_segs and owner[j % minor_segs] == i:
+                route += major(j % minor_segs, i)[1:]
+            route.append(at(i, j+1))
+        return route
+
+    return np.array(major(0, 0))
+
+
 def _torus_knot(p, q, samples=256):
     t = np.arange(samples) * 2 * np.pi / samples
     r = np.cos(q * t) + 2.0
@@ -377,6 +411,24 @@ def _harmonograph(samples=320):
 
 
 @lru_cache(maxsize=None)
+def faces(name):
+    """Surface triangles indexing the unchanged wireframe geometry."""
+    if name not in FACED_SOLIDS: return None
+    if name == 'Torus':
+        quads = [(i*10+j, ((i+1)%16)*10+j, ((i+1)%16)*10+(j+1)%10,
+                  i*10+(j+1)%10) for i in range(16) for j in range(10)]
+    elif name == 'Möbius strip':
+        quads = [(i, i+1, 32+i+1, 32+i) for i in range(31)] + [(31, 32, 0, 63)]
+    else:
+        from scipy.spatial import ConvexHull
+        triangles = np.sort(ConvexHull(geometry(name)[0]).simplices, axis=1)
+        triangles = triangles[np.lexsort(triangles.T[::-1])]
+        return np.frombuffer(triangles.astype(np.int64).tobytes(), dtype=np.int64).reshape(-1, 3)
+    triangles = [(a, b, c) for a, b, c, d in quads] + [(a, c, d) for a, b, c, d in quads]
+    return np.frombuffer(np.asarray(triangles, dtype=np.int64).tobytes(), dtype=np.int64).reshape(-1, 3)
+
+
+@lru_cache(maxsize=None)
 def geometry(name):
     if name == 'Tilting circle':
         return ring_graph(((0, 1),), 128)
@@ -440,6 +492,8 @@ def geometry(name):
 def route_for(name):
     if name in ANIMATED_SOLIDS:
         return dynamic_solid_route_at(name, None, 0.0)[2]
+    if name == 'Torus':
+        return _torus_route()
     vertices, edges = geometry(name)
     if name in _CLOSED_LOOPS:
         return np.array([*range(len(vertices)), 0])

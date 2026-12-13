@@ -1,10 +1,13 @@
 """UI2 machine preferences: panel width, wheel and trackpad sensitivity, glow range (Qt-free)."""
 import unittest
+import json
+import tempfile
+from pathlib import Path
 
 from phosphor.display.glow_trail import VISUAL_DEFAULTS, VISUAL_RANGES
-from phosphor.editor.layout_metrics import PANEL_RANGE, PANEL_DEFAULT, panel_width
+from phosphor.editor.layout_metrics import PANEL_RANGE, PANEL_DEFAULT, panel_width, GUTTER_RANGE, GUTTER_DEFAULT, gutter_width
 from phosphor.editor.shortcuts import MENU_GROUPS, BY_ACTION
-from phosphor.storage.app_files import DEFAULT_PREFERENCES, validated_preferences
+from phosphor.storage.app_files import DEFAULT_PREFERENCES, validated_preferences, read_preferences
 from phosphor.storage.shortcut_bindings import REBINDABLE
 
 
@@ -45,6 +48,29 @@ class PanelWidthTests(unittest.TestCase):
         old = dict(DEFAULT_PREFERENCES); del old['panel_width']; del old['wheel_sensitivity']; del old['trackpad_sensitivity']
         result = validated_preferences(old)  # A 0.83 file reads with the defaults.
         self.assertEqual((result['panel_width'], result['wheel_sensitivity'], result['trackpad_sensitivity']), (PANEL_DEFAULT, 1., 1.))
+
+
+class RollGutterTests(unittest.TestCase):
+    def test_lane_heights(self):
+        heights = (('roll_audio_lane_height', 48, 32, 160), ('roll_velocity_height', 60, 40, 200), ('roll_block_height', 78, 40, 240))
+        old = dict(DEFAULT_PREFERENCES)
+        for key, default, low, high in heights:
+            self.assertEqual(old.pop(key), default)
+            for value, expected in ((low - 1, low), (high + 1, high), (low, low), (high, high),
+                                    (default, default), (True, default), (48., default), ('60', default), (None, default)):
+                self.assertEqual(validated_preferences(dict(DEFAULT_PREFERENCES, **{key: value}))[key], expected)
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'preferences.json'
+            path.write_text(json.dumps(old), encoding='utf-8')
+            result = read_preferences(path)
+        for key, default, _, _ in heights: self.assertEqual(result[key], default)
+
+    def test_roll_gutter_preference_is_bounded(self):
+        self.assertEqual(GUTTER_RANGE, (64, 240)); self.assertEqual(GUTTER_DEFAULT, 104)
+        self.assertEqual(DEFAULT_PREFERENCES['roll_gutter'], GUTTER_DEFAULT)
+        for value in (64, 104, 240): self.assertEqual(gutter_width(value), value)
+        for value in (63, 241, 104.0, True, '104', None): self.assertEqual(gutter_width(value), GUTTER_DEFAULT, value)
+        self.assertEqual(validated_preferences(dict(DEFAULT_PREFERENCES, roll_gutter=180))['roll_gutter'], 180)
 
 
 class SensitivityTests(unittest.TestCase):

@@ -55,12 +55,29 @@ class ModelAnimation:
     vertex_count: int
     box: tuple
     data: bytes
+    name: str = ''
+    occluder: object = None
+
+    def __hash__(self):
+        fields = (self.fps, self.duration, self.count, self.vertex_count, self.box, self.data, self.name)
+        return hash(fields if self.occluder is None else (*fields, self.occluder))
 
     def __reduce__(self):
-        return type(self), (self.fps, self.duration, self.count, self.vertex_count, self.box, self.data)
+        fields = (self.fps, self.duration, self.count, self.vertex_count, self.box, self.data, self.name)
+        return type(self), fields if self.occluder is None else (*fields, self.occluder)
 
     @classmethod
-    def from_frames(cls, frames, fps, duration):
+    def from_frames(cls, frames, fps, duration, occluder_frames=None):
+        from phosphor.engine.model_object import OCCLUDER_BOUND
+        result = cls._from_frames(frames, fps, duration, 1.001)
+        if occluder_frames is not None:
+            from dataclasses import replace
+            result = replace(result, occluder=cls._from_frames(occluder_frames, fps, duration, OCCLUDER_BOUND))
+            result.validate()
+        return result
+
+    @classmethod
+    def _from_frames(cls, frames, fps, duration, bound):
         frames = np.asarray(frames, dtype=float)
         if frames.ndim != 3 or frames.shape[2] != 3 or not np.isfinite(frames).all():
             raise ValueError('Invalid animation positions.')
@@ -73,10 +90,21 @@ class ModelAnimation:
         delta[1:] = q[1:] - q[:-1]  # Unsigned modular deltas, explicitly little endian.
         result = cls(float(fps), float(duration), len(frames), frames.shape[1],
                      (tuple(low), tuple(high)), zlib.compress(delta.tobytes(), 9))
-        result.validate()
+        result.validate(bound)
         return result
 
-    def validate(self):
+    def validate(self, bound=1.001):
+        from phosphor.engine.model_object import OCCLUDER_BOUND
+        if self.occluder is not None:
+            nested = self.occluder
+            if (not isinstance(nested, ModelAnimation) or nested.occluder is not None
+                    or (nested.fps, nested.duration, nested.count) != (self.fps, self.duration, self.count)):
+                raise ValueError('Invalid animation surface positions.')
+            nested.validate(OCCLUDER_BOUND)
+            if self.count*(self.vertex_count + nested.vertex_count)*6 > MAX_FRAME_BYTES:
+                raise ValueError('Embedded animation exceeds the 16 MB or frame-count limit.')
+        if not isinstance(self.name, str) or len(self.name) > 64:
+            raise ValueError('Invalid animation name.')
         size = self.count * self.vertex_count * 3 * 2
         if (type(self.count) is not int or type(self.vertex_count) is not int
                 or not 2 <= self.count <= MAX_FRAMES or self.vertex_count < 2
@@ -87,7 +115,7 @@ class ModelAnimation:
         if self.count != int(np.ceil(self.duration*self.fps)) + 1:
             raise ValueError('Animation frame count does not match its duration.')
         box = np.asarray(self.box)
-        if box.shape != (2, 3) or not np.isfinite(box).all() or np.any(box[1] < box[0]) or np.max(np.abs(box)) > 1.001:
+        if box.shape != (2, 3) or not np.isfinite(box).all() or np.any(box[1] < box[0]) or np.max(np.abs(box)) > bound:
             raise ValueError('Invalid normalized animation bounds.')
         self.frames
 
@@ -125,18 +153,25 @@ class ModelAnimation:
         return (1-a)*self.frames[i] + a*self.frames[min(i+1, self.count-1)]
 
     def document(self):
-        return dict(fps=self.fps, duration=self.duration, count=self.count,
+        value = dict(fps=self.fps, duration=self.duration, count=self.count,
                     vertex_count=self.vertex_count, box=[list(v) for v in self.box],
                     data=base64.b64encode(self.data).decode('ascii'))
+        if self.name: value['name'] = self.name
+        if self.occluder is not None: value['occluder'] = self.occluder.document()
+        return value
 
     @classmethod
-    def read(cls, value):
+    def read(cls, value, _surface=False):
         try:
+            if _surface and 'occluder' in value:
+                raise ValueError('Invalid nested animation surface.')
             if len(value['data']) > (MAX_FRAME_BYTES * 4 // 3 + 4):
                 raise ValueError('Embedded animation exceeds the 16 MB limit.')
             result = cls(value['fps'], value['duration'], value['count'], value['vertex_count'],
-                         tuple(tuple(v) for v in value['box']), base64.b64decode(value['data'], validate=True))
-            result.validate()
+                         tuple(tuple(v) for v in value['box']), base64.b64decode(value['data'], validate=True), value.get('name', ''),
+                         cls.read(value['occluder'], True) if 'occluder' in value else None)
+            from phosphor.engine.model_object import OCCLUDER_BOUND
+            result.validate(OCCLUDER_BOUND if _surface else 1.001)
             return result
         except (KeyError, TypeError) as error:
             raise ValueError('Invalid embedded animation.') from error

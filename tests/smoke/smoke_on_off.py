@@ -85,7 +85,7 @@ with patch.object(project_files, 'WORKSPACE_PATH', root / 'workspace.json'), pat
     view.set_lane(key, sw.paint(sw.DEFAULT, 4., 8., False))
 
     # Rendered samples: while the Tetrahedron is off, the song equals the scene without it.
-    machine = replace(w.output_settings(), source='Single tone')
+    machine = replace(w.output_settings(), drive='notes', source=q.SCALE_NAME)
     project = w.project
     clip = project.clips[0]
     alone = replace(project, clips=(replace(clip, settings=replace(clip.settings, shapes=clip.settings.shapes[:1])),))

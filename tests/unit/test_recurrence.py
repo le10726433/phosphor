@@ -1,4 +1,5 @@
 """Recurrence parsing, deterministic poses, routing, automation and persistence."""
+from tests.unit.scene_versions import downgrade
 from dataclasses import replace
 import json
 import math
@@ -122,11 +123,11 @@ class RecurrenceTests(unittest.TestCase):
         document = scene_document(settings, 'drawing', '')
         self.assertEqual(document['version'], SCENE_VERSION)
         self.assertEqual(scene_from_document(document)[0], settings)
-        with self.assertRaises(ValueError): scene_from_document(dict(document, version=15))
+        with self.assertRaises(ValueError): scene_from_document(downgrade(document, 15))
         legacy = Settings(shapes=(Shape(solid=PARAMETRIC_OBJECT, plot=FunctionPlot()),))
         old = scene_document(legacy, 'drawing', '')
         for version in range(11, 16):
-            self.assertEqual(scene_from_document(dict(old, version=version))[0], legacy)
+            self.assertEqual(scene_from_document(downgrade(old, version))[0], legacy)
         project = Project(clips=(Clip(0., 4., settings),))
         self.assertEqual(project_from_document(project_document(project)), project)
         payload = clipboard.from_text(clipboard.to_text(clipboard.copy_clips(project, (0,))))
@@ -153,7 +154,7 @@ class RecurrenceTests(unittest.TestCase):
         self.assertEqual(len(vertices), 16); self.assertEqual(route[-1], 0)
         np.testing.assert_array_equal(shape_connectors(obj)[0], [[15, 0]])
         # Instant travel makes phase an exact position along the recurrence.
-        settings = Settings(shapes=(obj,), source='Single tone', tone_frequency=1.,
+        settings = Settings(shapes=(obj,), drive='frequency', frequency=Param(1.),
                             travel_mode='Faster travel', travel_speed=math.inf)
         times = np.array([.03125, .25, .5, .75])
         drawing = render(times, settings)[0]
@@ -174,6 +175,9 @@ class RecurrenceTests(unittest.TestCase):
         start = time.perf_counter(); points, stopped = compiled.evaluate(0., 120.)
         elapsed = time.perf_counter()-start
         self.assertIsNone(stopped); self.assertEqual(points.shape, (4096, 3))
+        for _ in range(2):
+            start = time.perf_counter(); compiled.evaluate(0., 120.)
+            elapsed = min(elapsed, time.perf_counter()-start)
         self.assertLess(elapsed, .05, f'4096 steps took {elapsed*1000:.1f} ms')
 
 

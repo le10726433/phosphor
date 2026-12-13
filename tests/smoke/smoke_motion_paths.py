@@ -54,7 +54,9 @@ assert all(s.motion.guide_id==guide_id for s in w.scene.settings.shapes if not i
 d.follow.setChecked(True);d.angle.setValue(90.);d.endpoint.setCurrentText('Stop at end');d.apply()
 moving=posed_shapes(w.scene.settings.shapes,99)
 assert abs(moving[1].position_y-moving[0].position_y-.4)<1e-9
-assert abs(moving[0].rotation_z-90)<1e-9
+# New objects use Axes › Object (RX1): the follow angle turns them in screen XY after placement.
+assert moving[0].rotation_axes=='object' and abs(moving[0].follow_turn-90)<1e-9 and moving[0].rotation_z==0
+assert abs(moving[1].follow_turn-90)<1e-9
 d.reject()
 # Stopped preview advances using wall time; Play resets the motion clock.
 w.motion_epoch=time.perf_counter()-10;w.tick()

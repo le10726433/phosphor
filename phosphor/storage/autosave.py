@@ -9,7 +9,7 @@ from pathlib import Path
 import threading
 import time
 
-from phosphor.storage.app_files import atomic_json, scene_document
+from phosphor.storage.app_files import Pacer, atomic_json, scene_document
 from phosphor.storage.project_files import save_project
 
 STARTED_AT = time.time()
@@ -120,13 +120,13 @@ def discard(directory, recoveries):
             (Path(directory)/f'{pid}.lock').unlink(missing_ok=True)
 
 
-def document_writer(workspace, document):
+def document_writer(workspace, document, pause=None):
     """writer(path) for write_recovery from an immutable snapshot: a Composer Project, or a
     Sandbox (settings, listening mode, MIDI device). The file format is the saved one."""
     if workspace == 'Composer':
-        return lambda path: save_project(path, document)
+        return lambda path: save_project(path, document, pause)
     settings, mode, device = document
-    return lambda path: atomic_json(path, scene_document(settings, mode, device))
+    return lambda path: atomic_json(path, scene_document(settings, mode, device), pause)
 
 
 def _same(first, second):
@@ -151,6 +151,8 @@ class _Job:
 
 class RecoveryWriter:
     """Recovery writes on one background thread (0.76.0-dev, audit P12).
+
+    Recovery files are compact JSON written in paced slices (HF4).
 
     The GUI thread hands over immutable snapshots; the worker serializes, writes a temporary
     file, fsyncs and replaces (write_recovery). Operations run in submission order. Pending
@@ -254,6 +256,12 @@ class RecoveryWriter:
             try: self.report(message)
             except Exception: pass  # A closing window must not kill the worker.
 
+    def _pause(self, job):
+        """Pacing for one write: none for write_now (the GUI thread is already waiting for it),
+        and no more naps once the writer closes or a cleanup supersedes the write."""
+        if job.quiet: return lambda: None
+        return Pacer(lambda: self._closed or self._epoch.get(job.workspace, 0) != job.epoch)
+
     def _run(self):
         while True:
             with self._cond:
@@ -266,7 +274,8 @@ class RecoveryWriter:
             if isinstance(entry, _Job):
                 try:
                     write_recovery(entry.directory, entry.workspace,
-                                   document_writer(entry.workspace, entry.document), entry.original, self.pid)
+                                   document_writer(entry.workspace, entry.document, self._pause(entry)),
+                                   entry.original, self.pid)
                 except Exception as error:
                     entry.error = error
                     if not entry.quiet: message = f'Could not autosave: {error}'

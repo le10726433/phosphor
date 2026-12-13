@@ -9,6 +9,11 @@ simulated phosphor screen. It runs on **macOS (Metal)** and **Windows (Direct3D 
 phosphor is free software under the [GNU GPL v3](LICENSE). Download a ready-made
 app from [Releases](../../releases), or build it yourself from this source.
 
+> **This branch is a development snapshot (0.93.40-dev).** The apps under
+> [Releases](../../releases) are 0.93.2 and don't have the newest features below; the
+> [change history](CHANGELOG.md) lists what is unreleased. Scenes and projects saved by
+> this snapshot don't open in 0.93.2.
+
 Open **Help › Manual** in the app or read the
 [illustrated user manual](docs/manual/README.md) on GitHub.
 It covers setup, Sandbox, Composer, transforms, signal output, export and worked examples.
@@ -29,7 +34,7 @@ It covers setup, Sandbox, Composer, transforms, signal output, export and worked
 ### Workspaces
 
 - **Sandbox** edits and plays a single scene from its own source: a scale, a MIDI file,
-  a single tone or Live MIDI. It also visualizes system audio or a video file.
+  a frequency or Live MIDI. It also visualizes system audio or a video file.
 - **Composer** arranges a song. Scene clips play on a timeline, the note roll supplies
   the pitch, automation lanes change any number of a clip over time, and audio tracks
   add sound files. Save it as a project, or export audio or video.
@@ -45,18 +50,35 @@ It covers setup, Sandbox, Composer, transforms, signal output, export and worked
   Lowercase is drawn as capitals.
 - **Equations:** parametric x, y (and z) expressions, and recurrence equations, with
   built-in and saved presets and variables that automation can drive.
+- **Script:** a path written as `x(s, t, p)`, `y(s, t, p)` and optionally `z(s, t, p)`
+  functions in Python syntax, with helper functions, loops and variables that automation
+  can drive. A script is checked against a strict allowlist and runs within counted
+  limits, so a scene from someone else is safe to open.
 - **Imports:** 3D models in OBJ, STL, glTF and GLB (**File › Import 3D model…**), with a
-  live preview, optional simplification and baked glTF animation; SVG artwork
-  (**File › Import SVG…**), which becomes an editable drawing.
-- **Shape builder:** lines, polylines, arcs, semicircles, circles and splines, with
-  snap-and-join, node editing, Undo/Redo, box selection and clipboard tools. Drawings
+  live preview, optional simplification and baked glTF animation (every clip of a file,
+  chosen per object); SVG artwork (**File › Import SVG…**), which becomes an editable
+  drawing.
+- **Video trace:** up to a minute of a video traced into an animated outline that notes
+  play like an animated model. The Video Tracer window has a magic brush, a wand,
+  tracking between keyframes and smoothing presets. From source, an optional AI pack adds
+  Smart select and Smart track (see [Run from source](#run-from-source)). Tracing needs
+  an `ffmpeg` program you install yourself.
+- **Shape builder:** lines, polylines, arcs, semicircles, circles, splines, a Bézier pen
+  and freehand drawing, with snap-and-join, node editing, fillet and chamfer, align and
+  distribute, Undo/Redo, box selection and clipboard tools. Drawings
   save as reusable `.shape.json` files. Inside the builder, a path can guide follower
   shapes (motion paths).
 - **Transforms:** each object has an ordered stack of steps: Rotate, Spin, Translate,
   Scale, Shear, Mirror, Motion path, Perspective, Map and Noise, and copy and effect steps
-  such as Gridify, Radial array, Kaleidoscope, Echo, Pointify, Subdivide, Glitch, Wave and
-  Attractor. Fields take numbers, expressions or automation, objects carry up to eight
-  variables of their own, and stacks can be saved and reused.
+  such as Gridify, Radial array, Kaleidoscope, Echo, Pointify, Subdivide, Fourier, Glitch,
+  Wave and Attractor. Rotate and Spin turn an object about its own axes or the view's.
+  Fields take numbers, expressions or automation, objects carry up to eight variables of
+  their own, and stacks can be saved and reused. A **Scene transform** stack applies to
+  the whole scene after the objects' own.
+- **Hidden lines:** for the faced solids and imported 3D models, **Hide** leaves out the
+  parts of an object's lines that lie behind its own surfaces, at once or with a fade.
+  The beam can't be switched off, so hidden parts are skipped and the visible lines get
+  their time.
 - **Quick Add** (⌘K on the Mac, Ctrl+K on Windows) searches the whole catalog of objects,
   equations, transforms and recipes and adds the one you pick.
 - **Scenes:** each object has its own position, size and path window (where its trace
@@ -69,14 +91,17 @@ It covers setup, Sandbox, Composer, transforms, signal output, export and worked
 ### Composer
 
 - **Timeline:** scene clips you can move, split, duplicate and colour; a loop; section
-  markers; tempo changes and time signatures; metronome, count-in and tap tempo; zoom to
-  fit; and cycle audition, which loops one trace cycle at the stopped playhead.
+  markers; tempo changes and time signatures; inserting and deleting bars; metronome,
+  count-in and tap tempo; zoom to fit; and cycle audition, which loops one trace cycle at
+  the stopped playhead. **File › Open example** opens one of four small songs.
 - **Note roll:** up to 20,000 notes, chords of up to eight voices (or last-note
   priority), velocity, glide, box selection and note tools, MIDI import and export, and
   recording from a Live MIDI controller.
-- **Automation:** lanes for transform fields, equation and object variables, levels and
-  On/Off switches, with linear, curved and hold segments. Muting, soloing or switching an
-  object off sweeps it out of the beam path without a click.
+- **Automation:** lanes for transform fields, equation, script and object variables,
+  levels, a scene's frequency and On/Off switches, with linear, curved and hold segments.
+  Beam lanes automate the phosphor's intensity, decay and colours, and a scene can carry
+  its own. Muting, soloing or switching an object off sweeps it out of the beam path
+  without a click.
 - **Audio tracks:** up to 32 tracks and 256 clips of WAV, FLAC, OGG, MP3 or AIFF. Each
   track has gain, pan, phase (true phase or a time delay), mute and solo, with pan and
   phase lanes and a gain lane on each clip. Missing files can be located again, and
@@ -89,7 +114,8 @@ It covers setup, Sandbox, Composer, transforms, signal output, export and worked
 
 ### Sound
 
-- **Generated sources:** a configurable scale, a single tone, a MIDI file or Live MIDI.
+- **Generated sources:** a configurable scale, a frequency (fixed, an expression of time
+  or automated in Composer), a MIDI file or Live MIDI.
 - **Live MIDI:** eight voices, 12 synth presets, velocity, pitch bend, sustain,
   sostenuto and CC1 octave alternation, with sample-aligned WAV, MIDI and JSON
   performance recording.
@@ -134,7 +160,10 @@ It covers setup, Sandbox, Composer, transforms, signal output, export and worked
   either edge and a 0.1–2000 ms window.
 - **Video input:** a video file shown as a monochrome phosphor raster.
 - **Views:** full screen, a trace-only view (Escape restores the controls) and a
-  pop-out monitor for a second screen.
+  pop-out monitor for a second screen. The full-screen views have a control bar for the
+  beam, phosphor and grid settings that hides with the pointer.
+- **Performance HUD** (**View › Performance HUD**) shows the audio block time, frame
+  pacing and underruns while a scene plays.
 - **3D Lab Bench** (**View › 3D Lab Bench**, ⌃⌘3 or Ctrl+Shift+3) shows the scope as a
   late-1980s bench oscilloscope in a lit 3D lab, with working knobs, coax cables and
   reflections. An optional live GPU path tracer renders the bench when its packages are
@@ -208,6 +237,11 @@ The 3D Lab Bench's live path tracer is optional and not part of the downloadable
 use it from source, install its packages on top of the ones above:
 `python -m pip install -r requirements/requirements-raytrace.txt`. Without them the bench
 uses its Qt Quick 3D rendering.
+
+The Video Tracer's AI pack (Smart select and Smart track) is optional in the same way:
+`python -m pip install -r requirements/requirements-ai.txt`. The tracer then offers to
+download the model files it needs (63 to 159 MB) after showing their licence. Without
+the pack it keeps its brush, wand and optical-flow tracking.
 
 ## Build the apps
 
@@ -686,7 +720,8 @@ folder: `.user` in the source folder, `~/Library/Application Support/phosphor` f
 Mac app, or `%APPDATA%\phosphor` for the Windows app.
 
 - **Downloaded app:** replace the app with the new one. Settings stay in the per-user
-  folder above.
+  folder above. Versions after 0.93.2 also have **Help › Check for updates…**, which
+  finds the newest release and downloads and verifies it.
 - **Git clone:** with no local source edits, run `git pull`, then run the package
   installation command again. Resolve local source changes before updating.
 - **Downloaded ZIP of the source:** extract the new version into a separate folder,
@@ -721,7 +756,9 @@ a fully automated 24-object scene and eight audio tracks with effects), and
 
 At 0.93.2 on Windows, 1,287 unit tests and all 122 smoke runs (61 smokes at scales 1
 and 1.5) passed natively, golden audio was unchanged, and a packaged build opened the 3D
-Lab Bench. CI runs `check_core` and builds
+Lab Bench. At the 0.93.40-dev snapshot on Windows, 2,211 unit tests passed and golden
+audio was unchanged for existing scenes; the hidden lines, the Script object and other
+recent work had not yet been checked on macOS. CI runs `check_core` and builds
 both apps on every push.
 
 Still untested or uncalibrated: anything by ear, controller-to-speaker MIDI latency as
@@ -748,7 +785,8 @@ separate, replaceable libraries. The JetBrains Mono font is under the
 [SIL Open Font License](phosphor/assets/fonts/OFL.txt). The 3D Lab Bench's textures and
 lighting come from [Poly Haven](https://polyhaven.com) under CC0.
 
-phosphor bundles no music. MIDI and audio files you open are read from your own disk;
-scenes and projects store only their paths.
+phosphor bundles no third-party music: its example projects use a few notes written for
+them. MIDI and audio files you open are read from your own disk; scenes and projects
+store only their paths.
 
 Created by Mike Le, with AI-assisted development using OpenAI Codex and Claude.

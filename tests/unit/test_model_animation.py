@@ -1,4 +1,5 @@
 """Stage C: timing, glTF evaluation, bounded storage and shared playback."""
+from tests.unit.scene_versions import downgrade
 from dataclasses import replace
 from functools import lru_cache
 from pathlib import Path
@@ -7,7 +8,7 @@ import unittest
 
 import numpy as np
 
-from phosphor.engine.mesh_formats import read_mesh, sample_channel, skin_positions, up_axis_vertices, AnimationSource
+from phosphor.engine.mesh_formats import read_mesh, sample_channel, skin_positions, up_axis_vertices, AnimationSource, model_from_source
 from phosphor.engine.model_animation import clip_time, Playback, ModelAnimation
 from phosphor.engine.model_object import Model, MODEL_OBJECT, model_route
 from phosphor.engine.signal_engine import Shape, Settings, posed_object, render, scene_plan
@@ -15,7 +16,7 @@ from phosphor.engine.transforms import Param, new_transform, SPIN
 from phosphor.engine.composition import Clip, Project, Note, NoteSource, clip_settings, render_song
 from phosphor.engine.tempo_map import BeatClock, TempoMap
 from phosphor.storage.app_files import scene_document, scene_from_document
-from phosphor.storage.app_files import SCENE_VERSION
+from phosphor.storage.app_files import SCENE_VERSION, MODEL_CLIPS_VERSION
 
 FIXTURE = Path(__file__).parents[1] / 'fixtures/low_poly_character_walk_cycle/scene.gltf'
 
@@ -28,6 +29,114 @@ def source():
 @lru_cache(maxsize=1)
 def model():
     return source().model(0, 300)[0]
+
+
+@lru_cache(maxsize=1)
+def clips_model():
+    mesh = read_mesh(FIXTURE.parents[1] / 'three_clips.gltf')
+    return model_from_source(mesh, clips=mesh.animation_source.picker, animation=0)[0]
+
+
+class ClipChoiceTests(unittest.TestCase):
+    def test_three_clip_fixture_bakes_every_clip(self):
+        m = clips_model()
+        self.assertEqual([c.name for c in m.all_clips()], ['Spin', 'Bounce', 'Sway'])
+        self.assertIs(m.animation, m.clips[0])
+        for clip in m.clips:
+            self.assertEqual(clip.vertex_count, len(m.vertices))
+            self.assertLessEqual(float(np.max(np.abs(clip.box))), 1.001)
+        m.validate()
+
+    def test_clips_roundtrip_and_static(self):
+        import pickle
+        for active in (0, 2, None):
+            m = clips_model().with_active(active)
+            loaded = Model.read(m.document())
+            self.assertEqual(loaded, m)
+            self.assertEqual(hash(loaded), hash(m))
+            self.assertEqual(pickle.loads(pickle.dumps(m)), m)
+            settings = Settings(shapes=(Shape(solid=MODEL_OBJECT, model=m),))
+            scene = scene_from_document(scene_document(settings, 'drawing', ''))[0]
+            self.assertEqual(scene.shapes[0].model, m)
+            self.assertEqual(scene.shapes[0].model.active_index(), active)
+        self.assertIsNone(m.animation)
+        self.assertEqual(len(m.all_clips()), 3)
+
+    def test_one_clip_document_unchanged(self):
+        from phosphor.engine.video_trace import bake_key
+        m = model()
+        self.assertIn('animation', m.document())
+        self.assertNotIn('animations', m.document())
+        self.assertNotIn('active', m.document())
+        self.assertEqual(bake_key(m), bake_key(m.with_active(0)))
+        unnamed = replace(m.animation, name='')
+        self.assertNotIn('name', unnamed.document())
+        self.assertEqual(ModelAnimation.read(unnamed.document()), unnamed)
+        self.assertEqual(m.with_active(None).with_active(0), m)
+        self.assertEqual(hash(Model(m.name, m.vertices, m.edges)), hash((m.name, m.vertices, m.edges)))
+
+    def test_old_scene_rejects_clip_keys(self):
+        self.assertLessEqual(MODEL_CLIPS_VERSION, SCENE_VERSION)
+        m = clips_model()
+        for shape in (Shape(solid=MODEL_OBJECT, model=m), Shape(model=m),
+                      Shape(solid=MODEL_OBJECT, model=model())):
+            doc = scene_document(Settings(shapes=(shape,)), 'drawing', '')
+            with self.assertRaisesRegex(ValueError, f'Model animation choices require scene version {MODEL_CLIPS_VERSION}.'):
+                scene_from_document(downgrade(doc, MODEL_CLIPS_VERSION-1))
+            doc = scene_document(Settings(shapes=(shape,)), 'drawing', '')
+            self.assertEqual(scene_from_document(doc)[0].shapes[0].model, shape.model)
+
+    def test_equal_clips_are_still_different_choices(self):
+        m = clips_model()
+        twin = replace(m.clips[0], data=bytes(m.clips[0].data))  # Equal, not identical.
+        doubled = replace(m, clips=(m.clips[0], twin), animation=m.clips[0])
+        first, second = doubled.with_active(0), doubled.with_active(1)
+        self.assertEqual((first.active_index(), second.active_index()), (0, 1))
+        self.assertNotEqual(first, second)
+        self.assertNotEqual(first.document(), second.document())
+        self.assertEqual(Model.read(second.document()).active_index(), 1)
+
+    def test_long_action_names_are_capped(self):
+        mesh = read_mesh(FIXTURE.parents[1] / 'three_clips.gltf')
+        source = mesh.animation_source
+        long = 'Armature|' + 'x'*100
+        source.animations = tuple(replace(info, name=long) for info in source.animations)
+        m = model_from_source(mesh, clips=source.picker, animation=0)[0]
+        self.assertEqual({clip.name for clip in m.all_clips()}, {long[:64]})
+        self.assertEqual(source.model(source.picker[0])[0].animation.name, long[:64])
+
+    def test_switch_clamps_trim(self):
+        from phosphor.engine.object_replace import fitted_playback
+        shorter = clips_model().clips[1]
+        playback = fitted_playback(Playback(trim_in=.4, trim_out=1.8), shorter)
+        self.assertEqual(playback.trim_in, .4)
+        self.assertEqual(playback.trim_out, shorter.duration)
+
+    def test_bake_fps(self):
+        m = source().model(0, 300, fps=15.)[0]
+        self.assertEqual(m.animation.fps, 15.)
+        self.assertEqual(m.animation.count, int(np.ceil(m.animation.duration*15))+1)
+
+    def test_invalid_choices_and_names(self):
+        doc = clips_model().document()
+        for active in (-1, 3, True, 1.5):
+            with self.assertRaises(ValueError): Model.read(dict(doc, active=active))
+        for clips in ([], doc['animations']*4):
+            with self.assertRaises(ValueError): Model.read(dict(doc, animations=clips))
+        for name in (None, 42, 'x'*65):
+            with self.assertRaises(ValueError): ModelAnimation.read(dict(doc['animations'][0], name=name))
+        with self.assertRaises(ValueError):
+            replace(clips_model(), animation=replace(clips_model().animation, name='Other')).validate()
+        with self.assertRaises(ValueError):
+            replace(clips_model(), vertices=clips_model().vertices[:-1]).validate()
+
+    def test_embed_limit_names_the_clip(self):
+        from unittest.mock import patch
+        mesh = read_mesh(FIXTURE.parents[1] / 'three_clips.gltf')
+        with patch('phosphor.engine.model_animation.MAX_FRAME_BYTES', 1):
+            for indices in ((0,), (0, 1, 2)):
+                with self.assertRaisesRegex(ValueError, 'Animation "Spin" is too large to embed; choose fewer animations or a lower frame rate.'):
+                    model_from_source(mesh, clips=indices, animation=0)
 
 
 class TimingTests(unittest.TestCase):
@@ -158,8 +267,10 @@ class StorageTests(unittest.TestCase):
     def test_scene17_unchanged(self):
         from tests.unit.test_model_object import CUBE
         from phosphor.engine.model_object import model_from_obj
-        settings = Settings(shapes=(Shape(solid=MODEL_OBJECT, model=model_from_obj(CUBE)[0]),))
-        doc = scene_document(settings, 'drawing', ''); doc['version'] = 17
+        # A version 17 model has no surfaces (scene version 36): compare without them.
+        cube = replace(model_from_obj(CUBE)[0], occluder_vertices=b'', occluder_triangles=b'')
+        settings = Settings(shapes=(Shape(solid=MODEL_OBJECT, model=cube),))
+        doc = scene_document(settings, 'drawing', ''); doc = downgrade(doc, 17)
         self.assertEqual(scene_from_document(doc)[0], settings)
         self.assertNotIn('animation', doc['shapes'][0])
         self.assertNotIn('animation', doc['shapes'][0]['model'])
@@ -190,13 +301,13 @@ class PlaybackTests(unittest.TestCase):
 
     def test_block_agreement_and_composer_extension(self):
         shape = Shape(solid=MODEL_OBJECT, model=model(), animation=Playback(trim_out=2.))
-        settings = Settings(shapes=(shape,), source='Single tone')
+        settings = Settings(shapes=(shape,), drive='frequency')
         times = np.arange(960)/48000 + 2.25
         expected = render(times, settings)[0]
         blocks = np.concatenate([render(t, settings)[0] for t in np.array_split(times, 3)])
         np.testing.assert_allclose(blocks, expected, rtol=0, atol=1e-12)
         # Local animation time continues through a Composer clip longer than its trim.
-        project = Project(notes=(Note(0., 16., 57),), clips=(Clip(0., 16., settings, 'drawing', local_time=True),))
+        project = Project(notes=(Note(0., 16., 57),), clips=(Clip(0., 16., replace(settings, drive='notes'), 'drawing', local_time=True),))
         actual = render_song(times, project, Settings())
         expected = render(times, clip_settings(project.clips[0], Settings(), project.bpm), NoteSource(project))[2]
         np.testing.assert_allclose(actual, expected, rtol=0, atol=1e-12)

@@ -131,7 +131,7 @@ def equation_settings(spec):
     variables = tuple(Variable(v['name'], float(v['value']), float(v['low']), float(v['high']), v.get('expression', ''))
                       for v in spec.get('variables', ()))
     plot = FunctionPlot(spec['x'], spec['y'], variables)
-    return Settings(source='Single tone', tone_frequency=110., travel_speed=INSTANT_TRAVEL,
+    return Settings(drive='frequency', frequency=Param(110.), travel_speed=INSTANT_TRAVEL,
                     shapes=(Shape(solid=PARAMETRIC_OBJECT, plot=plot),))
 
 
@@ -154,7 +154,7 @@ def main():
         rotate = new_transform('Rotate').with_param('x', Param(20.)).with_param('y', Param(30.))
         spin = new_transform('Spin').with_param('y', Param(.15))
         cube = Shape(solid='Cube', transforms=(rotate, spin))
-        base = replace(w.scene.settings, source='Single tone', tone_frequency=110.)
+        base = replace(w.scene.settings, drive='frequency', frequency=Param(110.))
 
         # Sandbox: the window, the bar, the cube.
         scene(w, replace(base, shapes=(cube,))); w.show_panel(q.PANEL_SCENE); w.scene_sections.setCurrentIndex(0); settle(w)
@@ -176,14 +176,14 @@ def main():
 
         # Input panel, one image per source and monitor input.
         scene(w, replace(base, shapes=(cube,))); w.show_panel(q.PANEL_INPUT)
-        for name, source in (('panel-input-scale', q.SOURCES[0]), ('panel-input-tone', 'Single tone')):
+        for name, source in (('panel-input-scale', q.SOURCES[0]), ('panel-input-tone', q.FREQUENCY_SOURCE)):
             w.edit('source', source); settle(w, 300); save(name, w.sidebar)
         from tests.example_midi import example_midi
         midi = example_midi()
         w.scene.change('midi_file', str(midi)); w.edit('source', q.MIDI_FILE_SOURCE); settle(w, 300); save('panel-input-midi-file', w.sidebar)
         with patch.object(q.Window, 'refresh_ports', lambda self: None):
             w.edit('source', q.MIDI_SOURCE); settle(w, 300); save('panel-input-live-midi', w.sidebar)
-        w.edit('source', 'Single tone')
+        w.edit('source', q.FREQUENCY_SOURCE)
         if q.SYSTEM_AUDIO_AVAILABLE:
             w.monitor.setCurrentIndex(q.MONITOR_SYSTEM); w.monitor_changed(q.MONITOR_SYSTEM); settle(w, 600); save('panel-input-system', w.sidebar)
         w.monitor.setCurrentIndex(q.MONITOR_VIDEO); w.monitor_changed(q.MONITOR_VIDEO); settle(w, 300); save('panel-input-video', w.sidebar)

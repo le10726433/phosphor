@@ -38,8 +38,8 @@ class CornerDwellTests(unittest.TestCase):
         from tests.unit.test_score_source import write_midi
         folder=tempfile.TemporaryDirectory(); self.addCleanup(folder.cleanup)
         tune=write_midi(Path(folder.name)/'tune.mid')
-        for source in ('Scale','MIDI file','Single tone'):
-            base=Settings(source=source,midi_file=tune,shapes=(Shape('Square (2D)'),))
+        for values in (dict(source='Scale'),dict(source='MIDI file'),dict(drive='frequency')):
+            base=Settings(**values,midi_file=tune,shapes=(Shape('Square (2D)'),))
             dwell=replace(base,corner_dwell_us=80.)
             full=render(times,dwell)
             chunks=np.concatenate([render(t,dwell)[2] for t in np.array_split(times,7)])

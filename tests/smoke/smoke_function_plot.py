@@ -48,7 +48,7 @@ for width in (340, 520):
     check_label_fits(help, 'function help', width)
     assert help.y() >= panel.add_button.geometry().bottom() and help.toolTip().startswith(help.text())
 # On a single tone at instant travel, the scope shows the old function plot: a circle at the output level.
-w.edit('source', 'Single tone'); w.edit('travel_mode', 'Faster travel'); w.edit('travel_speed', q.INSTANT_TRAVEL)
+w.edit('source', q.FREQUENCY_SOURCE); w.edit('travel_mode', 'Faster travel'); w.edit('travel_speed', q.INSTANT_TRAVEL)
 assert not w.tone_panel.isHidden() and w.tempo_panel.isHidden()
 assert w.tone_panel.isVisibleTo(w.sidebar) and w.panels[q.PANEL_SCENE].horizontalScrollBar().maximum() == 0  # No sideways scroll beside the equation editor.
 w.scene.change('drawing_gain', .5); w.sync(); w.tick()
@@ -109,7 +109,7 @@ with tempfile.TemporaryDirectory() as folder:
     with patch.object(q.QFileDialog, 'getOpenFileName', return_value=(str(path), '')), \
          patch.object(q.QMessageBox, 'question', return_value=q.QMessageBox.StandardButton.Discard):
         w.open_scene()
-    assert plot() == PRESETS['Spiral'] and not w.scene.dirty and w.scene.settings.source == 'Single tone'
+    assert plot() == PRESETS['Spiral'] and not w.scene.dirty and w.scene.settings.drive == 'frequency'
     assert panel.findChild(QLineEdit, 'function_y').text() == PRESETS['Spiral'].y
     # Saved presets: the current equation joins the list, reloads, replaces and deletes.
     panel.reload_presets(Path(folder)/'function-presets.json')

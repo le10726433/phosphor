@@ -119,7 +119,7 @@ class TrackModelTests(unittest.TestCase):
                              ('phase', [181., -181., '90']), ('phase_mode', [None, 'unknown']),
                              ('delay_ms', [-21., 21., float('inf')]),
                              ('pan_points', [[(0., .5, 'hold')], ((0., -.1, 'hold'),)]),
-                             ('phase_points', [((0., .5, 'curve', .5, .5),), ((-1., .5, 'hold'),)])]:
+                             ('phase_points', [((0., .5, 'curve', .5, 1.5),), ((-1., .5, 'hold'),)])]:
             for value in invalid:
                 with self.subTest(key=key, value=value), self.assertRaisesRegex(ValueError, key.split('_')[0]):
                     audio_clips.validate_audio_track(AudioTrack(**{key: value}))

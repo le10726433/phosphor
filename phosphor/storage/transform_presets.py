@@ -16,7 +16,7 @@ from phosphor.storage.function_presets import MAX_SAVED_PRESETS, preset_name
 
 TRANSFORM_PRESETS_PATH = USER_DIR/'transform-presets.json'
 FORMAT = 'phosphor-transform-presets'
-VERSION = 1
+VERSION = 2
 
 
 def read_transform_presets(path=TRANSFORM_PRESETS_PATH):
@@ -29,7 +29,7 @@ def read_transform_presets(path=TRANSFORM_PRESETS_PATH):
     version = data.get('version')
     if type(version) is int and version > VERSION:
         raise ValueError(f'The saved transforms file is from a newer phosphor (version {version}); update phosphor to use it.')
-    if (type(version) is not int or version != VERSION or set(data) != {'format', 'version', 'presets'} or not isinstance(data['presets'], list)
+    if (type(version) is not int or version not in (1, 2) or set(data) != {'format', 'version', 'presets'} or not isinstance(data['presets'], list)
             or len(data['presets']) > MAX_SAVED_PRESETS):
         raise ValueError('Unsupported saved transforms file.')
     presets = {}
@@ -40,7 +40,10 @@ def read_transform_presets(path=TRANSFORM_PRESETS_PATH):
         if name in presets: raise ValueError(f'Saved transforms file has two presets named "{name}".')
         # A hand-damaged entry may fail with any of these (a list as a kind, a 400-digit number…):
         # all are reported as a damaged file, so the app still opens.
-        try: presets[name] = TransformPreset.read(item['preset'])
+        try:
+            if version == 1 and any('axes' in step for step in item['preset'].get('transforms', ())):
+                raise ValueError('Object axes require saved transforms version 2.')
+            presets[name] = TransformPreset.read(item['preset'])
         except (ValueError, TypeError, KeyError, AttributeError, OverflowError, RecursionError) as error:
             raise ValueError(f'Saved transform "{name}": {error}') from None
     return presets
@@ -49,8 +52,11 @@ def read_transform_presets(path=TRANSFORM_PRESETS_PATH):
 def write_transform_presets(presets, path=TRANSFORM_PRESETS_PATH):
     if len(presets) > MAX_SAVED_PRESETS: raise ValueError(f'Keep at most {MAX_SAVED_PRESETS} saved transforms.')
     for preset in presets.values(): validate_preset(preset)
-    atomic_json(path, dict(format=FORMAT, version=VERSION,
-                           presets=[dict(name=preset_name(name, ()), preset=preset.document()) for name, preset in presets.items()]))
+    entries = [dict(name=preset_name(name, ()), preset=preset.document()) for name, preset in presets.items()]
+    def has_object(value):
+        if isinstance(value, dict): return value.get('axes') == 'object' or any(has_object(v) for v in value.values())
+        return isinstance(value, list) and any(has_object(v) for v in value)
+    atomic_json(path, dict(format=FORMAT, version=2 if has_object(entries) else 1, presets=entries))
 
 
 def save_transform_preset(name, preset, path=TRANSFORM_PRESETS_PATH):

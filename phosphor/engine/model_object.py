@@ -1,8 +1,10 @@
 """Imported 3D wireframes: OBJ parsing, feature-edge reduction and bounded routing."""
-from dataclasses import dataclass
-from functools import lru_cache
+from dataclasses import dataclass, replace
+from functools import cached_property, lru_cache
+import base64
 import heapq
 import math
+import zlib
 from pathlib import Path
 import numpy as np
 
@@ -11,6 +13,10 @@ MODEL_OBJECT = '3D model'
 # samples, so dense models trace dimly and coarsely unless Path Trace shows part of them.
 MAX_MODEL_EDGES = 32768
 MAX_MODEL_VERTICES = 2*MAX_MODEL_EDGES
+MAX_MODEL_CLIPS = 10
+OCCLUDER_MAX_TRIANGLES = 10_000
+OCCLUDER_MAX_VERTICES = 3*OCCLUDER_MAX_TRIANGLES
+OCCLUDER_BOUND = 64.
 # 0.59.0-dev: raised from 64 MB / 200,000 faces so dense scans reach the importer's
 # simplifier; models over SUGGESTED_TRIANGLES open with Simplify pre-ticked.
 MAX_OBJ_BYTES = 512*1024*1024
@@ -28,6 +34,61 @@ class Model:
     vertices: tuple = ()  # (x, y, z), centred and scaled to unit radius
     edges: tuple = ()  # (a, b) vertex indices, a < b
     animation: object = None
+    clips: tuple = ()
+    occluder_vertices: bytes = b''
+    occluder_triangles: bytes = b''
+
+    @staticmethod
+    def encode_occluder(points, faces):
+        return (zlib.compress(np.ascontiguousarray(points, dtype='<f4').tobytes(), 9),
+                zlib.compress(np.ascontiguousarray(faces, dtype='<u4').tobytes(), 9))
+
+    @property
+    def has_occluder(self):
+        return bool(self.occluder_triangles)
+
+    @staticmethod
+    def _occluder_array(data, limit, dtype, decoded):
+        if not data: return np.frombuffer(b'', dtype=decoded).reshape(0, 3)
+        try:
+            decoder = zlib.decompressobj()
+            raw = decoder.decompress(data, limit + 1)
+            if len(raw) > limit or len(raw) % 12 or not decoder.eof or decoder.unused_data or decoder.unconsumed_tail:
+                raise ValueError('Invalid model surface size.')
+            values = np.frombuffer(raw, dtype=dtype).astype(decoded)
+            return np.frombuffer(values.tobytes(), dtype=decoded).reshape(-1, 3)
+        except (zlib.error, TypeError) as error:
+            raise ValueError('Invalid compressed model surface.') from error
+
+    @cached_property
+    def occluder_points(self):
+        return self._occluder_array(self.occluder_vertices, OCCLUDER_MAX_VERTICES*12, '<f4', '<f8')
+
+    @cached_property
+    def occluder_faces(self):
+        return self._occluder_array(self.occluder_triangles, OCCLUDER_MAX_TRIANGLES*12, '<u4', '<i8')
+
+    def __post_init__(self):
+        if self.animation is not None and self.clips == (self.animation,):
+            object.__setattr__(self, 'clips', ())
+
+    def all_clips(self):
+        """Return every embedded clip, including the legacy active clip."""
+        return self.clips or ((self.animation,) if self.animation is not None else ())
+
+    def active_index(self):
+        """Find the active clip, preferring identity over value equality."""
+        if self.animation is None: return None
+        clips = self.all_clips()
+        for i, clip in enumerate(clips):
+            if clip is self.animation: return i
+        for i, clip in enumerate(clips):
+            if clip == self.animation: return i
+        return None
+
+    def with_active(self, index):
+        """Select an embedded clip or keep all clips in a static model."""
+        return replace(self, clips=self.all_clips(), animation=None if index is None else self.all_clips()[index])
 
     # 0.55.0-dev: lru lookups (scene_plan, planned_route, model_route) hash the model on
     # every frame and audio block. Frozen fields never change, so the field hash is
@@ -36,7 +97,12 @@ class Model:
         value = self.__dict__.get('_hash')
         if value is None:
             fields = (self.name, self.vertices, self.edges)
-            value = hash(fields if self.animation is None else (*fields, self.animation))
+            fields = fields if self.animation is None else (*fields, self.animation)
+            # The active index too: two equal clips in one model are still different choices.
+            if self.clips: fields = (*fields, self.clips, self.active_index())
+            if self.occluder_vertices or self.occluder_triangles:
+                fields = (*fields, self.occluder_vertices, self.occluder_triangles)
+            value = hash(fields)
             object.__setattr__(self, '_hash', value)
         return value
 
@@ -54,7 +120,9 @@ class Model:
         if mine is not None and mine is theirs: return True
         hashes = self.__dict__.get('_hash'), other.__dict__.get('_hash')
         if None not in hashes and hashes[0] != hashes[1]: return False  # Cached hashes of the same fields.
-        if (self.name, self.vertices, self.edges, self.animation) != (other.name, other.vertices, other.edges, other.animation):
+        if (self.name, self.vertices, self.edges, self.animation, self.clips, self.occluder_vertices, self.occluder_triangles) != (other.name, other.vertices, other.edges, other.animation, other.clips, other.occluder_vertices, other.occluder_triangles):
+            return False
+        if self.clips and self.active_index() != other.active_index():
             return False
         key = mine or theirs or object()
         object.__setattr__(self, '_same', key); object.__setattr__(other, '_same', key)
@@ -63,22 +131,52 @@ class Model:
     def __reduce__(self):
         # Never carry the caches across pickling: string hashes differ per process.
         fields = (self.name, self.vertices, self.edges)
+        if self.occluder_vertices or self.occluder_triangles:
+            return type(self), (*fields, self.animation, self.clips, self.occluder_vertices, self.occluder_triangles)
+        if self.clips: return type(self), (*fields, self.animation, self.clips)
         return type(self), fields if self.animation is None else (*fields, self.animation)
 
     def document(self):
         value = dict(name=self.name, vertices=[list(v) for v in self.vertices], edges=[list(e) for e in self.edges])
-        if self.animation is not None: value['animation'] = self.animation.document()
+        if self.clips:
+            value.update(animations=[clip.document() for clip in self.clips], active=self.active_index())
+        elif self.animation is not None: value['animation'] = self.animation.document()
+        if self.occluder_vertices or self.occluder_triangles:
+            value.update(occluder_vertices=base64.b64encode(self.occluder_vertices).decode('ascii'),
+                         occluder_triangles=base64.b64encode(self.occluder_triangles).decode('ascii'))
         return value
 
     @classmethod
     def read(cls, value):
-        if not isinstance(value, dict) or set(value) not in ({'name', 'vertices', 'edges'}, {'name', 'vertices', 'edges', 'animation'}):
+        surfaces = {'occluder_vertices', 'occluder_triangles'}
+        if (not isinstance(value, dict) or set(value) & surfaces not in (set(), surfaces)
+                or set(value) - surfaces not in ({'name', 'vertices', 'edges'}, {'name', 'vertices', 'edges', 'animation'}, {'name', 'vertices', 'edges', 'animations', 'active'})):
             raise ValueError('Unsupported 3D model data.')
         if not isinstance(value['vertices'], list) or not isinstance(value['edges'], list):
             raise ValueError('Unsupported 3D model data.')
         from phosphor.engine.model_animation import ModelAnimation
         animation = ModelAnimation.read(value['animation']) if 'animation' in value else None
-        return cls(value['name'], tuple(tuple(v) for v in value['vertices']), tuple(tuple(e) for e in value['edges']), animation)
+        clips = ()
+        if 'animations' in value:
+            items, active = value['animations'], value['active']
+            if not isinstance(items, list) or not 1 <= len(items) <= MAX_MODEL_CLIPS:
+                raise ValueError('Invalid model animation choices.')
+            if active is not None and (type(active) is not int or not 0 <= active < len(items)):
+                raise ValueError('Invalid active model animation.')
+            clips = tuple(ModelAnimation.read(item) for item in items)
+            animation = None if active is None else clips[active]
+        payloads = []
+        for key, limit in (('occluder_vertices', OCCLUDER_MAX_VERTICES), ('occluder_triangles', OCCLUDER_MAX_TRIANGLES)):
+            text = value.get(key, '')
+            if not isinstance(text, str) or len(text) > (limit*12 + 1024)*4//3 + 4:
+                raise ValueError('Invalid model surface encoding.')
+            try: payloads.append(base64.b64decode(text, validate=True))
+            except ValueError as error: raise ValueError('Invalid model surface encoding.') from error
+        result = cls(value['name'], tuple(tuple(v) for v in value['vertices']), tuple(tuple(e) for e in value['edges']), animation, clips, *payloads)
+        # Surfaces anywhere (the model's or a clip's) are checked together, so a clip occluder
+        # without the model's own surfaces is refused here, active or parked.
+        if surfaces & set(value) or any(clip.occluder is not None for clip in result.all_clips()): result.validate()
+        return result
 
     def validate(self):
         """Raise ValueError for bad data. A model that passed once is not checked again:
@@ -89,9 +187,23 @@ class Model:
         object.__setattr__(self, '_valid', True)
 
     def _check(self):
-        if self.animation is not None:
-            self.animation.validate()
-            if self.animation.vertex_count != len(self.vertices):
+        if type(self.occluder_vertices) is not bytes or type(self.occluder_triangles) is not bytes or bool(self.occluder_vertices) != bool(self.occluder_triangles):
+            raise ValueError('Invalid model surfaces.')
+        if self.has_occluder:
+            points, faces = self.occluder_points, self.occluder_faces
+            if (not 3 <= len(points) <= OCCLUDER_MAX_VERTICES or not 1 <= len(faces) <= OCCLUDER_MAX_TRIANGLES
+                    or not np.isfinite(points).all() or np.any(np.abs(points) > OCCLUDER_BOUND)
+                    or np.any(faces >= len(points)) or np.any(faces[:, 0] == faces[:, 1])
+                    or np.any(faces[:, 0] == faces[:, 2]) or np.any(faces[:, 1] == faces[:, 2])):
+                raise ValueError('Invalid model surfaces.')
+        if len(self.all_clips()) > MAX_MODEL_CLIPS or (self.clips and self.animation is not None and self.active_index() is None):
+            raise ValueError('Invalid model animation choices.')
+        for clip in self.all_clips():
+            clip.validate()
+            if (self.has_occluder != (clip.occluder is not None)
+                    or self.has_occluder and clip.occluder.vertex_count != len(self.occluder_points)):
+                raise ValueError('Model surfaces do not match the model.')
+            if clip.vertex_count != len(self.vertices):
                 raise ValueError('Animation vertices do not match the model.')
         if not isinstance(self.name, str) or not 1 <= len(self.name.strip()) <= 64:
             raise ValueError('A 3D model needs a name of 1-64 characters.')
@@ -120,6 +232,9 @@ class ImportReport:
     handles_closed: int = 0  # Holes/handles closed to reach the target (about).
     topology_changed: bool = False
     floor_triangles: int = 0  # Lowest count reachable without changing the outline/topology.
+    occluder_triangles: int = 0
+    occluder_source_triangles: int = 0
+    occluder_note: str = ''
 
 
 def _index(token, count, line):
@@ -256,7 +371,7 @@ def model_from_obj(text, name='Model', simplify_to=None):
     return model_from_mesh(*parse_obj(text), name, 'OBJ', simplify_to)
 
 
-def model_from_mesh(vertices, faces, lines, name='Model', label='OBJ', simplify_to=None, progress=None, vertex_indices=None):
+def model_from_mesh(vertices, faces, lines, name='Model', label='OBJ', simplify_to=None, progress=None, vertex_indices=None, occluder_indices=None):
     """progress: optional mesh_simplify.Progress, updated with the stage as this runs."""
     def stage(text):
         if progress is not None:
@@ -276,17 +391,18 @@ def model_from_mesh(vertices, faces, lines, name='Model', label='OBJ', simplify_
         rep = np.full(len(points), -1, dtype=np.int64)
         rep[welded[::-1]] = np.arange(len(welded))[::-1]
         faces = rep[result.kept_vertex_indices[result.faces]].tolist()
-        model, report = _model_from_mesh(vertices, faces, lines, name, label, vertex_indices)
+        model, report = _model_from_mesh(vertices, faces, lines, name, label, vertex_indices, occluder_indices)
         return model, ImportReport(report.source_edges, report.kept_edges, report.limited,
                                    report.smooth, True, result.source_triangles,
                                    result.result_triangles, result.boundary_collapses,
                                    result.handles_closed, result.topology_changed,
-                                   result.floor_triangles)
+                                   result.floor_triangles, report.occluder_triangles,
+                                   report.occluder_source_triangles, report.occluder_note)
     stage('Finding feature edges…')
-    return _model_from_mesh(vertices, faces, lines, name, label, vertex_indices)
+    return _model_from_mesh(vertices, faces, lines, name, label, vertex_indices, occluder_indices)
 
 
-def _model_from_mesh(vertices, faces, lines, name, label, vertex_indices=None):
+def _model_from_mesh(vertices, faces, lines, name, label, vertex_indices=None, occluder_indices=None):
     if isinstance(faces, np.ndarray):
         faces = faces.tolist()
     if isinstance(lines, np.ndarray):
@@ -297,21 +413,46 @@ def _model_from_mesh(vertices, faces, lines, name, label, vertex_indices=None):
         raise ValueError(f'This {label} has no usable edges.')
     kept, limited, smooth = reduce_edges(scores)
     used = sorted({vertex for edge in kept for vertex in edge})
-    if vertex_indices is not None:
+    if vertex_indices is not None or occluder_indices is not None:
         rep = np.full(len(points), -1, dtype=np.int64)
         rep[welded[::-1]] = np.arange(len(welded))[::-1]
+    if vertex_indices is not None:
         vertex_indices.extend(rep[used].tolist())
     index = {vertex: position for position, vertex in enumerate(used)}
     local = points[used]
-    local = local-(local.min(axis=0)+local.max(axis=0))/2
+    centre = (local.min(axis=0)+local.max(axis=0))/2
+    local = local-centre
     radius = float(np.linalg.norm(local, axis=1).max())
     if radius <= 0:
         raise ValueError(f'This {label} has no size after reduction.')
     local = local/radius
     edges = tuple(sorted((index[a], index[b]) for a, b in kept))
     model = Model((name.strip() or 'Model')[:64], tuple(tuple(float(x) for x in point) for point in local), edges)
+    tris = _triangles(faces, welded)
+    source_count = len(tris)
+    note = '' if source_count else 'lines'
+    if source_count:
+        occ_used = np.unique(tris)
+        if source_count > OCCLUDER_MAX_TRIANGLES:
+            from phosphor.engine import mesh_simplify
+            result = mesh_simplify.simplify(points, tris, OCCLUDER_MAX_TRIANGLES, relax=True)
+            occ_used, tris = result.kept_vertex_indices, result.faces
+            note = 'simplified'
+        else:
+            tris = np.searchsorted(occ_used, tris)
+        occ_points = (points[occ_used]-centre)/radius
+        if np.any(np.abs(occ_points) > OCCLUDER_BOUND):
+            note = 'bounds'
+        elif len(tris) > OCCLUDER_MAX_TRIANGLES or len(occ_points) > OCCLUDER_MAX_VERTICES:
+            note = 'size'  # The simplifier could not reach the cap (e.g. thousands of loose triangles).
+        else:
+            occ_vertices, occ_triangles = Model.encode_occluder(occ_points, tris)
+            model = replace(model, occluder_vertices=occ_vertices, occluder_triangles=occ_triangles)
+            if occluder_indices is not None: occluder_indices.extend(rep[occ_used].tolist())
     model.validate()
-    return model, ImportReport(len(scores), len(edges), limited, smooth)
+    return model, ImportReport(len(scores), len(edges), limited, smooth,
+                               occluder_triangles=len(tris) if model.has_occluder else 0,
+                               occluder_source_triangles=source_count, occluder_note=note)
 
 
 def load_obj(path, simplify_to=None):
