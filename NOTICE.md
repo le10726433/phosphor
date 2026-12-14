@@ -16,7 +16,7 @@ under its own license. Versions are those pinned for the release builds.
 | python-soundfile | Reading audio clips; WAV and FLAC export | BSD-3-Clause | https://github.com/bastibe/python-soundfile |
 | libsndfile (bundled by soundfile, with its codecs) | Audio file decoding and encoding | LGPL-2.1-or-later (codecs: BSD-style and LGPL) | https://libsndfile.github.io/libsndfile/ |
 | FFmpeg libraries (shipped with Qt Multimedia) | Video file input | LGPL-2.1-or-later | https://ffmpeg.org |
-| OpenCV (opencv-python-headless 4.11, with the libraries its wheel bundles) | The Video Tracer's brush, tracking and tracing (builds after 0.93.2) | Apache-2.0; bundled libraries under their own licenses, including FFmpeg under LGPL-2.1-or-later (the wheel's `LICENSE-3RD-PARTY.txt`) | https://opencv.org, https://github.com/opencv/opencv-python |
+| OpenCV (opencv-python-headless 4.11, with the libraries its wheel bundles) | The Video Tracer's brush, tracking and tracing (from 0.93.40) | Apache-2.0; bundled libraries under their own licenses, including FFmpeg under LGPL-2.1-or-later (the wheel's `LICENSE-3RD-PARTY.txt`) | https://opencv.org, https://github.com/opencv/opencv-python |
 | python-sounddevice | Audio output | MIT | https://github.com/spatialaudio/python-sounddevice |
 | PortAudio | Audio output (bundled by sounddevice) | MIT | https://www.portaudio.com |
 | Mido | MIDI files and messages | MIT | https://github.com/mido/mido |

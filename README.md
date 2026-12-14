@@ -9,11 +9,6 @@ simulated phosphor screen. It runs on **macOS (Metal)** and **Windows (Direct3D 
 phosphor is free software under the [GNU GPL v3](LICENSE). Download a ready-made
 app from [Releases](../../releases), or build it yourself from this source.
 
-> **This branch is a development snapshot (0.93.40-dev).** The apps under
-> [Releases](../../releases) are 0.93.2 and don't have the newest features below; the
-> [change history](CHANGELOG.md) lists what is unreleased. Scenes and projects saved by
-> this snapshot don't open in 0.93.2.
-
 Open **Help › Manual** in the app or read the
 [illustrated user manual](docs/manual/README.md) on GitHub.
 It covers setup, Sandbox, Composer, transforms, signal output, export and worked examples.
@@ -720,8 +715,8 @@ folder: `.user` in the source folder, `~/Library/Application Support/phosphor` f
 Mac app, or `%APPDATA%\phosphor` for the Windows app.
 
 - **Downloaded app:** replace the app with the new one. Settings stay in the per-user
-  folder above. Versions after 0.93.2 also have **Help › Check for updates…**, which
-  finds the newest release and downloads and verifies it.
+  folder above. From 0.93.40 on, **Help › Check for updates…** finds the newest release
+  and downloads and verifies it.
 - **Git clone:** with no local source edits, run `git pull`, then run the package
   installation command again. Resolve local source changes before updating.
 - **Downloaded ZIP of the source:** extract the new version into a separate folder,
@@ -754,12 +749,11 @@ measure render, display and playback pacing (including stress cases with 20,000 
 a fully automated 24-object scene and eight audio tracks with effects), and
 `tools/style_snapshots.py` compares the controls' look between versions.
 
-At 0.93.2 on Windows, 1,287 unit tests and all 122 smoke runs (61 smokes at scales 1
-and 1.5) passed natively, golden audio was unchanged, and a packaged build opened the 3D
-Lab Bench. At the 0.93.40-dev snapshot on Windows, 2,211 unit tests passed and golden
-audio was unchanged for existing scenes; the hidden lines, the Script object and other
-recent work had not yet been checked on macOS. CI runs `check_core` and builds
-both apps on every push.
+At 0.93.40 on Windows, 2,211 unit tests passed, golden audio was unchanged for existing
+scenes, and every smoke that can run on Windows passed natively (131 smokes at scales 1
+and 1.5; 18 of them also hold macOS-only checks). On macOS the unit tests pass in CI;
+the native checks of hidden lines, the Script object and other recent work were still
+open at release. CI runs `check_core` and builds both apps on every push.
 
 Still untested or uncalibrated: anything by ear, controller-to-speaker MIDI latency as
 a measured figure, and brightness against a physical oscilloscope. The heaviest stress

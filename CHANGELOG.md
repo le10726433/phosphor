@@ -1,13 +1,13 @@
 # Application changes
 
-## Unreleased — development snapshot 0.93.40-dev (December 13, 2026)
+## 0.93.40 — Video trace, the Script object, hidden lines and a frequency drive (December 13, 2026)
 
-This is the state of the `main` branch, not a release: the apps under Releases are still
-0.93.2. It has been checked on Windows. The macOS checks for the newest work (hidden
-lines and the Script object) have not been run yet.
+Checked natively on Windows. On macOS the unit tests pass and the app builds; the native
+checks of the newest work there (hidden lines and the Script object) were still open at
+release.
 
 **Compatibility:** scenes now use version 38 and still open from version 11 (0.93.2
-opens up to 25). Projects use version 13 (0.93.2: 12). Files saved by this snapshot don't
+opens up to 25). Projects use version 13 (0.93.2: 12). Files saved by this version don't
 open in 0.93.2. Audio from existing scenes is unchanged, with two exceptions: Pointify
 after a copy or topology step now follows its Points value, and a Torus draws the same
 edges in a new order. A Single tone scene opens as a Frequency scene and sounds the same.
@@ -60,7 +60,7 @@ edges in a new order. A Single tone scene opens as a Frequency scene and sounds 
   corners, and **Align / Distribute** for selected shapes.
 - **Help › Check for updates…** asks GitHub for the newest release only when you choose
   it. The packaged apps download the build, verify it against the release's checksums and
-  install it (Windows) or open it (macOS). It works with releases after 0.93.2.
+  install it (Windows) or open it (macOS). It works from this release on.
 - **Editor:** **Browser** and **Effects** buttons replace the Library button; a 3D model,
   drawing or video trace can be replaced with another of its own type; the Library's
   scenes, equations, transforms, models and objects can be dragged in; Return and Enter
